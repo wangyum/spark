@@ -328,6 +328,46 @@ class HashRankGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPlanH
     }
   }
 
+  // Regression test for a deep-review finding: bucketCandidates previously copied every surviving
+  // candidate's rowArena address into a plain JVM-heap Array[ArrayBuffer[Long]] sized by candidate
+  // count, not slotCount -- a key with many rows tied on one admitted value could grow that buffer
+  // unboundedly, independent of TaskMemoryManager's own backpressure. The fix re-threads rowArena's
+  // existing linked list in place (UnsafeRowArena.setNext) instead of copying addresses out. This
+  // exercises that rewiring under real tie-heavy skew: this is a correctness check (an in-place-
+  // rewiring bug would corrupt or lose rows, which this would catch), not a memory-bound assertion
+  // -- see HashWindowGroupLimitSuite's high-cardinality test for that angle instead.
+  test("SPARK-61804 (rank hash pushdown): bucketCandidates rewiring is correct under heavy ties" +
+      " on a single winning value") {
+    withStandaloneTaskContext(budgetBytes = Long.MaxValue) {
+      val accumulator = newAccumulator(new DenseRank(), limit = 2)
+      val rowProjection = UnsafeProjection.create(childOutput.map(_.dataType).toArray)
+      // numTies rows all tied at ts=10 (slot 0, the winner), a few at ts=5 (slot 1, the
+      // runner-up), and a few at ts=1 that must be excluded entirely (DENSE_RANK() <= 2 only keeps
+      // the 2 best distinct values).
+      val numTies = 100000
+      var i = 0
+      while (i < numTies) {
+        accumulator.consumeRow(rowProjection(InternalRow(1, 10L)).copy())
+        i += 1
+      }
+      Seq(5L, 5L, 5L).foreach { ts =>
+        accumulator.consumeRow(rowProjection(InternalRow(1, ts)).copy())
+      }
+      Seq(1L, 1L).foreach { ts =>
+        accumulator.consumeRow(rowProjection(InternalRow(1, ts)).copy())
+      }
+      val result = accumulator.finish().map(_.copy()).toSeq
+      val tsValues = result.map(_.getLong(1))
+      assert(tsValues.length == numTies + 3,
+        s"expected $numTies ts=10 rows plus 3 ts=5 rows, got ${tsValues.length} rows")
+      assert(tsValues.take(numTies).forall(_ == 10L),
+        "every ts=10 (slot 0, best) row must come before any ts=5 (slot 1) row")
+      assert(tsValues.drop(numTies) == Seq(5L, 5L, 5L),
+        s"expected exactly 3 ts=5 rows after the ts=10 block, got ${tsValues.drop(numTies)}")
+      assert(!tsValues.contains(1L), "ts=1 rows must be excluded (DENSE_RANK() <= 2)")
+    }
+  }
+
   // Routing a genuine row-arena OOM into the fallback destination (a sorter regardless of mode --
   // see SorterFallbackDestination) is entirely shared HashGroupLimitAccumulator trait behavior;
   // the deeper regression coverage for the switchToFallback/compaction-check interleaving bug

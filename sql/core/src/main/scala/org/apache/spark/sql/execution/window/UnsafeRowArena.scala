@@ -155,6 +155,22 @@ private[window] final class UnsafeRowArena(taskMemoryManager: TaskMemoryManager,
   }
 
   /**
+   * Overwrites the `next` link stored alongside `address` (originally set by [[appendLinked]]),
+   * letting a caller re-thread an existing chain's order in place instead of copying addresses out
+   * into a separate structure -- see [[HashRankGroupLimitAccumulator.bucketCandidates]], which uses
+   * this to bucket-sort a key's candidates by final slot with O(slot count) extra heap instead of
+   * O(candidate count). Only safe to call once no more [[appendLinked]]/[[grow]] calls can happen
+   * on this arena: `grow` copies the current page into a new one and frees the old, which would
+   * silently discard an in-place rewrite made against the old page. Requires `linked = true`.
+   */
+  def setNext(address: Long, next: Long): Unit = {
+    require(linked, "setNext() is not supported on an arena constructed for non-linked mode.")
+    val rowEnd =
+      pageBaseOff + UnsafeRowArena.toOffset(address) + UnsafeRowArena.toSize(address)
+    Platform.putLong(pageBaseObj, rowEnd, next)
+  }
+
+  /**
    * Points `resultRow` at `address` and returns the trailing `next` link stored alongside it,
    * combining [[getRow]] and [[getNext]] in a single address decode. Requires `linked = true`.
    */

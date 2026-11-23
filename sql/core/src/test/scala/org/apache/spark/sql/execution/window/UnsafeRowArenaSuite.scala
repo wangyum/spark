@@ -205,6 +205,63 @@ class UnsafeRowArenaSuite extends SparkFunSuite {
     }
   }
 
+  // Regression test for a deep-review finding: HashRankGroupLimitAccumulator.bucketCandidates
+  // re-threads an existing appendLinked chain in place via setNext (bucket-sorting candidates by
+  // final slot with O(slot count) extra heap instead of copying every candidate address out into
+  // an O(candidate count) buffer) -- setNext itself had no direct test coverage.
+  test("setNext overwrites an existing link, letting a chain be re-threaded in place") {
+    withArena(linked = true) { (arena, _) =>
+      val third = arena.appendLinked(row(3, "c"), UnsafeRowArena.NO_NEXT)
+      val second = arena.appendLinked(row(2, "b"), third)
+      val head = arena.appendLinked(row(1, "a"), second)
+
+      // Splice "b" out of the middle: a -> c, by pointing a directly at c instead of b.
+      arena.setNext(head, third)
+
+      val seen = scala.collection.mutable.ArrayBuffer[(Int, String)]()
+      val resultRow = new UnsafeRow(2)
+      var address = head
+      while (address != UnsafeRowArena.NO_NEXT) {
+        address = arena.getRowAndNext(address, resultRow)
+        seen += ((resultRow.getInt(0), resultRow.getString(1)))
+      }
+      assert(seen.toSeq == Seq((1, "a"), (3, "c")),
+        "setNext must overwrite the link read back by getNext/getRowAndNext, not append to it")
+
+      // "b" (second) is now unreachable from head, but its own bytes and its own stored next
+      // pointer (still -> third) are untouched -- setNext only ever overwrites the address it's
+      // given, never any other node's link.
+      assert(arena.getNext(second) == third,
+        "setNext on one address must not disturb a different address's own next pointer")
+      arena.free()
+    }
+  }
+
+  test("setNext can terminate a chain by writing NO_NEXT, same as appendLinked's own sentinel") {
+    withArena(linked = true) { (arena, _) =>
+      val second = arena.appendLinked(row(2, "b"), UnsafeRowArena.NO_NEXT)
+      val head = arena.appendLinked(row(1, "a"), second)
+
+      arena.setNext(head, UnsafeRowArena.NO_NEXT)
+
+      val resultRow = new UnsafeRow(2)
+      val next = arena.getRowAndNext(head, resultRow)
+      assert((resultRow.getInt(0), resultRow.getString(1)) == (1, "a"))
+      assert(next == UnsafeRowArena.NO_NEXT, "the chain must end at head, not continue to \"b\"")
+      arena.free()
+    }
+  }
+
+  test("setNext throws when the arena was not constructed for linked mode") {
+    withArena(linked = false) { (arena, _) =>
+      val address = arena.append(row(1, "a"))
+      intercept[IllegalArgumentException] {
+        arena.setNext(address, UnsafeRowArena.NO_NEXT)
+      }
+      arena.free()
+    }
+  }
+
   test("getRowAndNext throws when the arena was not constructed for linked mode") {
     withArena(linked = false) { (arena, _) =>
       val address = arena.append(row(1, "a"))

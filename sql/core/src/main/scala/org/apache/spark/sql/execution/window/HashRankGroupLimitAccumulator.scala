@@ -639,12 +639,13 @@ class HashRankGroupLimitAccumulator(
   // finishAccumulator's `case null` branch) below; consumed by Phase 3 (nextResultRow).
   private var keyGroups: Array[RankKeyGroup] = _
   private var groupIdx: Int = 0
-  // Per-key bucketing scratch: null means the current keyGroups(groupIdx) hasn't been bucketed
-  // yet, built lazily by bucketCandidates the first time nextResultRow visits a new group (so a
-  // key this iterator never reaches never pays the bucketing cost).
-  private var bucketedAddresses: Array[ArrayBuffer[Long]] = _
-  private var bucketSlot: Int = 0
-  private var bucketPos: Int = 0
+  // Per-key bucketing scratch: groupBucketed = false means the current keyGroups(groupIdx) hasn't
+  // been bucketed yet, built lazily by bucketCandidates the first time nextResultRow visits a new
+  // group (so a key this iterator never reaches never pays the bucketing cost). Once bucketed,
+  // currentAddress walks the single combined, slot-ordered list bucketCandidates rewired in place
+  // (see its doc) -- NO_NEXT means the current group is exhausted.
+  private var groupBucketed: Boolean = false
+  private var currentAddress: Long = UnsafeRowArena.NO_NEXT
 
   // Reused across every group's Phase 3 bucketing walk to read a candidate row's bytes out of
   // rowArena -- a plain childOutput-shaped row, unlike extractSlotInto/scratchA, which only know
@@ -704,21 +705,67 @@ class HashRankGroupLimitAccumulator(
    * still has its candidates in arbitrary insertion order and must be bucketed into slot order
    * exactly like a key with evictions, since the downstream `Sort` this plan removes used to be
    * the thing imposing that order.
+   *
+   * Deliberately does *not* copy matching addresses out into a `slotCount`-sized array of
+   * growable buffers: a key's candidate count (bounded only by how many rows tie on an admitted
+   * order-key value, see the class doc) can vastly exceed `slotCount` under tie-heavy skew, so
+   * such a buffer would be an unbounded, JVM-heap allocation invisible to `TaskMemoryManager` --
+   * exactly the structure `rowArena` itself exists to avoid (see [[UnsafeRowArena]]'s own class
+   * doc). Instead this re-threads the candidates' existing `rowArena`-resident "next" pointers
+   * in place ([[UnsafeRowArena.setNext]]) into `group.slotCount` per-slot sub-lists, then splices
+   * those sub-lists together into one combined, slot-ordered list -- bounding the extra heap this
+   * pass allocates to two `slotCount`-sized (<= `windowGroupLimitHashPushdownMaxLimit`, default
+   * 100) primitive `Long` arrays, independent of candidate count. Rewriting in place is safe here
+   * specifically because Phase 3 runs only after every `consumeRow`/`appendLinked` call for the
+   * whole task has already happened (`finishAccumulator`'s `case null` branch has already run) --
+   * `rowArena.grow()` cannot fire anymore to reallocate the page these addresses point into.
+   *
+   * Returns the head address of the combined list (or [[UnsafeRowArena.NO_NEXT]] if empty), not a
+   * bucket structure -- [[nextResultRow]] walks it exactly like any other `rowArena` chain.
    */
-  private def bucketCandidates(group: RankKeyGroup): Unit = {
-    bucketedAddresses = Array.fill(group.slotCount)(new ArrayBuffer[Long])
+  private def bucketCandidates(group: RankKeyGroup): Long = {
+    val bucketHeads = new Array[Long](group.slotCount)
+    val bucketTails = new Array[Long](group.slotCount)
+    Arrays.fill(bucketHeads, UnsafeRowArena.NO_NEXT)
     var address = group.headAddress
     while (address != UnsafeRowArena.NO_NEXT) {
-      rowArena.getRow(address, candidateScratchRow)
+      // getRowAndNext reads this candidate's *original* next pointer before the setNext calls
+      // below (for a matching slot) ever overwrite it -- a plain getNext after rewriting would
+      // read the just-written new link instead of the original chain's next node.
+      val nextOriginal = rowArena.getRowAndNext(address, candidateScratchRow)
       val orderKey = orderKeyProjection(candidateScratchRow)
       val slot = findSlot(group.slotValues, orderKey)
       if (slot >= 0) {
-        bucketedAddresses(slot) += address
+        if (bucketHeads(slot) == UnsafeRowArena.NO_NEXT) {
+          bucketHeads(slot) = address
+        } else {
+          rowArena.setNext(bucketTails(slot), address)
+        }
+        bucketTails(slot) = address
       }
-      address = rowArena.getNext(address)
+      address = nextOriginal
     }
-    bucketSlot = 0
-    bucketPos = 0
+    // Splice the (possibly sparse -- a slot can end up with zero surviving candidates if every
+    // row tied on its value was later evicted) non-empty per-slot sub-lists together in slot
+    // order, terminating the final one.
+    var combinedHead = UnsafeRowArena.NO_NEXT
+    var lastTail = UnsafeRowArena.NO_NEXT
+    var slot = 0
+    while (slot < group.slotCount) {
+      if (bucketHeads(slot) != UnsafeRowArena.NO_NEXT) {
+        if (lastTail == UnsafeRowArena.NO_NEXT) {
+          combinedHead = bucketHeads(slot)
+        } else {
+          rowArena.setNext(lastTail, bucketHeads(slot))
+        }
+        lastTail = bucketTails(slot)
+      }
+      slot += 1
+    }
+    if (lastTail != UnsafeRowArena.NO_NEXT) {
+      rowArena.setNext(lastTail, UnsafeRowArena.NO_NEXT)
+    }
+    combinedHead
   }
 
   override def finishAccumulator(): Unit = {
@@ -758,7 +805,7 @@ class HashRankGroupLimitAccumulator(
         // (it frees itself via its own task-completion listener, see UnsafeRowArena).
         map.free()
         groupIdx = 0
-        bucketedAddresses = null
+        groupBucketed = false
     }
     // Mirrors SortExec.recordSortMetrics/HashAggregateCodegenHelper.finishAggregate: feeds this
     // operator's peak Tungsten usage into the Stage UI/REST API/SparkListener-visible task metric,
@@ -788,19 +835,15 @@ class HashRankGroupLimitAccumulator(
           return false
         }
         val group = keyGroups(groupIdx)
-        if (bucketedAddresses == null) {
-          bucketCandidates(group)
+        if (!groupBucketed) {
+          currentAddress = bucketCandidates(group)
+          groupBucketed = true
         }
-        if (bucketSlot >= group.slotCount) {
+        if (currentAddress == UnsafeRowArena.NO_NEXT) {
           groupIdx += 1
-          bucketedAddresses = null
-        } else if (bucketPos >= bucketedAddresses(bucketSlot).length) {
-          bucketSlot += 1
-          bucketPos = 0
+          groupBucketed = false
         } else {
-          val address = bucketedAddresses(bucketSlot)(bucketPos)
-          bucketPos += 1
-          rowArena.getRow(address, resultRow)
+          currentAddress = rowArena.getRowAndNext(currentAddress, resultRow)
           uncommittedOutputRows += 1
           if (uncommittedOutputRows == HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE) {
             numOutputRows += HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE
