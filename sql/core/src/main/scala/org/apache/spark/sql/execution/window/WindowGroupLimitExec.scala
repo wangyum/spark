@@ -25,8 +25,8 @@ import org.apache.spark.memory.TaskMemoryManager
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSet,
-  BindReferences, DenseRank, Expression, Rank, RowNumber, RowOrdering, SortOrder, SortPrefix,
-  UnsafeProjection, UnsafeRow}
+  BindReferences, BoundReference, DenseRank, Expression, Rank, RowNumber, RowOrdering, SortOrder,
+  SortPrefix, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode,
   GenerateOrdering, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution,
@@ -256,6 +256,21 @@ trait HashGroupLimitAccumulator extends Logging {
     rows.foreach(sorter.insertRow)
     sorter
   }
+
+  /**
+   * Orders the narrow partition-key row produced by a `groupingProjection`
+   * (`UnsafeProjection.create(partitionSpec, childOutput)`) -- i.e. a row holding only the key
+   * columns, at ordinals `0 until partitionSpec.length` -- not a full `childOutput` row. Binds
+   * each `partitionSpec` expression's *value* to its own ordinal in that narrow row, exactly the
+   * pattern `boundOrdering` already uses in both accumulators to compare extracted/narrow rows,
+   * rather than `RowOrdering.create(partitionSpec.map(SortOrder(_, Ascending)), childOutput)`,
+   * which would instead bind against `childOutput`'s ordinals -- wrong unless `partitionSpec` is
+   * exactly `childOutput`'s leading columns in order.
+   */
+  protected lazy val partitionKeyOrdering: Ordering[InternalRow] =
+    GenerateOrdering.generate(partitionSpec.zipWithIndex.map { case (e, i) =>
+      SortOrder(BoundReference(i, e.dataType, e.nullable), Ascending)
+    })
 
   /**
    * Reached when the hash map or the row arena could no longer acquire memory. Dumps every row
