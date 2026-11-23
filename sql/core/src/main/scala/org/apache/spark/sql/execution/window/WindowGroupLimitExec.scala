@@ -537,7 +537,11 @@ case class WindowGroupLimitExec(
     }
 
   override def outputOrdering: Seq[SortOrder] =
-    if (isHashEligible) Nil else child.outputOrdering
+    if (isHashEligible) {
+      partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec
+    } else {
+      child.outputOrdering
+    }
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
 

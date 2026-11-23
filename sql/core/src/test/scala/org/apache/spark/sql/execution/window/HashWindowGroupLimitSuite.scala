@@ -24,8 +24,8 @@ import org.apache.spark.internal.config.BUFFER_PAGESIZE
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Descending, SortOrder,
-  UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Descending,
+  SortOrder, UnsafeProjection}
 import org.apache.spark.sql.execution.{SortExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.metric.SQLMetrics
@@ -306,6 +306,49 @@ class HashWindowGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPla
       // "Note that WindowExec itself ... still force a sort" section).
       assert(limits.forall(!_.child.isInstanceOf[SortExec]),
         "hash-eligible WindowGroupLimitExec must not have a SortExec as its immediate child")
+    }
+  }
+
+  test("SPARK-61804: hash path declares partition++order outputOrdering") {
+    val df = Seq((1, 1L), (2, 0L)).toDF("k", "ts")
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
+      val limits = collectWithSubqueries(dedupLatest(df).queryExecution.executedPlan) {
+        case w: WindowGroupLimitExec => w
+      }
+      assert(limits.nonEmpty)
+      limits.foreach { w =>
+        assert(w.isHashEligible)
+        assert(w.outputOrdering.nonEmpty,
+          "hash path must claim sorted output so EnsureRequirements can drop redundant Sort")
+        assert(w.outputOrdering == w.partitionSpec.map(SortOrder(_, Ascending)) ++ w.orderSpec)
+      }
+    }
+  }
+
+  test("SPARK-61804: EnsureRequirements does not insert Sort between hash WindowGroupLimit and" +
+      " WindowExec") {
+    val df = Seq((2, 5L), (1, 3L), (1, 1L)).toDF("k", "ts")
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
+      val plan = dedupLatest(df).queryExecution.executedPlan
+      val windows = collectWithSubqueries(plan) { case we: WindowExec => we }
+      assert(windows.nonEmpty)
+      windows.foreach { we =>
+        we.child match {
+          case s: SortExec =>
+            // The bug this guards against: today's hash path declares outputOrdering = Nil, so
+            // EnsureRequirements plants exactly this Sort directly above a hash-eligible node.
+            val wrapsHashEligibleGroupLimit = s.child match {
+              case wgl: WindowGroupLimitExec => wgl.isHashEligible
+              case _ => false
+            }
+            assert(!wrapsHashEligibleGroupLimit,
+              "Window must take hash group-limit output directly, not through Sort")
+          case wgl: WindowGroupLimitExec if wgl.isHashEligible =>
+            assert(!wgl.child.isInstanceOf[SortExec],
+              "hash group-limit input must stay unsorted")
+          case _ =>
+        }
+      }
     }
   }
 
