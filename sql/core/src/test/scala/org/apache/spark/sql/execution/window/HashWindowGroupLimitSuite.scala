@@ -1222,4 +1222,68 @@ class HashWindowGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPla
           "the proactive bail-out)")
     }
   }
+
+  test("SPARK-61804: high-cardinality hash path has no material peak-memory regression") {
+    // Design-review regression check: the three-phase drain (finishAccumulator's
+    // captureKeyGroupsFromMap, see HashRowNumberGroupLimitAccumulator) replaced a previously
+    // lazy, zero-extra-JVM-heap completion path with an eager O(numKeys) metadata array built
+    // before any row is emitted -- worst case exactly on this high-cardinality, ~1-row-per-key
+    // shape (the same shape as TPC-DS q70/q70a). There is no established prior baseline number
+    // in this environment to compare against, so this is not a strict pass/fail gate against a
+    // historical number -- it is a recorded measurement plus a loose sanity bound so a future
+    // order-of-magnitude regression is still caught.
+    val numKeys = 2000000
+    val df = spark.range(numKeys).selectExpr("id as k", "id as ts")
+
+    // Note: execute via queryExecution.toRdd, not Dataset.foreach/collect -- Dataset.foreach
+    // triggers execution through a *separate*, freshly re-planned QueryExecution (it deserializes
+    // the logical plan to build a typed RDD; see Dataset.rddQueryExecution), not the one
+    // `.queryExecution.executedPlan` below reads from. Reading metrics off that different,
+    // never-executed plan would silently see permanently-zero values -- always "passing" while
+    // testing nothing, the exact no-op-assertion antipattern this test needs to avoid.
+    // queryExecution.toRdd reuses the same QueryExecution, so the metrics read below come from
+    // the plan that actually ran (mirrors DatasetBenchmark's res.queryExecution.toRdd.foreach
+    // idiom for executing a query without collecting its rows to the driver).
+    val hashPeak = withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
+      val hashDf = dedupLatest(df)
+      hashDf.queryExecution.toRdd.foreach(_ => ())
+      val hashPlan = hashDf.queryExecution.executedPlan
+      collectWithSubqueries(hashPlan) { case w: WindowGroupLimitExec => w }
+        .flatMap(_.metrics.get("peakMemory")).map(_.value).max
+    }
+    logInfo(s"hash path peak execution memory for $numKeys distinct keys: $hashPeak bytes")
+
+    // The sort-based path's WindowGroupLimitExec registers no "peakMemory" metric at all when
+    // hash pushdown is disabled (WindowGroupLimitExec.metrics only adds that metric when
+    // isHashEligible), so the comparable number on that side comes from the SortExec that
+    // EnsureRequirements inserts to satisfy the sort-based path's required partition+order
+    // ordering, not from WindowGroupLimitExec itself.
+    val sortPeak = withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "false") {
+      val sortDf = dedupLatest(df)
+      sortDf.queryExecution.toRdd.foreach(_ => ())
+      val sortPlan = sortDf.queryExecution.executedPlan
+      collectWithSubqueries(sortPlan) { case s: SortExec => s }
+        .flatMap(_.metrics.get("peakMemory")).map(_.value).max
+    }
+    // Logged only, not compared against hashPeak via a strict ratio assertion: a relative
+    // hash-vs-sort comparison is more sensitive to per-environment/JVM-version differences
+    // (Tungsten page size, GC behavior, etc.) than the absolute sanity bound below is.
+    logInfo(s"sort-based path peak execution memory for $numKeys distinct keys: $sortPeak bytes")
+
+    // Sanity bound: at the point peakMemory is sampled, live state per key is (a) its
+    // BytesToBytesMap/rowArena entry (two 8-byte longs' worth of actual payload, plus
+    // per-entry page/pointer overhead) and (b) -- specific to the three-phase drain -- one
+    // captured (partition key UnsafeRow, (orderKey, address) slot) pair, a handful of small
+    // heap objects. A generous real-world estimate for both combined together is on the order
+    // of a few hundred bytes/key; 2000 bytes/key is roughly an order of magnitude above that,
+    // loose enough to absorb normal cross-machine/JVM noise while still catching a genuine
+    // order-of-magnitude regression (e.g. an accidental quadratic blowup in
+    // captureKeyGroupsFromMap).
+    val maxReasonableBytesPerKey = 2000L
+    val sanityBound = numKeys * maxReasonableBytesPerKey
+    assert(hashPeak < sanityBound,
+      s"hash path peak memory ($hashPeak bytes) for $numKeys keys exceeds the sanity bound of " +
+        s"$sanityBound bytes ($maxReasonableBytesPerKey bytes/key) -- this may indicate a " +
+        "regression in the eager O(numKeys) metadata capture added by the three-phase drain")
+  }
 }
