@@ -26,8 +26,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, BoundReference,
   Expression, GenericInternalRow, NullsFirst, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateOrdering
-import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray,
-  UnsafeExternalRowSorter, UnsafeFixedWidthAggregationMap}
+import org.apache.spark.sql.execution.{UnsafeExternalRowSorter, UnsafeFixedWidthAggregationMap}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{LongType, StructField, StructType}
 
@@ -473,22 +472,21 @@ class HashRowNumberGroupLimitAccumulator(
 
   override def finishAccumulator(): Unit = {
     fallbackDestination match {
-      case ArrayFallbackDestination(array) =>
-        peakMemory.set(math.max(peakMemory.value, array.spillSize))
-        spillSize.set(
-          TaskContext.get().taskMetrics().memoryBytesSpilled - spillSizeBefore)
-        fallbackIter = array.generateIterator()
       case SorterFallbackDestination(sorter) =>
         peakMemory.set(math.max(peakMemory.value, sorter.getPeakMemoryUsage))
         spillSize.set(
           TaskContext.get().taskMetrics().memoryBytesSpilled - spillSizeBefore)
         val sortedIter = sorter.sort()
-        val limitFunc =
-          (iter: Iterator[InternalRow]) => SimpleLimitIterator(iter, limit, numOutputRows)
-        fallbackIter = if (partitionSpec.isEmpty) {
-          limitFunc(sortedIter)
+        fallbackIter = if (mode == Final) {
+          sortedIter
         } else {
-          new GroupedLimitIterator(sortedIter, childOutput, partitionSpec, limitFunc)
+          val limitFunc =
+            (iter: Iterator[InternalRow]) => SimpleLimitIterator(iter, limit, numOutputRows)
+          if (partitionSpec.isEmpty) {
+            limitFunc(sortedIter)
+          } else {
+            new GroupedLimitIterator(sortedIter, childOutput, partitionSpec, limitFunc)
+          }
         }
       case null =>
         peakMemory.set(math.max(peakMemory.value, map.getPeakMemoryUsedBytes + rowArena.bytesUsed))
@@ -566,14 +564,14 @@ class HashRowNumberGroupLimitAccumulator(
    * Drains every row already known to be kept (every populated slot, `0 until heapSize`, of every
    * key; see `emptyBuffer`'s doc) into a temporary, bounded (by distinct-key count times `limit`,
    * not total row count) JVM-heap buffer, then frees the map and arena -- deliberately in that
-   * order. Shared by [[buildFallbackSorter]] and [[buildFallbackArray]]: whichever destination
-   * structure comes next needs its own fresh execution memory, and map+arena may together already
-   * be holding nearly all of the task's budget (that is, after all, routinely the very reason this
-   * method is being called); constructing that destination while they're still alive and holding
-   * that memory can itself fail to acquire memory, which would turn an attempt to gracefully
-   * degrade into an uncaught `SparkOutOfMemoryError` instead. The temporary heap copy this
-   * requires is a one-time cost at this (hopefully rare) transition, not a per-row cost on the
-   * normal hot path -- unlike the per-row heap copy `UnsafeRowArena` replaced.
+   * order. Used by [[buildFallbackSorter]]: the destination sorter that comes next needs its own
+   * fresh execution memory, and map+arena may together already be holding nearly all of the task's
+   * budget (that is, after all, routinely the very reason this method is being called);
+   * constructing that destination while they're still alive and holding that memory can itself
+   * fail to acquire memory, which would turn an attempt to gracefully degrade into an uncaught
+   * `SparkOutOfMemoryError` instead. The temporary heap copy this requires is a one-time cost at
+   * this (hopefully rare) transition, not a per-row cost on the normal hot path -- unlike the
+   * per-row heap copy `UnsafeRowArena` replaced.
    */
   private def drainWinnersAndFreeStructures(): ArrayBuffer[UnsafeRow] = {
     val winners = new ArrayBuffer[UnsafeRow](map.getNumKeys() * limit)
@@ -596,27 +594,9 @@ class HashRowNumberGroupLimitAccumulator(
   }
 
   /**
-   * Builds the `Final`-mode fallback destination: an unsorted, append-only, spill-capable row
-   * array -- the same kind [[WindowExec]]'s own frame buffering uses -- seeded with every row
-   * [[drainWinnersAndFreeStructures]] already knows to be kept. Deliberately not a sorter: see
-   * `fallbackDestination`'s doc for why `Final` never needs one.
-   */
-  protected def buildFallbackArray(): ExternalAppendOnlyUnsafeRowArray = {
-    val winners = drainWinnersAndFreeStructures()
-    // 0 in-memory-buffer thresholds: every row goes straight into the spill-capable backing
-    // store, which is accounted Tungsten memory like the structures it replaces, rather than
-    // accumulating as unaccounted JVM heap first (see UnsafeRowArena's class doc for why that
-    // distinction matters at this potentially-large, all-rows-kept size). The spill thresholds
-    // stay effectively unbounded, matching WINDOW_EXEC_BUFFER_SPILL_THRESHOLD's own
-    // "never force, only spill under genuine memory pressure" default.
-    val array = new ExternalAppendOnlyUnsafeRowArray(0, 0L, Int.MaxValue, Long.MaxValue)
-    winners.foreach(array.add)
-    array
-  }
-
-  /**
-   * Builds the `Partial`-mode fallback sorter, seeded with every row
-   * [[drainWinnersAndFreeStructures]] already knows to be kept. See
+   * Builds the fallback sorter -- the same (spill-capable) sorter
+   * [[org.apache.spark.sql.execution.SortExec]] itself uses, regardless of `mode` -- seeded with
+   * every row [[drainWinnersAndFreeStructures]] already knows to be kept. See
    * [[HashGroupLimitAccumulator.buildSorterFromRows]] for the shared sort-construction logic.
    */
   protected def buildFallbackSorter(): UnsafeExternalRowSorter =

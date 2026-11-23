@@ -26,8 +26,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, BoundReference,
   DenseRank, Expression, GenericInternalRow, NullsFirst, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateOrdering
-import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray,
-  UnsafeExternalRowSorter, UnsafeFixedWidthAggregationMap}
+import org.apache.spark.sql.execution.{UnsafeExternalRowSorter, UnsafeFixedWidthAggregationMap}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{LongType, StructField, StructType}
 import org.apache.spark.unsafe.Platform
@@ -724,24 +723,24 @@ class HashRankGroupLimitAccumulator(
 
   override def finishAccumulator(): Unit = {
     fallbackDestination match {
-      case ArrayFallbackDestination(array) =>
-        peakMemory.set(math.max(peakMemory.value, array.spillSize))
-        spillSize.set(TaskContext.get().taskMetrics().memoryBytesSpilled - spillSizeBefore)
-        fallbackIter = array.generateIterator()
       case SorterFallbackDestination(sorter) =>
         peakMemory.set(math.max(peakMemory.value, sorter.getPeakMemoryUsage))
         spillSize.set(TaskContext.get().taskMetrics().memoryBytesSpilled - spillSizeBefore)
         val sortedIter = sorter.sort()
-        val limitFunc = (iter: Iterator[InternalRow]) =>
-          if (isDenseRank) {
-            DenseRankLimitIterator(childOutput, iter, orderSpec, limit, numOutputRows)
-          } else {
-            RankLimitIterator(childOutput, iter, orderSpec, limit, numOutputRows)
-          }
-        fallbackIter = if (partitionSpec.isEmpty) {
-          limitFunc(sortedIter)
+        fallbackIter = if (mode == Final) {
+          sortedIter
         } else {
-          new GroupedLimitIterator(sortedIter, childOutput, partitionSpec, limitFunc)
+          val limitFunc = (iter: Iterator[InternalRow]) =>
+            if (isDenseRank) {
+              DenseRankLimitIterator(childOutput, iter, orderSpec, limit, numOutputRows)
+            } else {
+              RankLimitIterator(childOutput, iter, orderSpec, limit, numOutputRows)
+            }
+          if (partitionSpec.isEmpty) {
+            limitFunc(sortedIter)
+          } else {
+            new GroupedLimitIterator(sortedIter, childOutput, partitionSpec, limitFunc)
+          }
         }
       case null =>
         peakMemory.set(math.max(peakMemory.value, map.getPeakMemoryUsedBytes + rowArena.bytesUsed))
@@ -822,8 +821,8 @@ class HashRankGroupLimitAccumulator(
    * necessarily excluded from the *true*, whole-stream answer -- re-sorting and re-running it
    * through [[RankLimitIterator]]/[[DenseRankLimitIterator]] alongside every row consumed after
    * the fallback switch recomputes the correct cutoff from scratch, so including a few extra
-   * (ultimately filtered-out) rows here is harmless, merely redundant. Shared by
-   * [[buildFallbackSorter]] and [[buildFallbackArray]] -- see
+   * (ultimately filtered-out) rows here is harmless, merely redundant. Used by
+   * [[buildFallbackSorter]] -- see
    * [[HashRowNumberGroupLimitAccumulator.drainWinnersAndFreeStructures]] for why the drain-then-
    * free ordering matters.
    */
@@ -845,20 +844,10 @@ class HashRankGroupLimitAccumulator(
   }
 
   /**
-   * Builds the `Final`-mode fallback destination: an unsorted, append-only, spill-capable row
-   * array. See [[HashRowNumberGroupLimitAccumulator.buildFallbackArray]] for why `Final` never
-   * needs a sorter.
-   */
-  protected def buildFallbackArray(): ExternalAppendOnlyUnsafeRowArray = {
-    val candidates = drainCandidatesAndFreeStructures()
-    val array = new ExternalAppendOnlyUnsafeRowArray(0, 0L, Int.MaxValue, Long.MaxValue)
-    candidates.foreach(array.add)
-    array
-  }
-
-  /**
-   * Builds the `Partial`-mode fallback sorter, seeded with every drained candidate. See
-   * [[HashGroupLimitAccumulator.buildSorterFromRows]] for the shared sort-construction logic.
+   * Builds the fallback sorter -- the same (spill-capable) sorter
+   * [[org.apache.spark.sql.execution.SortExec]] itself uses, regardless of `mode` -- seeded with
+   * every drained candidate. See [[HashGroupLimitAccumulator.buildSorterFromRows]] for the shared
+   * sort-construction logic.
    */
   protected def buildFallbackSorter(): UnsafeExternalRowSorter =
     buildSorterFromRows(drainCandidatesAndFreeStructures())

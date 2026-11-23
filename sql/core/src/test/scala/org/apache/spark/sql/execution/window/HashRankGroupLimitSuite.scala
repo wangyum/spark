@@ -328,14 +328,13 @@ class HashRankGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPlanH
     }
   }
 
-  // Routing a genuine row-arena OOM into the fallback destination (a sorter under Partial, an
-  // unsorted array under Final -- see FallbackDestination) is entirely shared
-  // HashGroupLimitAccumulator trait behavior; the deeper regression coverage for the
-  // switchToFallback/compaction-check interleaving bug already lives on
-  // HashWindowGroupLimitSuite's ROW_NUMBER tests. This only needs to confirm RANK() wires into
-  // that shared mechanism correctly in both modes, hence one loop instead of two independent
-  // narratives. Each key has a single distinct ts (no ties), so RANK() <= 1 keeps exactly one row
-  // per key regardless of fallback -- mirrors the K=1 ROW_NUMBER OOM test's shape.
+  // Routing a genuine row-arena OOM into the fallback destination (a sorter regardless of mode --
+  // see SorterFallbackDestination) is entirely shared HashGroupLimitAccumulator trait behavior;
+  // the deeper regression coverage for the switchToFallback/compaction-check interleaving bug
+  // already lives on HashWindowGroupLimitSuite's ROW_NUMBER tests. This only needs to confirm
+  // RANK() wires into that shared mechanism correctly in both modes, hence one loop instead of two
+  // independent narratives. Each key has a single distinct ts (no ties), so RANK() <= 1 keeps
+  // exactly one row per key regardless of fallback -- mirrors the K=1 ROW_NUMBER OOM test's shape.
   Seq(Partial, Final).foreach { mode =>
     test(s"SPARK-61804 (rank hash pushdown): $mode-mode falls back to sort-based output when " +
         "the row arena genuinely runs out of memory") {

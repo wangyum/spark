@@ -562,9 +562,11 @@ class HashWindowGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPla
   // accumulator test "Final-mode fallback emits every consumed row unfiltered" for the mechanism):
   // an impossible minCompaction forces both Partial and Final to fall back even though this
   // data genuinely compacts well, so Final emits every surviving candidate unfiltered -- this only
-  // produces the right single winner per key because the real Sort + Window + Filter(rn = 1) above
-  // the group-limit chain recomputes the answer from scratch, exactly as it would if the
-  // group-limit optimization had never fired at all.
+  // produces the right single winner per key because the real Window + Filter(rn = 1) directly
+  // above the group-limit chain (no separate Sort: Final's fallback output is itself genuinely
+  // sorted by partitionSpec++orderSpec, matching the outputOrdering a hash-eligible node always
+  // declares) recomputes the answer from scratch, exactly as it would if the group-limit
+  // optimization had never fired at all.
   //
   // Partial's own fallback (unchanged) always correctly filters down to (distinct keys it saw) *
   // limit rows -- that is the whole point of Partial's pre-filter, hash or sort-based -- so with
@@ -685,14 +687,15 @@ class HashWindowGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPla
     }
   }
 
-  // Final-mode fallback must NOT pre-filter down to `limit` rows per key: a hash-eligible
-  // WindowGroupLimitExec always declares outputOrdering = Nil (see isHashEligible), so
-  // EnsureRequirements unconditionally plants a real Sort directly above the Final node, feeding
-  // the real WindowExec + its Filter(rn <= limit) above that -- which recomputes the correct
-  // answer from whatever rows arrive, regardless of how many that is. A Partial-mode fallback must
-  // still filter: it is the only thing standing between its task's rows and the shuffle, so
-  // skipping its own filtering would send every row across the network, losing the whole point of
-  // the pre-filter. Mode defaults to Partial (unchanged behavior) everywhere else in this suite.
+  // Final-mode fallback must NOT pre-filter down to `limit` rows per key: the real WindowExec +
+  // its Filter(rn <= limit) above a hash-eligible Final node recomputes the correct answer from
+  // whatever rows arrive, regardless of how many that is, as long as they arrive genuinely sorted
+  // by partitionSpec++orderSpec -- which Final's fallback destination now guarantees (a sorter,
+  // just like Partial's, see SorterFallbackDestination), matching the sorted outputOrdering a
+  // hash-eligible node always declares (see isHashEligible). A Partial-mode fallback must still
+  // filter: it is the only thing standing between its task's rows and the shuffle, so skipping its
+  // own filtering would send every row across the network, losing the whole point of the
+  // pre-filter. Mode defaults to Partial (unchanged behavior) everywhere else in this suite.
   //
   // Uses a *proactive* bail-out firing at the very first possible check (row 10, one per each of
   // 10 round-robin keys) rather than a genuine OOM: by that point no key has seen a second row
@@ -703,7 +706,7 @@ class HashWindowGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPla
   // check: that Final-mode's *own* fallback transition does not throw away still-live candidates
   // the way Partial-mode's sort-then-filter would.
   test("SPARK-61804: Final-mode fallback emits every consumed row unfiltered, relying on the" +
-      " downstream Sort+Window+Filter for correctness") {
+      " real Window+Filter above it to recompute the correct answer") {
     withStandaloneTaskContext(budgetBytes = Long.MaxValue) {
       val kAttr = AttributeReference("k", IntegerType)()
       val tsAttr = AttributeReference("ts", LongType)()

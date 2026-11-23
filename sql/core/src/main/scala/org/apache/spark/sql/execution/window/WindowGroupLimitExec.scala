@@ -34,8 +34,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistrib
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.SQLOrderingUtil
 import org.apache.spark.sql.execution.{BlockingOperatorWithCodegen, CodegenSupport,
-  ExternalAppendOnlyUnsafeRowArray, SortPrefixUtils, SparkPlan, UnaryExecNode,
-  UnsafeExternalRowSorter}
+  SortPrefixUtils, SparkPlan, UnaryExecNode, UnsafeExternalRowSorter}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DateType, DecimalType,
   DoubleType, FloatType, IntegerType, LongType, ShortType, TimestampNTZType, TimestampType}
@@ -49,30 +48,32 @@ case object Final extends WindowGroupLimitMode
 
 /**
  * Where a [[HashGroupLimitAccumulator]] routes every row once it has permanently fallen back from
- * hash accumulation (see the concrete accumulators' class docs for the possible triggers): an
- * [[UnsafeExternalRowSorter]] under `mode == Partial` (its output still needs per-key filtering
- * before the shuffle), or an [[ExternalAppendOnlyUnsafeRowArray]] under `mode == Final` (output is
- * unfiltered -- see [[HashRowNumberGroupLimitAccumulator.buildFallbackArray]] for why). Unifying
- * both behind one `insertRow` lets every post-fallback call site -- `consumeRow`, `switchTo*`, and
- * `WindowGroupLimitExec.doConsume`'s generated code -- dispatch through a single check regardless
- * of `mode`, instead of maintaining two parallel nullable fields and re-deriving the same
- * `mode == Final` branch at every one of them. Must stay public (not `private[window]`): generated
- * code lives outside this package and calls `insertRow` directly.
+ * hash accumulation (see the concrete accumulators' class docs for the possible triggers): the
+ * same (spill-capable) [[UnsafeExternalRowSorter]] [[org.apache.spark.sql.execution.SortExec]]
+ * itself uses, regardless of `mode` -- see [[SorterFallbackDestination]]'s own doc for how
+ * `Partial` and `Final` differ in what they do with the sorted result. This lets every post-
+ * fallback call site -- `consumeRow`, `switchTo*`, and `WindowGroupLimitExec.doConsume`'s
+ * generated code -- dispatch through a single `insertRow` check regardless of `mode`. Must stay
+ * public (not `private[window]`): generated code lives outside this package and calls `insertRow`
+ * directly.
  */
 sealed trait FallbackDestination {
   def insertRow(row: UnsafeRow): Unit
 }
 
-/** [[FallbackDestination]] for `mode == Partial`. */
+/**
+ * The only [[FallbackDestination]]: both `mode`s route here once hash accumulation falls back.
+ * `Partial`'s output still needs per-key filtering down to `limit` rows before the shuffle --
+ * skipping that would ship every row across the network, losing the whole point of the
+ * pre-filter -- so `finishAccumulator` wraps its sorted result in `GroupedLimitIterator`/
+ * `SimpleLimitIterator` (or the `RankLimitIterator`/`DenseRankLimitIterator` analogs). `Final`'s
+ * output is emitted sorted but deliberately still unfiltered: the real `WindowExec` + its
+ * `Filter(rn <= limit)` above it recomputes the correct answer from every row it receives,
+ * regardless of how many that is, so filtering here first would just repeat work for no benefit.
+ */
 case class SorterFallbackDestination(sorter: UnsafeExternalRowSorter)
   extends FallbackDestination {
   override def insertRow(row: UnsafeRow): Unit = sorter.insertRow(row)
-}
-
-/** [[FallbackDestination]] for `mode == Final`. */
-case class ArrayFallbackDestination(array: ExternalAppendOnlyUnsafeRowArray)
-  extends FallbackDestination {
-  override def insertRow(row: UnsafeRow): Unit = array.add(row)
 }
 
 /**
@@ -167,19 +168,12 @@ trait HashGroupLimitAccumulator extends Logging {
   //
   // Non-null once the map or the row arena could no longer acquire memory, or the compaction
   // ratio proved too low; from then on every row -- including ones already recorded as kept -- is
-  // routed here instead, and the hash map/row arena are abandoned. A [[SorterFallbackDestination]]
-  // under `mode == Partial`: its fallback output still has to be filtered down to `limit` rows per
-  // key, since it is the only thing standing between its task's rows and the shuffle -- skipping
-  // that filtering would ship every row across the network, losing the whole point of the
-  // pre-filter, and a sort-based filter needs sorted input, hence a real sorter. An
-  // [[ArrayFallbackDestination]] under `mode == Final`, where every row is instead appended
-  // unfiltered and unsorted: safe specifically because a hash-eligible WindowGroupLimitExec always
-  // declares outputOrdering = Nil (see isHashEligible), so EnsureRequirements unconditionally
-  // plants a real Sort directly above a Final node feeding the real WindowExec + its
-  // Filter(rn <= limit) above that -- which recomputes the correct answer from whatever rows
-  // arrive, regardless of how many that is. Skipping Final's own sort-then-filter here avoids
-  // sorting the same rows twice: once internally (for no benefit, since nothing downstream relies
-  // on Final's output being pre-filtered) and again in that unconditional Sort.
+  // routed here instead, and the hash map/row arena are abandoned. Always a
+  // [[SorterFallbackDestination]] regardless of `mode`: both `Partial` and `Final` hash-eligible
+  // nodes declare a sorted `outputOrdering` (see `WindowGroupLimitExec.outputOrdering`), so the
+  // fallback path's output must genuinely be sorted too, not just the normal (non-fallback) three-
+  // phase drain's output -- see [[SorterFallbackDestination]]'s own doc for how `Partial` and
+  // `Final` differ in what they do with that sorted result once built.
   protected var fallbackDestination: FallbackDestination = null
 
   // --- Shared fallback control flow -----------------------------------------------------------
@@ -207,13 +201,10 @@ trait HashGroupLimitAccumulator extends Logging {
   protected def numTasksFallbackPoorCompaction: SQLMetric
 
   /**
-   * Builds the `Final`-mode fallback destination: an unsorted, append-only, spill-capable row
-   * array. Builds the `Partial`-mode fallback destination otherwise: the same (spill-capable)
-   * sorter [[org.apache.spark.sql.execution.SortExec]] itself uses. See the concrete
-   * implementations' own `buildFallbackArray`/`buildFallbackSorter` docs for why `Final` never
-   * needs a sorter, and why each is seeded with every row already known to be kept.
+   * Builds the fallback destination's sorter -- the same (spill-capable) sorter
+   * [[org.apache.spark.sql.execution.SortExec]] itself uses -- seeded with every row already
+   * known to be kept. See the concrete implementations' own `buildFallbackSorter` docs.
    */
-  protected def buildFallbackArray(): ExternalAppendOnlyUnsafeRowArray
   protected def buildFallbackSorter(): UnsafeExternalRowSorter
 
   /**
@@ -275,22 +266,15 @@ trait HashGroupLimitAccumulator extends Logging {
   /**
    * Reached when the hash map or the row arena could no longer acquire memory. Dumps every row
    * already known to be kept, plus `pendingRow` (the row that just failed to be
-   * inserted/updated), into the fallback destination (a sorter for `Partial`, an unsorted array
-   * for `Final`; see `fallbackDestination`'s doc). Every row consumed after this point goes
-   * straight there instead of the hash map.
+   * inserted/updated), into the fallback destination (see `fallbackDestination`'s doc). Every row
+   * consumed after this point goes straight there instead of the hash map.
    */
   protected def switchToFallback(pendingRow: UnsafeRow): Unit = {
     logInfo("Hash-based window group limit falling back to sort-based: could not acquire more " +
       "memory for the hash map or the row arena.")
-    fallbackDestination = if (mode == Final) {
-      val array = buildFallbackArray()
-      array.add(pendingRow)
-      ArrayFallbackDestination(array)
-    } else {
-      val sorter = buildFallbackSorter()
-      sorter.insertRow(pendingRow)
-      SorterFallbackDestination(sorter)
-    }
+    val sorter = buildFallbackSorter()
+    sorter.insertRow(pendingRow)
+    fallbackDestination = SorterFallbackDestination(sorter)
     numTasksFallbackOOM += 1
   }
 
@@ -300,11 +284,7 @@ trait HashGroupLimitAccumulator extends Logging {
    * this check was already fully processed into the concrete accumulator's own row storage.
    */
   protected def switchToFallbackProactively(): Unit = {
-    fallbackDestination = if (mode == Final) {
-      ArrayFallbackDestination(buildFallbackArray())
-    } else {
-      SorterFallbackDestination(buildFallbackSorter())
-    }
+    fallbackDestination = SorterFallbackDestination(buildFallbackSorter())
     numTasksFallbackPoorCompaction += 1
   }
 
