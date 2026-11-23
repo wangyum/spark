@@ -296,6 +296,23 @@ trait PlanStabilitySuite extends DisableAdaptiveExecutionSuite {
       testQuery(tpcdsGroup, query, suffix)
     }
   }
+
+  /**
+   * Query names in this suite that are hash-eligible WindowGroupLimit queries (RANK()/
+   * ROW_NUMBER() <= limit) and should have their plan shape pinned under hash pushdown even
+   * though it defaults to false in production, so a regression is caught here too, not just by
+   * unit tests. Empty by default; overridden by the TPC-DS v1.4/v2.7 suites below.
+   */
+  protected def hashPushdownQueries: Set[String] = Set.empty
+
+  /** Dispatches to [[testQueryWithHashPushdown]] or [[testQuery]] per [[hashPushdownQueries]]. */
+  protected def testQueryAuto(tpcdsGroup: String, query: String, suffix: String = ""): Unit = {
+    if (hashPushdownQueries.contains(query)) {
+      testQueryWithHashPushdown(tpcdsGroup, query, suffix)
+    } else {
+      testQuery(tpcdsGroup, query, suffix)
+    }
+  }
 }
 
 @ExtendedSQLTest
@@ -303,18 +320,11 @@ class TPCDSV1_4_PlanStabilitySuite extends PlanStabilitySuite with TPCDSBase {
   override val goldenFilePath: String =
     new File(baseResourcePath, s"approved-plans-v1_4").getAbsolutePath
 
-  // q44/q70 are hash-eligible WindowGroupLimit queries (RANK()/ROW_NUMBER() <= limit); pin
-  // their plan shape under hash pushdown even though the config defaults to false, so a
-  // regression is caught here too, not just by unit tests.
-  private val hashPushdownQueries = Set("q44", "q70")
+  override protected def hashPushdownQueries: Set[String] = Set("q44", "q70")
 
   tpcdsQueries.foreach { q =>
     test(s"check simplified (tpcds-v1.4/$q)") {
-      if (hashPushdownQueries.contains(q)) {
-        testQueryWithHashPushdown("tpcds", q)
-      } else {
-        testQuery("tpcds", q)
-      }
+      testQueryAuto("tpcds", q)
     }
   }
 }
@@ -326,18 +336,11 @@ class TPCDSV1_4_PlanStabilityWithStatsSuite extends PlanStabilitySuite with TPCD
   override val goldenFilePath: String =
     new File(baseResourcePath, s"approved-plans-v1_4").getAbsolutePath
 
-  // q44/q70 are hash-eligible WindowGroupLimit queries (RANK()/ROW_NUMBER() <= limit); pin
-  // their plan shape under hash pushdown even though the config defaults to false, so a
-  // regression is caught here too, not just by unit tests.
-  private val hashPushdownQueries = Set("q44", "q70")
+  override protected def hashPushdownQueries: Set[String] = Set("q44", "q70")
 
   tpcdsQueries.foreach { q =>
     test(s"check simplified sf100 (tpcds-v1.4/$q)") {
-      if (hashPushdownQueries.contains(q)) {
-        testQueryWithHashPushdown("tpcds", q, ".sf100")
-      } else {
-        testQuery("tpcds", q, ".sf100")
-      }
+      testQueryAuto("tpcds", q, ".sf100")
     }
   }
 }
@@ -347,18 +350,11 @@ class TPCDSV2_7_PlanStabilitySuite extends PlanStabilitySuite with TPCDSBase {
   override val goldenFilePath: String =
     new File(baseResourcePath, s"approved-plans-v2_7").getAbsolutePath
 
-  // q70a is a hash-eligible WindowGroupLimit query (RANK()/ROW_NUMBER() <= limit); pin its
-  // plan shape under hash pushdown even though the config defaults to false, so a regression
-  // is caught here too, not just by unit tests.
-  private val hashPushdownQueries = Set("q70a")
+  override protected def hashPushdownQueries: Set[String] = Set("q70a")
 
   tpcdsQueriesV2_7_0.foreach { q =>
     test(s"check simplified (tpcds-v2.7.0/$q)") {
-      if (hashPushdownQueries.contains(q)) {
-        testQueryWithHashPushdown("tpcds-v2.7.0", q)
-      } else {
-        testQuery("tpcds-v2.7.0", q)
-      }
+      testQueryAuto("tpcds-v2.7.0", q)
     }
   }
 }
@@ -370,18 +366,11 @@ class TPCDSV2_7_PlanStabilityWithStatsSuite extends PlanStabilitySuite with TPCD
   override val goldenFilePath: String =
     new File(baseResourcePath, s"approved-plans-v2_7").getAbsolutePath
 
-  // q70a is a hash-eligible WindowGroupLimit query (RANK()/ROW_NUMBER() <= limit); pin its
-  // plan shape under hash pushdown even though the config defaults to false, so a regression
-  // is caught here too, not just by unit tests.
-  private val hashPushdownQueries = Set("q70a")
+  override protected def hashPushdownQueries: Set[String] = Set("q70a")
 
   tpcdsQueriesV2_7_0.foreach { q =>
     test(s"check simplified sf100 (tpcds-v2.7.0/$q)") {
-      if (hashPushdownQueries.contains(q)) {
-        testQueryWithHashPushdown("tpcds-v2.7.0", q, ".sf100")
-      } else {
-        testQuery("tpcds-v2.7.0", q, ".sf100")
-      }
+      testQueryAuto("tpcds-v2.7.0", q, ".sf100")
     }
   }
 }
