@@ -275,7 +275,8 @@ class HashRankGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPlanH
     }
   }
 
-  // Regression test for Task 4's three-phase drain: mirrors the eviction test directly above
+  // Regression test for HashRankGroupLimitAccumulator's three-phase drain (captureKeyGroupsFromMap
+  // + bucketCandidates): mirrors the eviction test directly above
   // (same per-key arrival shape, so hasEvictions ends up true for both keys), but interleaves two
   // partition keys and asserts the *exact* order finish() emits rows in, not just set membership.
   // Phase 3's bucketing pass must both (a) sort keys globally by partitionKeyOrdering and (b)
@@ -480,8 +481,9 @@ class HashRankGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPlanH
   }
 
   // Partition column is NOT ordinal 0 of childOutput (childOutput is (ts, k)) -- exercises
-  // partitionKeyOrdering's ordinal binding (see Task 2's note); a leading-column-only test would
-  // pass even with partitionKeyOrdering bound to the wrong schema.
+  // partitionKeyOrdering's ordinal binding (see HashGroupLimitAccumulator.partitionKeyOrdering's
+  // own doc); a leading-column-only test would pass even with partitionKeyOrdering bound to the
+  // wrong schema.
   test("SPARK-61804 (rank hash pushdown): globally sorted when partition column is not" +
       " ordinal 0") {
     val df = Seq((8L, 2), (5L, 1), (3L, 1), (6L, 2)).toDF("ts", "k")

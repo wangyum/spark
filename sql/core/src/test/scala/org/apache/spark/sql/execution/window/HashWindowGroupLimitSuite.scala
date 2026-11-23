@@ -113,8 +113,9 @@ class HashWindowGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPla
   }
 
   // Partition column is NOT ordinal 0 of childOutput (childOutput is (ts, v, k)) -- exercises
-  // partitionKeyOrdering's ordinal binding (see Task 2's note); a leading-column-only test would
-  // pass even with partitionKeyOrdering bound to the wrong schema.
+  // partitionKeyOrdering's ordinal binding (see HashGroupLimitAccumulator.partitionKeyOrdering's
+  // own doc); a leading-column-only test would pass even with partitionKeyOrdering bound to the
+  // wrong schema.
   test("SPARK-61804: ROW_NUMBER globally sorted when partition column is not ordinal 0") {
     val df = Seq((1L, "a", 3), (5L, "b", 1), (2L, "c", 1), (9L, "d", 3)).toDF("ts", "v", "k")
     withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
