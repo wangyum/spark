@@ -1270,15 +1270,16 @@ class HashWindowGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPla
     // (Tungsten page size, GC behavior, etc.) than the absolute sanity bound below is.
     logInfo(s"sort-based path peak execution memory for $numKeys distinct keys: $sortPeak bytes")
 
-    // Sanity bound: at the point peakMemory is sampled, live state per key is (a) its
-    // BytesToBytesMap/rowArena entry (two 8-byte longs' worth of actual payload, plus
-    // per-entry page/pointer overhead) and (b) -- specific to the three-phase drain -- one
-    // captured (partition key UnsafeRow, (orderKey, address) slot) pair, a handful of small
-    // heap objects. A generous real-world estimate for both combined together is on the order
-    // of a few hundred bytes/key; 2000 bytes/key is roughly an order of magnitude above that,
-    // loose enough to absorb normal cross-machine/JVM noise while still catching a genuine
-    // order-of-magnitude regression (e.g. an accidental quadratic blowup in
-    // captureKeyGroupsFromMap).
+    // Sanity bound. Caveat (see finishAccumulator's peakMemory.set doc): the "peakMemory"
+    // SQLMetric read above is sampled *before* captureKeyGroupsFromMap runs and only ever
+    // reflects Tungsten-managed memory (the BytesToBytesMap/rowArena entry per key -- two 8-byte
+    // longs' worth of actual payload, plus per-entry page/pointer overhead) -- it does NOT
+    // include the eager per-key captured-metadata array (partition key UnsafeRow, (orderKey,
+    // address) slot pairs) that captureKeyGroupsFromMap builds afterward. This bound therefore
+    // only guards against a regression in the Tungsten-managed side of the three-phase drain, not
+    // against the eager-capture array's own JVM-heap growth -- a 2000 bytes/key bound is still
+    // generously loose for just that (Tungsten) side alone, loose enough to absorb normal
+    // cross-machine/JVM noise while still catching an order-of-magnitude regression there.
     val maxReasonableBytesPerKey = 2000L
     val sanityBound = numKeys * maxReasonableBytesPerKey
     assert(hashPeak < sanityBound,

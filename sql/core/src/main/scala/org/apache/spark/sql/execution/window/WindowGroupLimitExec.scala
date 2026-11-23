@@ -679,9 +679,9 @@ case class WindowGroupLimitExec(
     // branch immediately, leaving destTerm.insertRow as a direct dispatch on a concrete class,
     // exactly like SortExec.doConsume's own insertRow call -- unlike routing every such row through
     // consumeRow's own virtual dispatch (through this trait) *plus* its internal null check. One
-    // check covers both `mode`s: FallbackDestination hides whether it's backed by the Partial-mode
-    // sorter or the Final-mode array (see FallbackDestination's doc), so there is nothing left for
-    // `mode` to select between here.
+    // check covers both `mode`s: FallbackDestination hides the fact that both Partial and Final
+    // now share the same sorter-backed destination (see FallbackDestination's doc), so there is
+    // nothing left for `mode` to select between here.
     val destTerm = ctx.freshName("fallbackDestination")
     val destClass = classOf[FallbackDestination].getName
 

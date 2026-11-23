@@ -790,6 +790,11 @@ class HashRankGroupLimitAccumulator(
           }
         }
       case null =>
+        // Tungsten-managed memory only (map + rowArena) -- does not include keyGroups, the
+        // eager JVM-heap array captureKeyGroupsFromMap builds below, which is deliberately not
+        // folded into this estimate (see that method's doc: it scales with the query's own
+        // numKeys/slotCount, not an unbounded multiplier, and a precise byte accounting would
+        // need a reflection-based size walk too slow to run here on every finishAccumulator).
         peakMemory.set(math.max(peakMemory.value, map.getPeakMemoryUsedBytes + rowArena.bytesUsed))
         // Phase 1: eagerly capture every key's slot metadata during the one destructive pass the
         // map's iterator allows. The candidate linked lists themselves are left untouched in
