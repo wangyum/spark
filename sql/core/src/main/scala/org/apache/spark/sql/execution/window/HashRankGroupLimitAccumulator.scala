@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.window
 
+import java.util.Arrays
+
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.TaskContext
@@ -28,7 +30,7 @@ import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray,
   UnsafeExternalRowSorter, UnsafeFixedWidthAggregationMap}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{LongType, StructField, StructType}
-import org.apache.spark.unsafe.{KVIterator, Platform}
+import org.apache.spark.unsafe.Platform
 
 /**
  * One task's worth of state for the hash-based `RANK()`/`DENSE_RANK()` top-`limit` accumulation
@@ -171,10 +173,6 @@ class HashRankGroupLimitAccumulator(
   }
   private val scratchA = newOrderKeyScratchRow()
 
-  // Reused by nextResultRow to hold the current key's cutoff slot's order-key fields,
-  // extracted once per key rather than once per candidate row -- see that method's doc.
-  private val cutoffScratch = newOrderKeyScratchRow()
-
   private def extractSlotInto(buffer: UnsafeRow, slot: Int, dest: UnsafeRow): Unit = {
     var i = 0
     while (i < numOrderCols) {
@@ -231,7 +229,6 @@ class HashRankGroupLimitAccumulator(
   private val slotCountByteOffset = bitSetWidthInBytes + slotCountOrdinal * 8L
   private val lastSlotByteOffset = bitSetWidthInBytes + lastSlotOrdinal * 8L
   private val headAddressByteOffset = bitSetWidthInBytes + headAddressOrdinal * 8L
-  private val hasEvictionsByteOffset = bitSetWidthInBytes + hasEvictionsOrdinal * 8L
 
   /** `< 0` if `orderKey` is strictly better (should rank earlier) than slot `slot`'s value. */
   private def compareToSlot(orderKey: UnsafeRow, buffer: UnsafeRow, slot: Int): Int = {
@@ -303,6 +300,41 @@ class HashRankGroupLimitAccumulator(
       }
     }
     -(lo + 1)
+  }
+
+  /**
+   * Binary-searches `slotValues` -- one [[RankKeyGroup]]'s final, best-to-worst sorted order-key
+   * rows, captured by [[captureKeyGroupsFromMap]] -- for `orderKey`, used only by
+   * [[bucketCandidates]]'s output-time bucketing pass. Deliberately a fresh, simpler
+   * implementation rather than a literal reuse of [[binarySearchSlot]]/[[binarySearchSlotSingle]]:
+   * those two read a slot's value out of the *live*, wide, per-key aggregation buffer via ordinal
+   * arithmetic (`slotOrderOrdinal`, `bitSetWidthInBytes`), a structure that no longer exists once
+   * `finishAccumulator` has called `map.free()` -- `slotValues` here is instead a plain array of
+   * independently-captured order-key rows. Always goes through [[boundOrdering]] -- not the
+   * single-column fast path those two methods special-case -- since this runs once per candidate
+   * per key during output, not once per input row, so the fast path's extra complexity isn't
+   * worth it here. Unlike [[binarySearchSlot]], a non-match needs no insertion position (there is
+   * nothing to insert into a read-only, already-finalized array), so this simply returns `-1`: the
+   * candidate's value was admitted at some point but was later evicted from the final
+   * `0 until slotCount` slots, and is correctly dropped (see the class doc's "preceding weight"
+   * argument for why a value's final slot membership, not its admission history, is the ground
+   * truth).
+   */
+  private def findSlot(slotValues: Array[UnsafeRow], orderKey: UnsafeRow): Int = {
+    var lo = 0
+    var hi = slotValues.length - 1
+    while (lo <= hi) {
+      val mid = (lo + hi) >>> 1
+      val cmp = boundOrdering.compare(orderKey, slotValues(mid))
+      if (cmp > 0) {
+        lo = mid + 1
+      } else if (cmp < 0) {
+        hi = mid - 1
+      } else {
+        return mid
+      }
+    }
+    -1
   }
 
   /**
@@ -581,12 +613,114 @@ class HashRankGroupLimitAccumulator(
     buffer.setLong(headAddressOrdinal, address)
   }
 
-  private var kvIter: KVIterator[UnsafeRow, UnsafeRow] = _
   private var fallbackIter: Iterator[InternalRow] = _
-  private var hasEvictions: Boolean = false
-  private var currentSlotCount: Int = 0
-  private var nextAddress: Long = UnsafeRowArena.NO_NEXT
   private var uncommittedOutputRows: Int = 0
+
+  /**
+   * One partition key's captured slots, built by [[captureKeyGroupsFromMap]] during Phase 1 of
+   * the non-fallback drain (see that method's doc). `slotValues` holds, for each of that key's
+   * `0 until slotCount` populated slots, that slot's order-key row -- already in best-to-worst
+   * order, the live buffer's own invariant, so unlike
+   * [[HashRowNumberGroupLimitAccumulator.RowNumberKeyGroup]]'s arbitrary heap order, no per-group
+   * re-sort is needed here. `headAddress` is the head of this key's *full* candidate linked list
+   * in `rowArena` -- every row ever admitted for this key, vastly outnumbering `slotCount` in the
+   * common tie-heavy case (see the class doc) -- bucketed into final slot order by
+   * [[bucketCandidates]] the first time [[nextResultRow]] visits this group. Deliberately omits
+   * each slot's `rowCount`: that field only matters to the admission/revalidation math that
+   * already ran during [[consumeRow]] (see [[slotWeight]]/[[revalidateTrailingSlots]]) and has
+   * nothing left to do at replay time -- [[findSlot]] only ever needs a slot's order-key value.
+   */
+  private final class RankKeyGroup(
+      val partitionKey: UnsafeRow,
+      val slotCount: Int,
+      val slotValues: Array[UnsafeRow],
+      val headAddress: Long)
+
+  // Set by Phase 1 (captureKeyGroupsFromMap) and Phase 2 (the Arrays.sort call in
+  // finishAccumulator's `case null` branch) below; consumed by Phase 3 (nextResultRow).
+  private var keyGroups: Array[RankKeyGroup] = _
+  private var groupIdx: Int = 0
+  // Per-key bucketing scratch: null means the current keyGroups(groupIdx) hasn't been bucketed
+  // yet, built lazily by bucketCandidates the first time nextResultRow visits a new group (so a
+  // key this iterator never reaches never pays the bucketing cost).
+  private var bucketedAddresses: Array[ArrayBuffer[Long]] = _
+  private var bucketSlot: Int = 0
+  private var bucketPos: Int = 0
+
+  // Reused across every group's Phase 3 bucketing walk to read a candidate row's bytes out of
+  // rowArena -- a plain childOutput-shaped row, unlike extractSlotInto/scratchA, which only know
+  // how to read the live aggregation buffer's wide per-key slot layout and so cannot be reused
+  // for a row pulled out of the arena.
+  private val candidateScratchRow = new UnsafeRow(childOutput.length)
+
+  /**
+   * Phase 1 of the non-fallback drain: makes the single destructive pass `map.iterator()` allows,
+   * eagerly copying out each key's small metadata -- its partition key, and each of its
+   * `0 until slotCount` populated slots' order-key value (via [[extractSlotInto]], into a *fresh*
+   * [[newOrderKeyScratchRow]] per slot -- never one of the class's reused scratch fields, which
+   * would make every captured slot alias the same buffer and silently compare equal) -- into an
+   * ordinary JVM-heap array. Deliberately does *not* walk the candidate linked list here: a key's
+   * candidate count can vastly outnumber `slotCount` (see the class doc), so materializing it now
+   * rather than lazily per-key in Phase 3 would defeat the point of keeping `rowArena` alive
+   * across this drain. By the time this runs (the non-fallback `case null` branch), every
+   * remaining key has `slotCount >= 1` (see the class doc's admission argument: a key's very
+   * first row is always admitted, and a failed `rowArena.appendLinked` for it would have already
+   * triggered `switchToFallback` for the whole accumulator) -- so every captured group here always
+   * has at least one slot, though nothing below depends on that not being the case.
+   *
+   * `mapIter.getKey` is a view into the iterator's own reused buffer, and must be `.copy()`-ed
+   * before being stored here -- exactly like [[drainCandidatesAndFreeStructures]] already does --
+   * since the very next `mapIter.next()` call overwrites it in place.
+   */
+  private def captureKeyGroupsFromMap(): Array[RankKeyGroup] = {
+    val groups = new ArrayBuffer[RankKeyGroup](map.getNumKeys())
+    val mapIter = map.iterator()
+    while (mapIter.next()) {
+      val buffer = mapIter.getValue
+      val slotCount = buffer.getLong(slotCountOrdinal).toInt
+      val slotValues = new Array[UnsafeRow](slotCount)
+      var slot = 0
+      while (slot < slotCount) {
+        val orderKey = newOrderKeyScratchRow()
+        extractSlotInto(buffer, slot, orderKey)
+        slotValues(slot) = orderKey
+        slot += 1
+      }
+      val headAddress = buffer.getLong(headAddressOrdinal)
+      groups += new RankKeyGroup(mapIter.getKey.copy(), slotCount, slotValues, headAddress)
+    }
+    groups.toArray
+  }
+
+  /**
+   * Phase 3's per-key bucketing pass, run by [[nextResultRow]] the first time it advances onto a
+   * new `group`: walks `group`'s *entire* candidate linked list exactly once (not once per slot,
+   * which would make a key's total cost `O(candidates * slotCount)` instead of
+   * `O(candidates + slotCount log slotCount)`), binary-searching ([[findSlot]]) each candidate's
+   * order key against `group.slotValues` to find which final slot (if any) it belongs to. A
+   * candidate whose value isn't found in `group.slotValues` was admitted at some point but had
+   * its slot evicted later (see the class doc's "preceding weight" argument for why dropping it is
+   * correct) -- unconditionally, regardless of whether this key ever actually had an eviction,
+   * unlike the old `hasEvictions`-gated filter this replaces: a key with `hasEvictions = false`
+   * still has its candidates in arbitrary insertion order and must be bucketed into slot order
+   * exactly like a key with evictions, since the downstream `Sort` this plan removes used to be
+   * the thing imposing that order.
+   */
+  private def bucketCandidates(group: RankKeyGroup): Unit = {
+    bucketedAddresses = Array.fill(group.slotCount)(new ArrayBuffer[Long])
+    var address = group.headAddress
+    while (address != UnsafeRowArena.NO_NEXT) {
+      rowArena.getRow(address, candidateScratchRow)
+      val orderKey = orderKeyProjection(candidateScratchRow)
+      val slot = findSlot(group.slotValues, orderKey)
+      if (slot >= 0) {
+        bucketedAddresses(slot) += address
+      }
+      address = rowArena.getNext(address)
+    }
+    bucketSlot = 0
+    bucketPos = 0
+  }
 
   override def finishAccumulator(): Unit = {
     fallbackDestination match {
@@ -611,7 +745,21 @@ class HashRankGroupLimitAccumulator(
         }
       case null =>
         peakMemory.set(math.max(peakMemory.value, map.getPeakMemoryUsedBytes + rowArena.bytesUsed))
-        kvIter = map.iterator()
+        // Phase 1: eagerly capture every key's slot metadata during the one destructive pass the
+        // map's iterator allows. The candidate linked lists themselves are left untouched in
+        // rowArena for Phase 3 to walk directly.
+        keyGroups = captureKeyGroupsFromMap()
+        // Phase 2: sort the captured keys globally by partitionSpec. Ascending by
+        // partitionKeyOrdering already IS the desired final output order -- do not invert it.
+        Arrays.sort(keyGroups, (a: RankKeyGroup, b: RankKeyGroup) =>
+          partitionKeyOrdering.compare(a.partitionKey, b.partitionKey))
+        // The map's own entries are no longer needed -- everything required to produce output is
+        // now in keyGroups/rowArena. rowArena itself stays alive: Phase 3 still needs it to walk
+        // each key's candidate linked list and materialize rows from the addresses it finds there
+        // (it frees itself via its own task-completion listener, see UnsafeRowArena).
+        map.free()
+        groupIdx = 0
+        bucketedAddresses = null
     }
     // Mirrors SortExec.recordSortMetrics/HashAggregateCodegenHelper.finishAggregate: feeds this
     // operator's peak Tungsten usage into the Stage UI/REST API/SparkListener-visible task metric,
@@ -633,44 +781,33 @@ class HashRankGroupLimitAccumulator(
       }
     } else {
       while (true) {
-        if (nextAddress != UnsafeRowArena.NO_NEXT) {
-          val addr = nextAddress
-          nextAddress = rowArena.getRowAndNext(addr, resultRow)
-          if (!hasEvictions) {
-            uncommittedOutputRows += 1
-            if (uncommittedOutputRows == HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE) {
-              numOutputRows += HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE
-              uncommittedOutputRows = 0
-            }
-            return true
-          } else if (currentSlotCount > 0) {
-            val orderKey = orderKeyProjection(resultRow)
-            if (boundOrdering.compare(orderKey, cutoffScratch) <= 0) {
-              uncommittedOutputRows += 1
-              if (uncommittedOutputRows ==
-                  HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE) {
-                numOutputRows += HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE
-                uncommittedOutputRows = 0
-              }
-              return true
-            }
-          }
-        } else if (kvIter != null && kvIter.next()) {
-          val currentBuffer = kvIter.getValue
-          val bObj = currentBuffer.getBaseObject
-          val bOff = currentBuffer.getBaseOffset
-          currentSlotCount = Platform.getLong(bObj, bOff + slotCountByteOffset).toInt
-          hasEvictions = Platform.getLong(bObj, bOff + hasEvictionsByteOffset) != 0L
-          if (hasEvictions && currentSlotCount > 0) {
-            extractSlotInto(currentBuffer, currentSlotCount - 1, cutoffScratch)
-          }
-          nextAddress = Platform.getLong(bObj, bOff + headAddressByteOffset)
-        } else {
+        if (groupIdx >= keyGroups.length) {
           if (uncommittedOutputRows > 0) {
             numOutputRows += uncommittedOutputRows
             uncommittedOutputRows = 0
           }
           return false
+        }
+        val group = keyGroups(groupIdx)
+        if (bucketedAddresses == null) {
+          bucketCandidates(group)
+        }
+        if (bucketSlot >= group.slotCount) {
+          groupIdx += 1
+          bucketedAddresses = null
+        } else if (bucketPos >= bucketedAddresses(bucketSlot).length) {
+          bucketSlot += 1
+          bucketPos = 0
+        } else {
+          val address = bucketedAddresses(bucketSlot)(bucketPos)
+          bucketPos += 1
+          rowArena.getRow(address, resultRow)
+          uncommittedOutputRows += 1
+          if (uncommittedOutputRows == HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE) {
+            numOutputRows += HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE
+            uncommittedOutputRows = 0
+          }
+          return true
         }
       }
       false

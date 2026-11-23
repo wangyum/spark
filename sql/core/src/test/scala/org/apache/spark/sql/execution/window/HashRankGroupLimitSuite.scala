@@ -275,6 +275,59 @@ class HashRankGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPlanH
     }
   }
 
+  // Regression test for Task 4's three-phase drain: mirrors the eviction test directly above
+  // (same per-key arrival shape, so hasEvictions ends up true for both keys), but interleaves two
+  // partition keys and asserts the *exact* order finish() emits rows in, not just set membership.
+  // Phase 3's bucketing pass must both (a) sort keys globally by partitionKeyOrdering and (b)
+  // bucket each key's surviving candidates into slot order (best-to-worst, ts desc) -- not raw
+  // linked-list insertion order, which here would be the reverse of arrival (most-recently
+  // admitted candidate is always prepended to the head of the list).
+  test("SPARK-61804 (rank hash pushdown): finish() emits rows globally sorted by key, then in" +
+      " slot order within each key, when every key has evictions (hasEvictions=true)") {
+    withStandaloneTaskContext(budgetBytes = Long.MaxValue) {
+      val accumulator = newAccumulator(new DenseRank(), limit = 2)
+      val rowProjection = UnsafeProjection.create(childOutput.map(_.dataType).toArray)
+      // Both keys 1 and 2 go through the same arrival shape as the test above (5, 3, 10 -- 3 is
+      // evicted once 10 arrives), interleaved row-by-row across the two keys.
+      Seq(
+        (2, 5L), (1, 5L),
+        (2, 3L), (1, 3L),
+        (2, 10L), (1, 10L)
+      ).foreach { case (k, ts) =>
+        accumulator.consumeRow(rowProjection(InternalRow(k, ts)).copy())
+      }
+      val result = accumulator.finish().map(_.copy()).toSeq
+      val actual = result.map(r => (r.getInt(0), r.getLong(1)))
+      // Key 1 before key 2 (ascending partitionKeyOrdering); within each key, ts=10 (best) before
+      // ts=5 (worst surviving slot) -- ts=3 was evicted and must not appear at all.
+      assert(actual == Seq((1, 10L), (1, 5L), (2, 10L), (2, 5L)),
+        s"expected globally key-sorted, then slot-ordered output, got $actual")
+    }
+  }
+
+  // Companion to the test above for the hasEvictions=false fast path: Step 2's bucketing pass is
+  // unconditional, so a key that never had a slot evicted must still be bucketed into true slot
+  // order rather than emitted in raw linked-list (reverse-arrival) order -- the gap the old
+  // `!hasEvictions` branch in nextResultRow left uncovered, since that branch skipped sorting
+  // entirely whenever no eviction had ever occurred for a key.
+  test("SPARK-61804 (rank hash pushdown): finish() still buckets into slot order when no" +
+      " eviction ever occurs (hasEvictions=false fast path)") {
+    withStandaloneTaskContext(budgetBytes = Long.MaxValue) {
+      val accumulator = newAccumulator(new Rank(), limit = 5)
+      val rowProjection = UnsafeProjection.create(childOutput.map(_.dataType).toArray)
+      // 4 distinct values, limit=5: the slot array never reaches capacity, so hasEvictions never
+      // flips to true. Arrival order is deliberately not sorted -- raw linked-list order (most
+      // recent first) would be 3, 9, 1, 5, which does not match the required ts-desc slot order.
+      Seq((1, 5L), (1, 1L), (1, 9L), (1, 3L)).foreach { case (k, ts) =>
+        accumulator.consumeRow(rowProjection(InternalRow(k, ts)).copy())
+      }
+      val result = accumulator.finish().map(_.copy()).toSeq
+      val tsValues = result.map(_.getLong(1))
+      assert(tsValues == Seq(9L, 5L, 3L, 1L),
+        s"expected slot order (ts desc) output even with hasEvictions=false, got $tsValues")
+    }
+  }
+
   // Routing a genuine row-arena OOM into the fallback destination (a sorter under Partial, an
   // unsorted array under Final -- see FallbackDestination) is entirely shared
   // HashGroupLimitAccumulator trait behavior; the deeper regression coverage for the
@@ -369,6 +422,35 @@ class HashRankGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPlanH
   private def topKByDenseRank(df: DataFrame, k: Int) =
     df.selectExpr("*", s"dense_rank() over (partition by key order by ts desc) as rk")
       .where(s"rk <= $k").drop("rk")
+
+  // Parameterized-column variant of topKByRank, for tests whose DataFrame doesn't use this
+  // suite's usual "key"/"ts" column names -- in particular the "partition column is not ordinal
+  // 0" test below, which needs the partition column to NOT be named/positioned like the other
+  // SQL-level tests' convention.
+  private def topKByRank(df: DataFrame, partitionCol: String, orderCol: String, k: Int) =
+    df.selectExpr("*", s"rank() over (partition by $partitionCol order by $orderCol desc) as rk")
+      .where(s"rk <= $k").drop("rk")
+
+  test("SPARK-61804 (rank hash pushdown): RANK hash output is globally sorted by partition" +
+      " key") {
+    val df = Seq((2, 8L), (1, 5L), (1, 3L), (2, 6L)).toDF("key", "ts")
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
+      val out = topKByRank(df, 1).collect().map(r => (r.getInt(0), r.getLong(1))).toSeq
+      assert(out == Seq((1, 5L), (2, 8L)), s"expected output sorted by key (1, 2), got $out")
+    }
+  }
+
+  // Partition column is NOT ordinal 0 of childOutput (childOutput is (ts, k)) -- exercises
+  // partitionKeyOrdering's ordinal binding (see Task 2's note); a leading-column-only test would
+  // pass even with partitionKeyOrdering bound to the wrong schema.
+  test("SPARK-61804 (rank hash pushdown): globally sorted when partition column is not" +
+      " ordinal 0") {
+    val df = Seq((8L, 2), (5L, 1), (3L, 1), (6L, 2)).toDF("ts", "k")
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
+      val out = topKByRank(df, "k", "ts", 1).collect().map(r => (r.getInt(1), r.getLong(0))).toSeq
+      assert(out == Seq((1, 5L), (2, 8L)), s"expected output sorted by key (1, 2), got $out")
+    }
+  }
 
   test("SPARK-61804 (rank hash pushdown): RANK() <= 2 hash path matches sort-based path," +
       " including a tie group wider than the limit") {
