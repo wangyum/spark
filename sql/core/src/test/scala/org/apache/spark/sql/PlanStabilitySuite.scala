@@ -284,6 +284,18 @@ trait PlanStabilitySuite extends DisableAdaptiveExecutionSuite {
       }
     }
   }
+
+  /**
+   * Same as [[testQuery]], but additionally enables hash pushdown for window group limits.
+   * Used to pin the plan shape of hash-eligible WindowGroupLimit queries even while
+   * WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED defaults to false in production.
+   */
+  protected def testQueryWithHashPushdown(
+      tpcdsGroup: String, query: String, suffix: String = ""): Unit = {
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
+      testQuery(tpcdsGroup, query, suffix)
+    }
+  }
 }
 
 @ExtendedSQLTest
@@ -291,9 +303,18 @@ class TPCDSV1_4_PlanStabilitySuite extends PlanStabilitySuite with TPCDSBase {
   override val goldenFilePath: String =
     new File(baseResourcePath, s"approved-plans-v1_4").getAbsolutePath
 
+  // q44/q70 are hash-eligible WindowGroupLimit queries (RANK()/ROW_NUMBER() <= limit); pin
+  // their plan shape under hash pushdown even though the config defaults to false, so a
+  // regression is caught here too, not just by unit tests.
+  private val hashPushdownQueries = Set("q44", "q70")
+
   tpcdsQueries.foreach { q =>
     test(s"check simplified (tpcds-v1.4/$q)") {
-      testQuery("tpcds", q)
+      if (hashPushdownQueries.contains(q)) {
+        testQueryWithHashPushdown("tpcds", q)
+      } else {
+        testQuery("tpcds", q)
+      }
     }
   }
 }
@@ -305,9 +326,18 @@ class TPCDSV1_4_PlanStabilityWithStatsSuite extends PlanStabilitySuite with TPCD
   override val goldenFilePath: String =
     new File(baseResourcePath, s"approved-plans-v1_4").getAbsolutePath
 
+  // q44/q70 are hash-eligible WindowGroupLimit queries (RANK()/ROW_NUMBER() <= limit); pin
+  // their plan shape under hash pushdown even though the config defaults to false, so a
+  // regression is caught here too, not just by unit tests.
+  private val hashPushdownQueries = Set("q44", "q70")
+
   tpcdsQueries.foreach { q =>
     test(s"check simplified sf100 (tpcds-v1.4/$q)") {
-      testQuery("tpcds", q, ".sf100")
+      if (hashPushdownQueries.contains(q)) {
+        testQueryWithHashPushdown("tpcds", q, ".sf100")
+      } else {
+        testQuery("tpcds", q, ".sf100")
+      }
     }
   }
 }
@@ -317,9 +347,18 @@ class TPCDSV2_7_PlanStabilitySuite extends PlanStabilitySuite with TPCDSBase {
   override val goldenFilePath: String =
     new File(baseResourcePath, s"approved-plans-v2_7").getAbsolutePath
 
+  // q70a is a hash-eligible WindowGroupLimit query (RANK()/ROW_NUMBER() <= limit); pin its
+  // plan shape under hash pushdown even though the config defaults to false, so a regression
+  // is caught here too, not just by unit tests.
+  private val hashPushdownQueries = Set("q70a")
+
   tpcdsQueriesV2_7_0.foreach { q =>
     test(s"check simplified (tpcds-v2.7.0/$q)") {
-      testQuery("tpcds-v2.7.0", q)
+      if (hashPushdownQueries.contains(q)) {
+        testQueryWithHashPushdown("tpcds-v2.7.0", q)
+      } else {
+        testQuery("tpcds-v2.7.0", q)
+      }
     }
   }
 }
@@ -331,9 +370,18 @@ class TPCDSV2_7_PlanStabilityWithStatsSuite extends PlanStabilitySuite with TPCD
   override val goldenFilePath: String =
     new File(baseResourcePath, s"approved-plans-v2_7").getAbsolutePath
 
+  // q70a is a hash-eligible WindowGroupLimit query (RANK()/ROW_NUMBER() <= limit); pin its
+  // plan shape under hash pushdown even though the config defaults to false, so a regression
+  // is caught here too, not just by unit tests.
+  private val hashPushdownQueries = Set("q70a")
+
   tpcdsQueriesV2_7_0.foreach { q =>
     test(s"check simplified sf100 (tpcds-v2.7.0/$q)") {
-      testQuery("tpcds-v2.7.0", q, ".sf100")
+      if (hashPushdownQueries.contains(q)) {
+        testQueryWithHashPushdown("tpcds-v2.7.0", q, ".sf100")
+      } else {
+        testQuery("tpcds-v2.7.0", q, ".sf100")
+      }
     }
   }
 }
