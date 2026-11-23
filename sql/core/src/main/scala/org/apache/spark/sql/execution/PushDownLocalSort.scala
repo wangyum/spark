@@ -141,14 +141,16 @@ object PushDownLocalSort extends Rule[SparkPlan] {
     // saved sort. Only cross them when explicitly enabled. `FilterExec` additionally needs the
     // determinism guard, for the same reason as the project above.
     case f: FilterExec => throughCardinalityReducer && f.condition.deterministic
-    // A hash-eligible WindowGroupLimitExec's output order is unrelated to its input order (see
-    // its own outputOrdering/isHashEligible docs): its per-key hash accumulator drains in
-    // whatever order its internal map/heap happens to iterate, not the order rows arrived in.
-    // Crossing it would let `apply` drop the protective Sort that EnsureRequirements places
-    // directly above it (inserted precisely because outputOrdering is Nil in that mode) under the
-    // false assumption that sorting its input also sorts its output -- silently feeding the real
-    // WindowExec above unordered rows. Only a non-hash-eligible node (outputOrdering ==
-    // child.outputOrdering) may still be crossed, exactly as before.
+    // A hash-eligible WindowGroupLimitExec's output order is fixed (partitionSpec ++ orderSpec,
+    // produced by its own per-key hash accumulator's sort -- see its own outputOrdering/
+    // isHashEligible docs) and unrelated to its input order: its requiredChildOrdering is
+    // Seq(Nil), so it imposes no ordering requirement on its child in the first place. Crossing it
+    // would let `apply` push a wider sort below it under the false assumption that sorting the
+    // input also changes (or is otherwise relevant to) the output -- silently feeding the real
+    // WindowExec above rows sorted by the wrong key, since the output order it actually produces
+    // doesn't depend on whatever order its input happens to be in. Only a non-hash-eligible node
+    // (outputOrdering == child.outputOrdering, i.e. output order *is* input order) may still be
+    // crossed, exactly as before.
     case w: WindowGroupLimitExec => throughCardinalityReducer && !w.isHashEligible
     // Pushing a wider sort under a window refines the input order the window sees within ties of
     // its own `ORDER BY`. For order-sensitive window functions (`first_value`/`last_value`/

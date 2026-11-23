@@ -306,11 +306,11 @@ abstract class PushDownLocalSortSuiteBase
 
   // Regression test for a deep-review finding: isOrderPreserving's WindowGroupLimitExec case only
   // checked throughCardinalityReducer, with no reference to isHashEligible. A hash-eligible
-  // WindowGroupLimitExec's outputOrdering is Nil (its per-key hash accumulator drains in whatever
-  // order its internal map happens to iterate, unrelated to input order) -- crossing it would let
-  // `apply` drop the protective Sort EnsureRequirements places directly above it (inserted
-  // precisely because outputOrdering is Nil), silently feeding the real WindowExec above unordered
-  // rows. This must never happen, even with the cardinality-reducer flag explicitly enabled.
+  // WindowGroupLimitExec's outputOrdering is fixed (partitionSpec ++ orderSpec, produced by its
+  // own per-key hash accumulator's sort) and unrelated to its input order -- crossing it would let
+  // `apply` push a wider sort below it under the false assumption that doing so changes the
+  // output, silently feeding the real WindowExec above rows sorted by the wrong key. This must
+  // never happen, even with the cardinality-reducer flag explicitly enabled.
   test("Cardinality reducer: do not cross a hash-eligible WindowGroupLimitExec even when" +
       " explicitly enabled, since its output order is unrelated to its input order") {
     val a = AttributeReference("a", IntegerType)()
