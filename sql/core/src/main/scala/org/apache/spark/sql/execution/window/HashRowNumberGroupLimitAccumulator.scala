@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.window
 
+import java.util.Arrays
+
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.TaskContext
@@ -28,7 +30,6 @@ import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray,
   UnsafeExternalRowSorter, UnsafeFixedWidthAggregationMap}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{LongType, StructField, StructType}
-import org.apache.spark.unsafe.{KVIterator, Platform}
 
 /**
  * One task's worth of state for the hash-based top-`limit` `ROW_NUMBER()` accumulation described
@@ -161,7 +162,6 @@ class HashRowNumberGroupLimitAccumulator(
   protected val isSingleColNullable = numOrderCols == 1 && orderSpec.head.child.nullable
   protected val bitSetWidthInBytes =
     UnsafeRow.calculateBitSetWidthInBytes(bufferSchema.length)
-  private val heapSizeByteOffset = bitSetWidthInBytes + heapSizeOrdinal * 8L
 
   /** Writes `src`'s (0-based) order-key fields into slot `slot` of `buffer`. */
   private def writeSlotFrom(buffer: UnsafeRow, slot: Int, src: UnsafeRow): Unit = {
@@ -411,12 +411,65 @@ class HashRowNumberGroupLimitAccumulator(
     buffer.setLong(slotAddrOrdinal(slot), address)
   }
 
-  private var kvIter: KVIterator[UnsafeRow, UnsafeRow] = _
   private var fallbackIter: Iterator[InternalRow] = _
-  private var currentBuffer: UnsafeRow = _
-  private var currentHeapSize: Int = 0
-  private var nextSlot: Int = 0
   private var uncommittedOutputRows: Int = 0
+
+  /**
+   * One partition key's captured winners, built by [[captureKeyGroupsFromMap]] during Phase 1 of
+   * the non-fallback drain (see that method's doc). `slots` holds, for each of that key's up-to-
+   * `limit` kept rows, its order-key fields (projected into the same 0-based-ordinal shape
+   * [[boundOrdering]] compares, via a *fresh* [[newOrderKeyScratchRow]] per slot -- never one of
+   * the class's reused `scratchA`/`scratchB`, which would make every captured slot alias the same
+   * buffer and silently compare equal) paired with that row's `rowArena` address. `slots` starts
+   * in heap order (arbitrary w.r.t. `orderSpec`) and is sorted in place, by [[boundOrdering]], the
+   * first time [[nextResultRow]] visits this group -- not eagerly in Phase 1, so a query that
+   * never reads far enough to reach a given key never pays for sorting it.
+   */
+  private final class RowNumberKeyGroup(
+      val partitionKey: UnsafeRow,
+      val slots: Array[(UnsafeRow, Long)])
+
+  // Set by Phase 1 (captureKeyGroupsFromMap) and Phase 2 (the Arrays.sort call in
+  // finishAccumulator's `case null` branch) below; consumed by Phase 3 (nextResultRow).
+  private var keyGroups: Array[RowNumberKeyGroup] = _
+  private var groupIdx: Int = 0
+  private var slotIdx: Int = 0
+
+  /**
+   * Phase 1 of the non-fallback drain: makes the single destructive pass `map.iterator()` allows,
+   * eagerly copying out each key's small metadata (its partition key, and its up-to-`limit`
+   * (orderKey, arena address) pairs) into an ordinary JVM-heap array -- bounded by
+   * `numKeys * limit`, the same order of magnitude as [[drainWinnersAndFreeStructures]]'s own
+   * winners buffer -- so the map itself can be freed before Phase 3 starts streaming rows out.
+   * Keys with `heapSize == 0` (see `emptyBuffer`'s doc: inserted but never successfully populated)
+   * are skipped, matching the old `kvIter`-based walk's implicit behavior of never visiting slots
+   * `0 until 0`.
+   *
+   * `mapIter.getKey` is a view into the iterator's own reused buffer, and must be `.copy()`-ed
+   * before being stored here -- exactly like [[drainWinnersAndFreeStructures]] already does --
+   * since the very next `mapIter.next()` call overwrites it in place.
+   */
+  private def captureKeyGroupsFromMap(): Array[RowNumberKeyGroup] = {
+    val groups = new ArrayBuffer[RowNumberKeyGroup](map.getNumKeys())
+    val mapIter = map.iterator()
+    while (mapIter.next()) {
+      val buffer = mapIter.getValue
+      val heapSize = buffer.getLong(heapSizeOrdinal).toInt
+      if (heapSize > 0) {
+        val slots = new Array[(UnsafeRow, Long)](heapSize)
+        var slot = 0
+        while (slot < heapSize) {
+          val orderKey = newOrderKeyScratchRow()
+          extractSlotInto(buffer, slot, orderKey)
+          val address = buffer.getLong(slotAddrOrdinal(slot))
+          slots(slot) = (orderKey, address)
+          slot += 1
+        }
+        groups += new RowNumberKeyGroup(mapIter.getKey.copy(), slots)
+      }
+    }
+    groups.toArray
+  }
 
   override def finishAccumulator(): Unit = {
     fallbackDestination match {
@@ -439,7 +492,20 @@ class HashRowNumberGroupLimitAccumulator(
         }
       case null =>
         peakMemory.set(math.max(peakMemory.value, map.getPeakMemoryUsedBytes + rowArena.bytesUsed))
-        kvIter = map.iterator()
+        // Phase 1: eagerly capture every key's metadata during the one destructive pass the map's
+        // iterator allows.
+        keyGroups = captureKeyGroupsFromMap()
+        // Phase 2: sort the captured keys globally by partitionSpec. Ascending by
+        // partitionKeyOrdering already IS the desired final output order -- do not invert it.
+        Arrays.sort(keyGroups, (a: RowNumberKeyGroup, b: RowNumberKeyGroup) =>
+          partitionKeyOrdering.compare(a.partitionKey, b.partitionKey))
+        // The map's own entries are no longer needed -- everything required to produce output is
+        // now in keyGroups/rowArena. rowArena itself stays alive: Phase 3 still needs it to
+        // materialize rows from the addresses captured above (it frees itself via its own
+        // task-completion listener, see UnsafeRowArena).
+        map.free()
+        groupIdx = 0
+        slotIdx = 0
     }
     // Mirrors SortExec.recordSortMetrics/HashAggregateCodegenHelper.finishAggregate: feeds this
     // operator's peak Tungsten usage into the Stage UI/REST API/SparkListener-visible task metric,
@@ -461,12 +527,28 @@ class HashRowNumberGroupLimitAccumulator(
       }
     } else {
       while (true) {
-        if (nextSlot < currentHeapSize) {
-          val bObj = currentBuffer.getBaseObject
-          val bOff = currentBuffer.getBaseOffset
-          val addrOffset = bOff + bitSetWidthInBytes + slotAddrOrdinal(nextSlot) * 8L
-          val address = Platform.getLong(bObj, addrOffset)
-          nextSlot += 1
+        if (groupIdx >= keyGroups.length) {
+          if (uncommittedOutputRows > 0) {
+            numOutputRows += uncommittedOutputRows
+            uncommittedOutputRows = 0
+          }
+          return false
+        }
+        val group = keyGroups(groupIdx)
+        if (slotIdx >= group.slots.length) {
+          groupIdx += 1
+          slotIdx = 0
+        } else {
+          // Phase 3: stream rows out key-by-key, in the Phase 2 global order. The first time this
+          // group is visited, sort its own slots by orderSpec (ascending by boundOrdering already
+          // IS the desired final per-partition row order -- do not invert it) -- lazily, not
+          // eagerly in Phase 1, so a key this iterator never reaches never pays the sort cost.
+          if (slotIdx == 0 && group.slots.length > 1) {
+            Arrays.sort(group.slots, (a: (UnsafeRow, Long), b: (UnsafeRow, Long)) =>
+              boundOrdering.compare(a._1, b._1))
+          }
+          val address = group.slots(slotIdx)._2
+          slotIdx += 1
           uncommittedOutputRows += 1
           if (uncommittedOutputRows == HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE) {
             numOutputRows += HashGroupLimitAccumulator.OUTPUT_ROWS_METRIC_BATCH_SIZE
@@ -474,18 +556,6 @@ class HashRowNumberGroupLimitAccumulator(
           }
           rowArena.getRow(address, resultRow)
           return true
-        } else if (kvIter != null && kvIter.next()) {
-          currentBuffer = kvIter.getValue
-          val bObj = currentBuffer.getBaseObject
-          val bOff = currentBuffer.getBaseOffset
-          currentHeapSize = Platform.getLong(bObj, bOff + heapSizeByteOffset).toInt
-          nextSlot = 0
-        } else {
-          if (uncommittedOutputRows > 0) {
-            numOutputRows += uncommittedOutputRows
-            uncommittedOutputRows = 0
-          }
-          return false
         }
       }
       false

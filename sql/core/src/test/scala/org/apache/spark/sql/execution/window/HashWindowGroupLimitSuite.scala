@@ -98,6 +98,32 @@ class HashWindowGroupLimitSuite extends SharedSparkSession with AdaptiveSparkPla
     }
   }
 
+  test("SPARK-61804: ROW_NUMBER hash path outputs globally sorted rows without fallback") {
+    // Keys 3,1,2 arrive interleaved; only ts=9 for k=3 wins.
+    val df = Seq((3, 1L), (1, 5L), (2, 7L), (3, 9L), (1, 2L)).toDF("k", "ts")
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
+      val accPlan = dedupLatest(df).queryExecution.executedPlan
+      assert(collectWithSubqueries(accPlan) {
+        case w: WindowGroupLimitExec if w.isHashEligible => w
+      }.nonEmpty)
+      val out = dedupLatest(df).collect().map(r => (r.getInt(0), r.getLong(1))).toSeq
+      assert(out == Seq((1, 5L), (2, 7L), (3, 9L)),
+        s"output must be sorted by (k asc, ts desc within k), got $out")
+    }
+  }
+
+  // Partition column is NOT ordinal 0 of childOutput (childOutput is (ts, v, k)) -- exercises
+  // partitionKeyOrdering's ordinal binding (see Task 2's note); a leading-column-only test would
+  // pass even with partitionKeyOrdering bound to the wrong schema.
+  test("SPARK-61804: ROW_NUMBER globally sorted when partition column is not ordinal 0") {
+    val df = Seq((1L, "a", 3), (5L, "b", 1), (2L, "c", 1), (9L, "d", 3)).toDF("ts", "v", "k")
+    withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
+      val out = df.selectExpr("*", "row_number() over (partition by k order by ts desc) as rn")
+        .where("rn = 1").drop("rn").collect().map(r => (r.getInt(2), r.getLong(0))).toSeq
+      assert(out == Seq((1, 5L), (3, 9L)), s"got $out")
+    }
+  }
+
   test("SPARK-61804: global top-1 (empty partition spec) uses hash path") {
     val df = Seq((1L, "a"), (5L, "b"), (3L, "c")).toDF("ts", "v")
     withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PUSHDOWN_ENABLED.key -> "true") {
