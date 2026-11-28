@@ -23,19 +23,26 @@ import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.SparkSession
 
 /**
- * Benchmark reading a Parquet binary column whose per-row values vary in size (5-20MB each,
- * e.g. image blobs of differing resolution), matching the shape that originally motivated
- * GH-3988: `OnHeapColumnVector`'s backing byte[] grows by repeated 2x-doubling-and-copy as each
- * oversized value is appended one page at a time, since the vector starts from a small default
- * capacity and has no prior knowledge of how large a single value will be. A CPU profile of this
- * exact shape attributed ~25-35% of samples to this doubling-and-copy pattern (array allocation
- * zeroing + `System.arraycopy`), dwarfing decompression itself.
+ * Benchmark reading a binary column whose per-row values vary in size (5-10MB each, e.g. image
+ * blobs of differing resolution), matching the shape that originally motivated this whole
+ * investigation: Parquet vectorized reads of large per-row binary data were observed to be
+ * noticeably slower than ORC reads of the same shape. That gap traced back to GH-3988:
+ * `OnHeapColumnVector`'s backing byte[] grows by repeated 2x-doubling-and-copy as each oversized
+ * value is appended one page at a time, since the vector starts from a small default capacity
+ * and has no prior knowledge of how large a single value will be. A CPU profile of this exact
+ * shape attributed ~25-35% of samples to this doubling-and-copy pattern (array allocation
+ * zeroing + `System.arraycopy`), dwarfing decompression itself. This benchmark includes an ORC
+ * case alongside the two Parquet cases so the Parquet-vs-ORC gap itself (not just the
+ * before/after-fix Parquet delta) is visible in one table.
  *
  * apache/parquet-java#3990 exposes `PageReader.getTotalUncompressedSize()` (summed alongside the
  * existing `getTotalValueCount()`), letting a reader compute this column chunk's average
  * uncompressed bytes/value *before* decoding any page. This benchmark pairs that with a
  * consumer-side patch to `VectorizedColumnReader.readBatch()` that pre-sizes the backing array
- * once per batch using that average, instead of letting it grow via repeated doubling.
+ * once per batch using that average, instead of letting it grow via repeated doubling. The ORC
+ * case is identical in both the baseline and feature passes of the surrounding A/B workflow
+ * (ORC's reader is untouched by this patch) -- it's included as a fixed reference point, not
+ * something expected to change between the two passes.
  *
  * To run this benchmark:
  * {{{
@@ -77,31 +84,39 @@ object ParquetLargeBinaryVariableSizeReadBenchmark extends SqlBasedBenchmark {
   private val minMB = 5
   private val maxMB = 10
 
+  private def makeData() = {
+    import spark.implicits._
+    spark.range(rows).mapPartitions { it =>
+      val rnd2 = new Random(42)
+      it.map { _ =>
+        val mb = minMB + rnd2.nextInt(maxMB - minMB + 1)
+        val bytes = new Array[Byte](mb * 1024 * 1024)
+        rnd2.nextBytes(bytes)
+        bytes
+      }
+    }.toDF("c1")
+  }
+
   private def readBenchmark(): Unit = {
     val benchmark = new Benchmark(
       s"Large Binary Read (variable 5-10MB/value, rows=$rows)", rows, output = output)
 
-    withTempPath { dir =>
-      import spark.implicits._
-      val rnd = new Random(42)
-      spark.range(rows).mapPartitions { it =>
-        val rnd2 = new Random(42)
-        it.map { _ =>
-          val mb = minMB + rnd2.nextInt(maxMB - minMB + 1)
-          val bytes = new Array[Byte](mb * 1024 * 1024)
-          rnd2.nextBytes(bytes)
-          bytes
+    withTempPath { parquetDir =>
+      withTempPath { orcDir =>
+        makeData().write.mode("overwrite").option("compression", "snappy")
+          .parquet(parquetDir.getCanonicalPath)
+        makeData().write.mode("overwrite").option("compression", "snappy")
+          .orc(orcDir.getCanonicalPath)
+
+        benchmark.addCase("SQL Parquet Vectorized") { _ =>
+          spark.read.parquet(parquetDir.getCanonicalPath).selectExpr("sum(length(c1))").noop()
         }
-      }.toDF("c1").write
-        .mode("overwrite")
-        .option("compression", "snappy")
-        .parquet(dir.getCanonicalPath)
+        benchmark.addCase("SQL ORC Vectorized") { _ =>
+          spark.read.orc(orcDir.getCanonicalPath).selectExpr("sum(length(c1))").noop()
+        }
 
-      benchmark.addCase("SQL Parquet Vectorized") { _ =>
-        spark.read.parquet(dir.getCanonicalPath).selectExpr("sum(length(c1))").noop()
+        benchmark.run()
       }
-
-      benchmark.run()
     }
   }
 
