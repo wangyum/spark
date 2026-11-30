@@ -54,6 +54,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     case _ => false
   }
 
+  /**
+   * Matches a [[Join]], optionally wrapped in a [[Project]], as a single shape so the `apply`
+   * cases below don't need a separate branch for each.
+   */
+  private object JoinWithOptionalProject {
+    def unapply(plan: LogicalPlan): Option[(Option[Seq[NamedExpression]], Join)] = plan match {
+      case j: Join => Some((None, j))
+      case Project(projectList, j: Join) => Some((Some(projectList), j))
+      case _ => None
+    }
+  }
+
   def pushPartialAggHasBenefit(groupingExps: Seq[Expression], plan: LogicalPlan): Boolean = {
     val originRowCount = plan.stats.rowCount
     val ratio = if (originRowCount.nonEmpty && originRowCount.get > 0) {
@@ -401,40 +413,25 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       // A join with an Aggregate child is either already the result of a previous application of
       // this rule, or one whose own grouping already caps how much further pushing a partial
       // aggregation below it could reduce; either way, leave it alone.
-      case agg @ Aggregate(_, _, j: Join, _) if j.children.exists(_.isInstanceOf[Aggregate]) => agg
-      case agg @ Aggregate(_, _, Project(_, j: Join), _)
+      case agg @ Aggregate(_, _, JoinWithOptionalProject(_, j), _)
           if j.children.exists(_.isInstanceOf[Aggregate]) => agg
 
-      case agg @ Aggregate(_, aggExps,
-        j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | Cross, _, _), _)
-          if !isPartial(agg) && aggExps.forall(_.deterministic) &&
-            collectAggregateExprs(agg).forall(_.isDistinct) && supportedJoin(j) =>
-        agg.copy(child = pushDistinctThroughJoin(j))
-
-      case agg @ Aggregate(_, aggExps, p @ Project(_,
+      case agg @ Aggregate(_, aggExps, JoinWithOptionalProject(projectListOpt,
         j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | Cross, _, _)), _)
           if !isPartial(agg) && aggExps.forall(_.deterministic) &&
             collectAggregateExprs(agg).forall(_.isDistinct) && supportedJoin(j) =>
-        agg.copy(child = p.copy(child = pushDistinctThroughJoin(j)))
+        val newChild = pushDistinctThroughJoin(j)
+        agg.copy(child = projectListOpt.map(Project(_, newChild)).getOrElse(newChild))
 
-      case agg @ Aggregate(groupExps, aggExps,
-        j @ ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _), _)
-          if !isPartial(agg) && groupExps.forall(_.isInstanceOf[Attribute]) &&
-            leftKeys.nonEmpty &&
-            aggExps.forall(e => e.deterministic && isSimpleExpression(e)) &&
-            collectAggregateExprs(agg).forall(e => pushableAggExp(e) || pushableCountExp(e)) &&
-            supportedJoin(j) =>
-        pushAggThroughJoin(agg, j.output, leftKeys, rightKeys, j)
-
-      case agg @ Aggregate(groupExps, aggExps, Project(projectList,
+      case agg @ Aggregate(groupExps, aggExps, JoinWithOptionalProject(projectListOpt,
         j @ ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _)), _)
           if !isPartial(agg) && groupExps.forall(_.isInstanceOf[Attribute]) &&
             leftKeys.nonEmpty &&
             aggExps.forall(e => e.deterministic && isSimpleExpression(e)) &&
-            projectList.forall(_.deterministic) &&
+            projectListOpt.forall(_.forall(_.deterministic)) &&
             collectAggregateExprs(agg).forall(e => pushableAggExp(e) || pushableCountExp(e)) &&
             supportedJoin(j) =>
-        pushAggThroughJoin(agg, projectList, leftKeys, rightKeys, j)
+        pushAggThroughJoin(agg, projectListOpt.getOrElse(j.output), leftKeys, rightKeys, j)
     }
   }
 }
