@@ -56,10 +56,26 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   def pushPartialAggHasBenefit(groupingExps: Seq[Expression], plan: LogicalPlan): Boolean = {
     val originRowCount = plan.stats.rowCount
-    val aggregatedRowCount = Aggregate(groupingExps, Nil, plan).stats.rowCount
-    val ratio = if (aggregatedRowCount.nonEmpty && originRowCount.nonEmpty &&
-        originRowCount.get > 0) {
-      aggregatedRowCount.get.toDouble / originRowCount.get.toDouble
+    val ratio = if (originRowCount.nonEmpty && originRowCount.get > 0) {
+      // The combined distinct count of all grouping columns can only be estimated by
+      // multiplying each column's own distinct count (see AggregateEstimation), which assumes
+      // the columns are independent. That systematically overestimates -- and so makes this
+      // ratio look worse than reality for -- correlated columns, e.g. a dimension table's
+      // natural key alongside a derived attribute. Taking the single column that reduces the
+      // least avoids that bias: if even the best-reducing column alone doesn't shrink the row
+      // count enough, grouping by it together with any other columns can only shrink it
+      // further still, never less.
+      groupingExps.map {
+        case a: Attribute =>
+          plan.stats.attributeStats.get(a).flatMap { columnStat =>
+            columnStat.distinctCount.map { distinctCount =>
+              val adjusted =
+                if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
+              adjusted.toDouble / originRowCount.get.toDouble
+            }
+          }.getOrElse(1.0)
+        case _ => 1.0
+      }.maxOption.getOrElse(0.0)
     } else {
       1.0
     }

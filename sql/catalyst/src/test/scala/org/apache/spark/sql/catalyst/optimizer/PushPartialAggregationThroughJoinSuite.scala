@@ -215,7 +215,7 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     Given("Push right side")
-    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.3") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.05") {
       val originalQuery = testRelation1
         .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
         .groupBy($"b")(sum($"c").as("sum_c"))
@@ -236,7 +236,7 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     Given("Push left side")
-    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.3") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.05") {
       val originalQuery = testRelation1
         .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
         .groupBy($"y")(sum($"z").as("sum_z"))
@@ -282,7 +282,7 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     Given("Push right side")
-    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.3") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.05") {
       val originalQuery = testRelation1
         .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
         .groupBy($"b")(count($"c").as("cnt"))
@@ -304,7 +304,7 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     Given("Push left side")
-    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.3") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.05") {
       val originalQuery = testRelation1
         .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
         .groupBy($"y")(count($"z").as("cnt"))
@@ -359,7 +359,7 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     Given("Push right side")
-    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.3") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.05") {
       val originalQuery = testRelation1
         .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
         .groupBy($"b")(avg($"c").as("avg_c"))
@@ -387,7 +387,7 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     Given("Push left side")
-    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.3") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.05") {
       val originalQuery = testRelation1
         .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
         .groupBy($"y")(avg($"z").as("avg_z"))
@@ -864,5 +864,45 @@ class PushPartialAggregationThroughJoinSuite
       .analyze
 
     comparePlans(Optimize.execute(originalQuery), ColumnPruning(originalQuery))
+  }
+
+  // Calcite's AggregateJoinTransposeRule (the closest sibling of this rule in another engine)
+  // historically mishandled these two shapes (CALCITE-1544, CALCITE-2105): grouping by the join
+  // key itself, and a global (grouping-less) aggregate pushed through a join.
+  test("Group by the join key itself") {
+    val originalQuery = testRelation1
+      .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
+      .groupBy($"a")($"a")
+      .analyze
+
+    val correctLeft = partialAgg(Seq($"a"), Seq($"a"), testRelation1.select($"a")).as("l")
+    val correctRight = partialAgg(Seq($"x"), Seq($"x"), testRelation2.select($"x")).as("r")
+    val correctAnswer =
+      correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
+        .select($"a")
+        .groupBy($"a")($"a")
+        .analyze
+
+    comparePlans(Optimize.execute(originalQuery), correctAnswer)
+  }
+
+  test("Global sum (no group by) pushed through join") {
+    val originalQuery = testRelation1
+      .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
+      .groupBy()(sum($"c").as("sum_c"))
+      .analyze
+
+    val correctLeft = partialAgg(Seq($"a"), Seq($"a", sum($"c").as("_pushed_sum_c")),
+      testRelation1.select($"a", $"c")).as("l")
+    val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
+      testRelation2.select($"x")).as("r")
+    val correctAnswer =
+      correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
+        .select($"_pushed_sum_c", $"cnt")
+        .groupBy()(sumWithDataType($"_pushed_sum_c" * $"cnt", dataType = Some(LongType))
+          .as("sum_c"))
+        .analyze
+
+    comparePlans(Optimize.execute(originalQuery), correctAnswer)
   }
 }

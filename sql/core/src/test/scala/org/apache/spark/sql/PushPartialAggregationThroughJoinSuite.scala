@@ -104,7 +104,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
   test("sum") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
       Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.5, 1.0).foreach { ratio =>
+        Seq(0.1, 0.32, 1.0).foreach { ratio =>
           Seq(true, false).foreach { ansi =>
             withSQLConf(
               SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
@@ -126,7 +126,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
-                  case 0.5 => assert(partialAggCnt === 1)
+                  case 0.32 => assert(partialAggCnt === 1)
                   case 1.0 => assert(partialAggCnt === 2)
                 }
               } else {
@@ -154,7 +154,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
   test("count") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
       Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.5, 1.0).foreach { ratio =>
+        Seq(0.1, 0.32, 1.0).foreach { ratio =>
           Seq(true, false).foreach { ansi =>
             withSQLConf(
               SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
@@ -179,7 +179,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
-                  case 0.5 => assert(partialAggCnt === 1)
+                  case 0.32 => assert(partialAggCnt === 1)
                   case 1.0 => assert(partialAggCnt === 2)
                 }
               } else {
@@ -200,7 +200,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
   test("first and last") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
       Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.5, 1.0).foreach { ratio =>
+        Seq(0.1, 0.32, 1.0).foreach { ratio =>
           Seq(true, false).foreach { ansi =>
             withSQLConf(
               SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
@@ -223,7 +223,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
-                  case 0.5 => assert(partialAggCnt === 1)
+                  case 0.32 => assert(partialAggCnt === 1)
                   case 1.0 => assert(partialAggCnt === 2)
                 }
               } else {
@@ -246,7 +246,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
   test("min and max") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
       Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.5, 1.0).foreach { ratio =>
+        Seq(0.1, 0.32, 1.0).foreach { ratio =>
           Seq(true, false).foreach { ansi =>
             withSQLConf(
               SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
@@ -269,7 +269,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
-                  case 0.5 => assert(partialAggCnt === 1)
+                  case 0.32 => assert(partialAggCnt === 1)
                   case 1.0 => assert(partialAggCnt === 2)
                 }
               } else {
@@ -292,7 +292,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
   test("avg") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
       Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.5, 1.0).foreach { ratio =>
+        Seq(0.1, 0.32, 1.0).foreach { ratio =>
           Seq(true, false).foreach { ansi =>
             withSQLConf(
               SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
@@ -314,7 +314,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
-                  case 0.5 => assert(partialAggCnt === 1)
+                  case 0.32 => assert(partialAggCnt === 1)
                   case 1.0 => assert(partialAggCnt === 2)
                 }
               } else {
@@ -342,7 +342,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
   test("aggregate with Literal") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
       Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.5, 1.0).foreach { ratio =>
+        Seq(0.1, 0.32, 1.0).foreach { ratio =>
           Seq(true, false).foreach { ansi =>
             withSQLConf(
               SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
@@ -380,7 +380,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
-                  case 0.5 => assert(partialAggCnt === 1)
+                  case 0.32 => assert(partialAggCnt === 1)
                   case 1.0 => assert(partialAggCnt === 2)
                 }
               } else {
