@@ -606,18 +606,24 @@ class PushPartialAggregationThroughJoinSuite
           .groupBy($"b")(sum($"c").as("sum_c"))
           .analyze
 
-        val correctLeft = partialAgg(Seq($"a", $"b"), Seq($"a", $"b", sum($"c").as("_pushed_sum_c")),
+        val correctLeft = partialAgg(Seq($"a", $"b"),
+          Seq($"a", $"b", sum($"c").as("_pushed_sum_c"), count($"c").as("_pushed_count_c")),
           testRelation3.select($"a", $"b", $"c")).as("l")
         val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
           testRelation4.select($"x")).as("r")
 
+        val overflowed =
+          max(org.apache.spark.sql.catalyst.expressions.And(Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull($"_pushed_sum_c")))
+
         val correctAnswer =
           correctLeft.join(correctRight,
             joinType = Inner, condition = Some($"a" === $"x"))
-            .select($"b", $"_pushed_sum_c", $"cnt")
-            .groupBy($"b")(sumWithDataType($"_pushed_sum_c" * $"cnt".cast(DecimalType.LongDecimal),
-              ansiEnabled,
-              Some(DecimalType(27, 2))).as("sum_c"))
+            .select($"b", $"_pushed_sum_c", $"l._pushed_count_c", $"cnt")
+            .groupBy($"b")(
+              If(overflowed, Literal(null, DecimalType(27, 2)),
+                sumWithDataType($"_pushed_sum_c" * $"cnt".cast(DecimalType.LongDecimal),
+                  ansiEnabled,
+                  Some(DecimalType(27, 2)))).as("sum_c"))
             .analyzePlan
 
         comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -673,6 +679,8 @@ class PushPartialAggregationThroughJoinSuite
 
         val countSum = sumWithDataType($"l._pushed_count_c" * $"r.cnt", ansiEnabled,
           Some(LongType))
+        val overflowed =
+          max(org.apache.spark.sql.catalyst.expressions.And(Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull($"_pushed_sum_c")))
 
         val correctAnswer =
           correctLeft.join(correctRight,
@@ -682,9 +690,10 @@ class PushPartialAggregationThroughJoinSuite
               If(EqualTo(countSum, Literal(0L)),
                 Literal(null, DecimalType(21, 6)),
                 DecimalDivideWithOverflowCheck(
-                  sumWithDataType(
-                    $"_pushed_sum_c" * Cast($"r.cnt", DecimalType.LongDecimal),
-                    ansiEnabled, Some(DecimalType(27, 2))),
+                  If(overflowed, Literal(null, DecimalType(27, 2)),
+                    sumWithDataType(
+                      $"_pushed_sum_c" * Cast($"r.cnt", DecimalType.LongDecimal),
+                      ansiEnabled, Some(DecimalType(27, 2)))),
                   Cast(countSum, DecimalType.LongDecimal),
                   DecimalType(21, 6),
                   context,

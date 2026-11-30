@@ -127,18 +127,35 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       hasBenefit: Boolean,
       otherSideCnt: Option[Attribute])(expr: NamedExpression): NamedExpression = {
     expr.mapChildren(_.transformUp {
-      case e @ Sum(_, evalContext, dt) if aliasMap.contains(e.canonicalized) =>
+      case AggregateExpression(e @ Sum(child, evalContext, dt), Complete, false, None, _)
+          if aliasMap.contains(e.canonicalized) =>
         val resultType = e.dataType
         // A Long row-count multiplier can overflow a narrow/high-scale decimal result type, so
         // route it through the overflow-safe LongDecimal first; a non-decimal result type (e.g.
         // DoubleType from AVG's pushed-down SUM) can safely take the cast directly.
         val countType = if (resultType.isInstanceOf[DecimalType]) DecimalType.LongDecimal else resultType
-        val child: Expression =
-          if (hasBenefit) aliasMap(e.canonicalized).toAttribute else e.child
+        val sumChild: Expression =
+          if (hasBenefit) aliasMap(e.canonicalized).toAttribute else child
         val newChild = otherSideCnt
-          .map(c => Multiply(child.cast(resultType), c.cast(countType), evalContext))
-          .getOrElse(child)
-        Sum(newChild, evalContext, Some(dt.getOrElse(resultType)))
+          .map(c => Multiply(sumChild.cast(resultType), c.cast(countType), evalContext))
+          .getOrElse(sumChild)
+        val newSum = Sum(newChild, evalContext, Some(dt.getOrElse(resultType))).toAggregateExpression()
+        resultType match {
+          case decType: DecimalType if hasBenefit =>
+            // The pushed partial SUM already ran its own overflow check (CheckOverflowInSum) and
+            // may have evaluated to a plain SQL NULL, indistinguishable at this point from "this
+            // partial group had no rows". Re-summing it with a fresh SUM would then silently treat
+            // an overflowed partial as a zero contribution instead of propagating the overflow.
+            // The pushed COUNT of the same child (always present: injected alongside a bare SUM in
+            // `pushAggThroughJoin`, or already pushed by `rewriteAverage` for AVG) tells the two
+            // apart, so a partial is only "overflowed" when its count is nonzero but its sum isn't.
+            val pushedSumAttr = aliasMap(e.canonicalized).toAttribute
+            val pushedCountAttr = aliasMap(Count(child).canonicalized).toAttribute
+            val partialOverflowed =
+              And(Not(EqualTo(pushedCountAttr, Literal(0L))), IsNull(pushedSumAttr))
+            If(Max(partialOverflowed).toAggregateExpression(), Literal(null, decType), newSum)
+          case _ => newSum
+        }
       case e: Count if aliasMap.contains(e.canonicalized) =>
         val child: Expression = if (hasBenefit) {
           aliasMap(e.canonicalized).toAttribute
@@ -304,8 +321,17 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       return agg
     }
 
-    val (leftAliasMap, rightAliasMap, _) =
-      splitAggregateExpressions(aggregateExpressions, pushedLeftProject, pushedRightProject)
+    // Push a companion COUNT(child) alongside every decimal SUM(child): `replaceAliasName` needs
+    // it to tell "this partial group overflowed" apart from "this partial group had no rows" (see
+    // its comment). AVG's rewrite above already pushes a COUNT of the same child for its own
+    // division, so this is a no-op there; it only adds anything new for a bare SUM.
+    val decimalSumChildCounts: Seq[AggregateExpression] = aggregateExpressions.collect {
+      case ae @ AggregateExpression(Sum(child, _, _), Complete, false, None, _)
+          if ae.dataType.isInstanceOf[DecimalType] =>
+        Count(child).toAggregateExpression()
+    }
+    val (leftAliasMap, rightAliasMap, _) = splitAggregateExpressions(
+      aggregateExpressions ++ decimalSumChildCounts, pushedLeftProject, pushedRightProject)
     val remainingAggregateExps = rewrittenAgg.aggregateExpressions
       .filterNot(_.exists(_.isInstanceOf[AggregateFunction]))
     val (leftRemainingExps, rightRemainingExps, _) =
