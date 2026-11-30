@@ -67,8 +67,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   def pushPartialAggHasBenefit(groupingExps: Seq[Expression], plan: LogicalPlan): Boolean = {
-    val originRowCount = plan.stats.rowCount
-    val ratio = if (originRowCount.nonEmpty && originRowCount.get > 0) {
+    val ratio = plan.stats.rowCount.filter(_ > 0).map { rowCount =>
       // The combined distinct count of all grouping columns can only be estimated by
       // multiplying each column's own distinct count (see AggregateEstimation), which assumes
       // the columns are independent. That systematically overestimates -- and so makes this
@@ -77,22 +76,23 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       // least avoids that bias: if even the best-reducing column alone doesn't shrink the row
       // count enough, grouping by it together with any other columns can only shrink it
       // further still, never less.
-      groupingExps.map {
-        case a: Attribute =>
-          plan.stats.attributeStats.get(a).flatMap { columnStat =>
-            columnStat.distinctCount.map { distinctCount =>
-              val adjusted =
-                if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
-              adjusted.toDouble / originRowCount.get.toDouble
-            }
-          }.getOrElse(1.0)
-        case _ => 1.0
-      }.maxOption.getOrElse(0.0)
-    } else {
-      1.0
-    }
+      groupingExps.map(columnDistinctRatio(_, plan, rowCount)).maxOption.getOrElse(0.0)
+    }.getOrElse(1.0)
     ratio <= conf.partialAggregationOptimizationBenefitRatio
   }
+
+  private def columnDistinctRatio(expr: Expression, plan: LogicalPlan, rowCount: BigInt): Double =
+    expr match {
+      case a: Attribute =>
+        plan.stats.attributeStats.get(a).flatMap { columnStat =>
+          columnStat.distinctCount.map { distinctCount =>
+            val adjusted =
+              if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
+            adjusted.toDouble / rowCount.toDouble
+          }
+        }.getOrElse(1.0)
+      case _ => 1.0
+    }
 
   // A broadcast hash join already avoids a shuffle on the build side, and a partial aggregation
   // only helps there when it would shrink the broadcast by at least half.
@@ -375,7 +375,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val newJoin = join.copy(left = newLeft, right = newRight, condition = newCond)
 
     val bothSideCntMultiplier: Option[Expression] =
-      (leftCntAttr ++ rightCntAttr).map(_.asInstanceOf[Expression]).reduceLeftOption(_ * _)
+      (leftCntAttr ++ rightCntAttr).reduceLeftOption[Expression](_ * _)
 
     val newAggregateExps = rewrittenAgg.aggregateExpressions
       .map(replaceAliasName(leftAliasMap, pushLeftHasBenefit, rightCntAttr))
