@@ -200,6 +200,15 @@ case object NO_BROADCAST_AND_REPLICATION extends JoinStrategyHint {
 
 abstract class AggregateHint
 
+/**
+ * An internal hint marking an [[Aggregate]] as map-side-only: it is evaluated once per input
+ * partition with no shuffle and no guarantee of combining groups across partitions. Used by
+ * [[org.apache.spark.sql.catalyst.optimizer.PushPartialAggregationThroughJoin]] and
+ * [[org.apache.spark.sql.catalyst.optimizer.DeduplicateRightSideOfLeftSemiAntiJoin]] to push a
+ * cardinality-reducing aggregation below a join without introducing a new logical plan node.
+ */
+case object PartialAggregateHint extends AggregateHint
+
 abstract class WindowHint
 
 abstract class SortHint

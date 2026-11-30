@@ -5524,6 +5524,34 @@ object SQLConf {
     .doubleConf
     .createWithDefault(0.9)
 
+  val PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED =
+    buildConf("spark.sql.optimizer.partialAggregationOptimization.enabled")
+      .internal()
+      .doc("When true, the query optimizer will introduce partial aggregations to optimize " +
+        "query. This optimization applies to: " +
+        "1. Push down partial sum, count, avg, min, max, first and last through inner join. " +
+        "2. Partial deduplicate the children of join if the aggregation itself is group only. " +
+        "3. Partial deduplicate the right side of left semi/anti join. " +
+        "This rule should be applied after join reorder, and relies on cost-based statistics " +
+        "(see 'spark.sql.cbo.enabled') to decide whether pushing down is worthwhile; without " +
+        "collected statistics it is a no-op.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO =
+    buildConf("spark.sql.optimizer.partialAggregationOptimization.benefitRatio")
+      .internal()
+      .doc("The estimated reduction ratio (output rows / input rows) below which a partial " +
+        s"aggregation is introduced before a join (see " +
+        s"'${PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key}').")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doubleConf
+      .checkValue(r => r >= 0 && r <= 1.0, "The benefit ratio must be in [0, 1].")
+      .createWithDefault(0.3)
+
   private def isValidTimezone(zone: String): Boolean = {
     Try { DateTimeUtils.getZoneId(zone) }.isSuccess
   }
@@ -11028,6 +11056,12 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def starSchemaDetection: Boolean = getConf(STARSCHEMA_DETECTION)
 
   def starSchemaFTRatio: Double = getConf(STARSCHEMA_FACT_TABLE_RATIO)
+
+  def partialAggregationOptimizationEnabled: Boolean =
+    getConf(PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED)
+
+  def partialAggregationOptimizationBenefitRatio: Double =
+    getConf(PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO)
 
   def supportQuotedRegexColumnName: Boolean = getConf(SUPPORT_QUOTED_REGEX_COLUMN_NAME)
 

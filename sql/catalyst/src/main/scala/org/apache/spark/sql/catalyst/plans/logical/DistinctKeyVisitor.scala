@@ -84,9 +84,16 @@ object DistinctKeyVisitor extends LogicalPlanVisitor[Set[ExpressionSet]] {
   override def default(p: LogicalPlan): Set[ExpressionSet] = Set.empty[ExpressionSet]
 
   override def visitAggregate(p: Aggregate): Set[ExpressionSet] = {
-    // handle group by a, a and global aggregate
-    val groupingExps = ExpressionSet(p.groupingExpressions)
-    projectDistinctKeys(addDistinctKey(p.child.distinctKeys, groupingExps), p.aggregateExpressions)
+    if (p.hint.contains(PartialAggregateHint)) {
+      // A map-side-only aggregate only deduplicates its grouping keys within a partition, not
+      // across the whole relation, so it cannot claim its grouping keys as distinct.
+      default(p)
+    } else {
+      // handle group by a, a and global aggregate
+      val groupingExps = ExpressionSet(p.groupingExpressions)
+      projectDistinctKeys(
+        addDistinctKey(p.child.distinctKeys, groupingExps), p.aggregateExpressions)
+    }
   }
 
   override def visitDistinct(p: Distinct): Set[ExpressionSet] = Set(ExpressionSet(p.output))

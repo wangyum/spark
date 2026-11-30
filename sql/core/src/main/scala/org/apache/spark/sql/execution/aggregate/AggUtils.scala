@@ -207,6 +207,56 @@ object AggUtils {
     finalAggregate :: Nil
   }
 
+  /**
+   * Plans an [[org.apache.spark.sql.catalyst.plans.logical.Aggregate]] hinted with
+   * [[org.apache.spark.sql.catalyst.plans.logical.PartialAggregateHint]]: a map-side-only
+   * aggregation with no required child distribution on either phase, so neither phase shuffles.
+   *
+   * This mirrors the `Partial` + `Final` shape of [[planAggregateWithoutDistinct]], but the
+   * `Final` phase also runs without a required distribution, directly on top of `Partial`'s
+   * output within the same partition. The `Partial` phase alone is eligible for adaptive partial
+   * aggregation (see `HashAggregateExec.adaptivePartialAggEnabled`): if it finds too little
+   * reduction in a partition, it passes rows through as single-row buffers for `Final` to
+   * compute the real grouped result from, the same safety net the ordinary shuffle-based path
+   * relies on `Final` for, just without an intervening shuffle.
+   */
+  def planPartialAggregateWithoutDistinct(
+      groupingExpressions: Seq[NamedExpression],
+      aggregateExpressions: Seq[AggregateExpression],
+      resultExpressions: Seq[NamedExpression],
+      child: SparkPlan): Seq[SparkPlan] = {
+    val groupingAttributes = groupingExpressions.map(_.toAttribute)
+    val partialAggregateExpressions = aggregateExpressions.map(_.copy(mode = Partial))
+    val partialAggregateAttributes =
+      partialAggregateExpressions.flatMap(_.aggregateFunction.aggBufferAttributes)
+    val partialResultExpressions =
+      groupingAttributes ++
+        partialAggregateExpressions.flatMap(_.aggregateFunction.inputAggBufferAttributes)
+
+    val partialAggregate = createAggregate(
+      requiredChildDistributionExpressions = None,
+      groupingExpressions = groupingExpressions,
+      aggregateExpressions = partialAggregateExpressions,
+      aggregateAttributes = partialAggregateAttributes,
+      initialInputBufferOffset = 0,
+      resultExpressions = partialResultExpressions,
+      child = child)
+
+    val finalAggregateExpressions = aggregateExpressions.map(_.copy(mode = Final))
+    val finalAggregateAttributes = finalAggregateExpressions.map(_.resultAttribute)
+
+    val finalAggregate = createAggregate(
+      requiredChildDistributionExpressions = None,
+      groupingExpressions = groupingAttributes,
+      aggregateExpressions = finalAggregateExpressions,
+      aggregateAttributes = finalAggregateAttributes,
+      initialInputBufferOffset = groupingExpressions.length,
+      resultExpressions = resultExpressions,
+      child = partialAggregate)
+
+    finalAggregate :: Nil
+  }
+
   def planAggregateWithOneDistinct(
       groupingExpressions: Seq[NamedExpression],
       functionsWithDistinct: Seq[AggregateExpression],
