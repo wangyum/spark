@@ -215,19 +215,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             val evalContext = NumericEvalContext(evalMode)
             val sum = Sum(e, evalContext, Some(avg.sumDataType)).toAggregateExpression()
             val count = Count(e).toAggregateExpression()
-            e.dataType match {
-              case _: DecimalType =>
-                If(EqualTo(count, Literal(0L)),
-                  Literal(null, avg.dataType),
-                  DecimalDivideWithOverflowCheck(
-                    sum,
-                    count.cast(DecimalType.LongDecimal),
-                    avg.dataType.asInstanceOf[DecimalType],
-                    avg.getContextOrNull(),
-                    evalMode != EvalMode.ANSI))
-              case _ =>
-                Divide(sum.cast(avg.dataType), count.cast(avg.dataType), EvalMode.LEGACY)
-            }
+            Average.divideSumByCount(
+              sum, count, e.dataType, avg.dataType, evalMode, avg.getContextOrNull())
         }.asInstanceOf[NamedExpression]
       }
       agg.copy(aggregateExpressions = newAggregateExpressions)
