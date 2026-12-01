@@ -64,7 +64,11 @@ object SizeInBytesOnlyStatsPlanVisitor extends LogicalPlanVisitor[Statistics] {
         sizeInBytes = EstimationUtils.getOutputSize(p.output, outputRowCount = 1),
         rowCount = Some(1))
     } else {
-      visitUnaryNode(p)
+      if (p.hint.contains(PartialAggregateHint)) {
+        p.child.stats
+      } else {
+        AggregateEstimation.estimate(p).getOrElse(visitUnaryNode(p))
+      }
     }
   }
 
