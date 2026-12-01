@@ -849,4 +849,43 @@ class PushPartialAggregationThroughJoinSuite
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
   }
+
+  test("Skip partial aggregate when filter shrinks row count close to grouping column NDV") {
+    withSQLConf(
+      SQLConf.CBO_ENABLED.key -> "true",
+      SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.5") {
+      // `a === 1` filters `testRelation1` from 1000 rows down to 100 rows. `FilterEstimation`
+      // linearly scales `b`'s distinctCount from 100 down to 10, which would give a naive ratio of
+      // 10 / 100 = 0.10 <= 0.5, but Yao's occupancy formula estimates ~65.1 distinct `b` values in
+      // 100 rows (ratio ~0.65 > 0.5), so only the unfiltered right side should be pushed down.
+      val originalQuery = testRelation1.where($"a" === 1)
+        .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
+        .groupBy($"b")(sum($"c").as("sum_c"))
+        .analyze
+
+      val correctLeft = testRelation1.where($"a" === 1).select($"a", $"b", $"c").as("l")
+      val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
+        testRelation2.select($"x")).as("r")
+      val correctAnswer =
+        correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
+          .select($"b", $"c", $"cnt")
+          .groupBy($"b")(sumWithAnsi($"c" * $"cnt").as("sum_c"))
+          .analyze
+
+      comparePlans(Optimize.execute(originalQuery), correctAnswer)
+    }
+  }
+
+  test("Do not push down when composite join keys together exceed benefit ratio") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.5") {
+      // Individually `a` (NDV 10, ratio 0.01) and `b` (NDV 100, ratio 0.10) are below 0.5, but
+      // as a composite equi-join key `(a, b)` they have 10 * 100 = 1000 distinct pairs (ratio 1.0).
+      val originalQuery = testRelation1
+        .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x" && $"b" === $"y"))
+        .groupBy($"a")(sum($"c").as("sum_c"))
+        .analyze
+
+      comparePlans(Optimize.execute(originalQuery), ColumnPruning(originalQuery))
+    }
+  }
 }

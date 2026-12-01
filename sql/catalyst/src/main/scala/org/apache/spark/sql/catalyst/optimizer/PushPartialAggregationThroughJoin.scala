@@ -66,32 +66,140 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
   }
 
-  def pushPartialAggHasBenefit(groupingExps: Seq[Expression], plan: LogicalPlan): Boolean = {
-    val ratio = plan.stats.rowCount.filter(_ > 0).map { rowCount =>
-      // Multiplying per-column distinct counts (see AggregateEstimation) assumes the grouping
-      // columns are independent and systematically overestimates combined groups for correlated
-      // columns, e.g. a dimension table's natural key alongside a derived attribute. Taking the
-      // single grouping column with the highest distinct ratio (a lower bound on the combined
-      // group count) avoids that bias: if even that single column already has too many distinct
-      // values to meet the reduction threshold, adding more grouping columns can only produce at
-      // least as many groups, never fewer.
-      groupingExps.map(columnDistinctRatio(_, plan, rowCount)).maxOption.getOrElse(0.0)
+  def pushPartialAggHasBenefit(
+      groupingExps: Seq[Expression],
+      plan: LogicalPlan,
+      joinKeys: Seq[Expression] = Nil): Boolean = {
+    val ratio = effectiveRowCount(plan).map { rowCount =>
+      if (groupingExps.isEmpty) {
+        0.0
+      } else {
+        // Multiplying per-column distinct counts across all grouping columns (see
+        // AggregateEstimation) assumes independence and overestimates combined groups for
+        // correlated columns on the same table (e.g. a dimension table's natural key alongside a
+        // derived attribute). Group columns by their originating leaf relation and take the
+        // maximum conditional distinct count within each relation, while multiplying across
+        // independent relations and across composite equi-join keys.
+        val multiJoinKeySet =
+          if (joinKeys.size > 1) AttributeSet(joinKeys) else AttributeSet.empty
+        val perGroupDistinct = groupingExps.zipWithIndex.map { case (expr, idx) =>
+          expectedDistinctCount(expr, plan, rowCount) match {
+            case (Some(_), d) if expr.isInstanceOf[Attribute] &&
+                multiJoinKeySet.contains(expr.asInstanceOf[Attribute]) =>
+              (false, idx) -> d
+            case (Some(origin), d) =>
+              (true, System.identityHashCode(origin)) -> d
+            case (None, d) =>
+              (false, idx) -> d
+          }
+        }.groupMapReduce(_._1)(_._2)(math.max(_, _)).values
+        (perGroupDistinct.product / rowCount).min(1.0)
+      }
     }.getOrElse(1.0)
     ratio <= conf.partialAggregationOptimizationBenefitRatio
   }
 
-  private def columnDistinctRatio(expr: Expression, plan: LogicalPlan, rowCount: BigInt): Double =
-    expr match {
-      case a: Attribute =>
-        plan.stats.attributeStats.get(a).flatMap { columnStat =>
-          columnStat.distinctCount.map { distinctCount =>
-            val adjusted =
-              if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
-            adjusted.toDouble / rowCount.toDouble
-          }
-        }.getOrElse(1.0)
-      case _ => 1.0
+  private def findLeaf(plan: LogicalPlan): Option[LeafNode] = plan match {
+    case leaf: LeafNode => Some(leaf)
+    case Filter(_, child) => findLeaf(child)
+    case Project(_, child) => findLeaf(child)
+    case _ => None
+  }
+
+  /**
+   * Collects `(rawLeafRowCount, filterSelectivity)` for each leaf relation in an inner-join
+   * subtree. `JoinEstimation` scales non-key column NDVs down after each join, which can mask the
+   * selectivity of subsequent dimension filters in a multi-way star join; combining the leaf
+   * filter selectivities directly bounds the surviving row count of the subtree.
+   */
+  private def collectLeafSelectivities(plan: LogicalPlan): Seq[(BigInt, Double)] = plan match {
+    case Join(left, right, Inner, _, _) =>
+      collectLeafSelectivities(left) ++ collectLeafSelectivities(right)
+    case Project(_, child) =>
+      collectLeafSelectivities(child)
+    case Filter(_, child) =>
+      findLeaf(child).flatMap { leaf =>
+        for {
+          filteredRows <- plan.stats.rowCount
+          rawRows <- leaf.stats.rowCount if rawRows > 0
+        } yield (rawRows, (filteredRows.toDouble / rawRows.toDouble).min(1.0))
+      }.toSeq
+    case leaf: LeafNode =>
+      leaf.stats.rowCount.filter(_ > 0).map(r => (r, 1.0)).toSeq
+    case _ => Nil
+  }
+
+  private def effectiveRowCount(plan: LogicalPlan): Option[Double] = {
+    plan.stats.rowCount.filter(_ > 0).map { rowCount =>
+      val leafSelectivities = collectLeafSelectivities(plan)
+      if (leafSelectivities.size > 1) {
+        val maxLeafRows = leafSelectivities.map(_._1).max.toDouble
+        val combinedSelectivity = leafSelectivities.map(_._2).product
+        rowCount.toDouble.min((maxLeafRows * combinedSelectivity).max(1.0))
+      } else {
+        rowCount.toDouble
+      }
     }
+  }
+
+  /**
+   * Resolves `attr` through projections, joins, and filters that do not directly constrain `attr`
+   * back to its unscaled `(leafPlan, originRowCount, columnStat)`. `FilterEstimation` and
+   * `JoinEstimation` scale every column's `distinctCount` down linearly with `rowCount` (via
+   * `EstimationUtils.updateStat`), which keeps `distinctCount / rowCount` equal to the raw table
+   * ratio even when filtering on other columns has shrunk the subtree to fewer rows than the
+   * column's domain.
+   */
+  private def originStats(
+      attr: Attribute,
+      plan: LogicalPlan): Option[(LogicalPlan, BigInt, ColumnStat)] = plan match {
+    case Project(projectList, child) =>
+      val underlying = projectList.collectFirst {
+        case a @ Alias(inner: Attribute, _) if a.toAttribute.exprId == attr.exprId => inner
+      }.getOrElse(attr)
+      originStats(underlying, child)
+    case Filter(cond, child)
+        if !splitConjunctivePredicates(cond)
+          .filterNot(_.isInstanceOf[IsNotNull])
+          .exists(_.references.contains(attr)) =>
+      originStats(attr, child)
+    case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
+      originStats(attr, left)
+    case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
+      originStats(attr, right)
+    case _ =>
+      for {
+        rows <- plan.stats.rowCount if rows > 0
+        stat <- plan.stats.attributeStats.get(attr)
+      } yield (findLeaf(plan).getOrElse(plan), rows, stat)
+  }
+
+  /**
+   * Estimates the conditional distinct count of `expr` in a subtree of `rowCount` rows using
+   * Yao's finite-population occupancy formula `D0 * (1 - (1 - n / N0)^(N0 / D0))`.
+   */
+  private def expectedDistinctCount(
+      expr: Expression,
+      plan: LogicalPlan,
+      rowCount: Double): (Option[LogicalPlan], Double) = expr match {
+    case a: Attribute =>
+      originStats(a, plan).flatMap { case (originPlan, originRows, columnStat) =>
+        columnStat.distinctCount.map { distinctCount =>
+          val adjusted =
+            if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
+          val n0 = originRows.toDouble
+          val d0 = adjusted.toDouble.min(n0)
+          val expected = if (rowCount < n0 && d0 > 1.0 && d0 < n0) {
+            d0 * (1.0 - math.pow(1.0 - rowCount / n0, n0 / d0))
+          } else {
+            d0.min(rowCount)
+          }
+          (Some(originPlan), expected)
+        }
+      }.getOrElse((None, rowCount))
+    case _ =>
+      (None, rowCount)
+  }
 
   // A broadcast hash join already avoids a shuffle on the build side, and a partial aggregation
   // only helps there when it would shrink the broadcast by at least half.
@@ -345,9 +453,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val rightUnderlyingGroupExps =
       rightProjectList.filter(ne => rightGroupSet.contains(ne.toAttribute))
     val pushLeftHasBenefit = pushPartialAggHasBenefit(
-      AttributeSet(leftKeys ++ leftUnderlyingGroupExps).toSeq, join.left)
+      AttributeSet(leftKeys ++ leftUnderlyingGroupExps).toSeq, join.left, leftKeys)
     val pushRightHasBenefit = pushPartialAggHasBenefit(
-      AttributeSet(rightKeys ++ rightUnderlyingGroupExps).toSeq, join.right)
+      AttributeSet(rightKeys ++ rightUnderlyingGroupExps).toSeq, join.right, rightKeys)
 
     if (!pushLeftHasBenefit && !pushRightHasBenefit) {
       return agg
