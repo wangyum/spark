@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.plans.logical.Aggregate
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, PartialAggregateHint}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{truncatedString, UnsafeRowUtils}
@@ -203,9 +203,24 @@ case class HashAggregateExec(
       groupingExpressions.nonEmpty &&
       !isStreaming &&
       !groupingExpressions.exists(_.metadata.contains(SessionWindow.marker)) &&
-      aggregateExpressions.forall(a => a.mode == Partial || a.mode == PartialMerge) &&
-      (aggregateExpressions.exists(_.mode == Partial) || aggregateExpressions.isEmpty) &&
+      ((aggregateExpressions.forall(a => a.mode == Partial || a.mode == PartialMerge) &&
+        (aggregateExpressions.exists(_.mode == Partial) || aggregateExpressions.isEmpty)) ||
+        (aggregateExpressions.forall(_.mode == Complete) && isPushedPartialAggregate)) &&
       requiredChildDistributionExpressions.isEmpty
+  }
+
+  /**
+   * Whether this aggregate's logical origin is a map-side-only partial aggregate hinted with
+   * [[PartialAggregateHint]], i.e. one that a sibling rule has already proven safe to run without
+   * a `Final` stage because something above re-aggregates its output by the same grouping key.
+   * Only reachable for a `Complete`-mode aggregate when `CombineAdjacentAggregation` collapsed a
+   * `Partial`+`Final` pair sharing that same logical origin; `logicalLink` survives both that
+   * collapse and AQE's query-stage materialization since it is a tree tag that
+   * `TreeNode.transformDown`/`copyTagsFrom` carries over whenever a rule replaces a node.
+   */
+  private def isPushedPartialAggregate: Boolean = logicalLink.exists {
+    case a: Aggregate => a.hint.contains(PartialAggregateHint)
+    case _ => false
   }
 
   // The number of rows between two compaction-ratio evaluations, and the ratios below which the
