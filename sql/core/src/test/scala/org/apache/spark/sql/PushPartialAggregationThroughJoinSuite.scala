@@ -33,6 +33,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     case _ => false
   }
 
+  private def countPartialAggregates(plan: LogicalPlan): Int =
+    plan.collect { case p if isPartialAggregate(p) => p }.size
+
   override protected def beforeAll(): Unit = {
     super.beforeAll()
 
@@ -121,8 +124,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
                   |GROUP BY item.i_brand_id
                 """.stripMargin)
 
-              val optimizedPlan = df.queryExecution.optimizedPlan
-              val partialAggCnt = optimizedPlan.collect { case p if isPartialAggregate(p) => p }.size
+              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
@@ -174,8 +176,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
                   |GROUP BY item.i_brand_id
                 """.stripMargin)
 
-              val optimizedPlan = df.queryExecution.optimizedPlan
-              val partialAggCnt = optimizedPlan.collect { case p if isPartialAggregate(p) => p }.size
+              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
@@ -218,8 +219,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
                   |GROUP BY item.i_brand_id
                 """.stripMargin)
 
-              val optimizedPlan = df.queryExecution.optimizedPlan
-              val partialAggCnt = optimizedPlan.collect { case p if isPartialAggregate(p) => p }.size
+              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
@@ -264,8 +264,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
                   |GROUP BY item.i_brand_id
                 """.stripMargin)
 
-              val optimizedPlan = df.queryExecution.optimizedPlan
-              val partialAggCnt = optimizedPlan.collect { case p if isPartialAggregate(p) => p }.size
+              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
@@ -309,8 +308,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
                   |GROUP BY item.i_brand_id
                 """.stripMargin)
 
-              val optimizedPlan = df.queryExecution.optimizedPlan
-              val partialAggCnt = optimizedPlan.collect { case p if isPartialAggregate(p) => p }.size
+              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
@@ -375,8 +373,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
                   |GROUP BY item.i_brand_id
                 """.stripMargin)
 
-              val optimizedPlan = df.queryExecution.optimizedPlan
-              val partialAggCnt = optimizedPlan.collect { case p if isPartialAggregate(p) => p }.size
+              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
               if (pushAgg) {
                 ratio match {
                   case 0.1 => assert(partialAggCnt === 0)
@@ -419,13 +416,11 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
                   """.stripMargin)
 
                 val optimizedPlan = df.queryExecution.optimizedPlan
-                if (aggExp.startsWith("cast(count") || aggExp.startsWith("count")) {
+                if (aggExp.startsWith("count")) {
                   assert(!optimizedPlan.exists(isPartialAggregate))
                   checkAnswer(df, Row(0) :: Nil)
                 } else {
-                  val optimizedPlan = df.queryExecution.optimizedPlan
-                  val partialAggCnt =
-                    optimizedPlan.collect { case p if isPartialAggregate(p) => p }.size
+                  val partialAggCnt = countPartialAggregates(optimizedPlan)
                   if (broadcastThreshold == -1 && pushAgg) {
                     ratio match {
                       case 0.1 | 0.5 => assert(partialAggCnt === 0)
@@ -466,9 +461,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
                   assert(!optimizedPlan.exists(isPartialAggregate))
                   checkAnswer(df, Row("0") :: Nil)
                 } else {
-                  val optimizedPlan = df.queryExecution.optimizedPlan
-                  val partialAggCnt =
-                    optimizedPlan.collect { case p if isPartialAggregate(p) => p }.size
+                  val partialAggCnt = countPartialAggregates(optimizedPlan)
                   if (broadcastThreshold == -1 && pushAgg) {
                     ratio match {
                       case 0.1 | 0.5 => assert(partialAggCnt === 0)

@@ -105,14 +105,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def canEvaluateOnly(expr: Expression, plan: LogicalPlan): Boolean =
     expr.references.nonEmpty && canEvaluate(expr, plan)
 
-  private def canEvaluateOnOneSide(
-      expr: Expression,
-      leftNamedExpressions: Seq[NamedExpression],
-      rightNamedExpressions: Seq[NamedExpression]): Boolean = {
-    expr.references.subsetOf(AttributeSet(leftNamedExpressions.map(_.toAttribute))) ||
-      expr.references.subsetOf(AttributeSet(rightNamedExpressions.map(_.toAttribute)))
-  }
-
   private def split(
       expressions: Seq[NamedExpression],
       left: LogicalPlan,
@@ -322,19 +314,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val (leftProjectList, rightProjectList, remainingProjectList) =
       split(deduplicateNamedExpressions(joinConditionRefs ++ projectList), join.left, join.right)
 
-    val allPushable = (rewrittenAgg.groupingExpressions.nonEmpty &&
-      aggregateExpressions.forall(e => (pushableAggExp(e) || pushableCountExp(e)) &&
-        canEvaluateOnOneSide(e, leftProjectList, rightProjectList))) ||
-      (rewrittenAgg.groupingExpressions.isEmpty &&
-        aggregateExpressions.forall(e => pushableAggExp(e) &&
-          canEvaluateOnOneSide(e, leftProjectList, rightProjectList)))
+    val pushedLeftProject = Project(leftProjectList, join.left)
+    val pushedRightProject = Project(rightProjectList, join.right)
+    val hasGrouping = rewrittenAgg.groupingExpressions.nonEmpty
+    val allPushable = aggregateExpressions.forall { e =>
+      (pushableAggExp(e) || (hasGrouping && pushableCountExp(e))) &&
+        (canEvaluate(e, pushedLeftProject) || canEvaluate(e, pushedRightProject))
+    }
 
     if (remainingProjectList.nonEmpty || !allPushable) {
       return agg
     }
 
-    val pushedLeftProject = Project(leftProjectList, join.left)
-    val pushedRightProject = Project(rightProjectList, join.right)
     val (leftGroupExps, rightGroupExps, _) =
       split(rewrittenAgg.groupingExpressions.map(_.asInstanceOf[Attribute]),
         pushedLeftProject, pushedRightProject)
@@ -343,11 +334,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     // propagate `ColumnStat` across complex alias expressions (such as those extracted by
     // `PullOutGroupingExpressions`), whereas a deterministic function of a column can have at
     // most as many distinct values as the column itself.
-    val leftAttrToExpr = AttributeMap(leftProjectList.map(ne => ne.toAttribute -> ne))
-    val rightAttrToExpr = AttributeMap(rightProjectList.map(ne => ne.toAttribute -> ne))
-    val leftUnderlyingGroupExps = leftGroupExps.map(g => leftAttrToExpr.getOrElse(g.toAttribute, g))
+    val leftGroupSet = AttributeSet(leftGroupExps)
+    val rightGroupSet = AttributeSet(rightGroupExps)
+    val leftUnderlyingGroupExps =
+      leftProjectList.filter(ne => leftGroupSet.contains(ne.toAttribute))
     val rightUnderlyingGroupExps =
-      rightGroupExps.map(g => rightAttrToExpr.getOrElse(g.toAttribute, g))
+      rightProjectList.filter(ne => rightGroupSet.contains(ne.toAttribute))
     val pushLeftHasBenefit = pushPartialAggHasBenefit(
       AttributeSet(leftKeys ++ leftUnderlyingGroupExps).toSeq, join.left)
     val pushRightHasBenefit = pushPartialAggHasBenefit(
