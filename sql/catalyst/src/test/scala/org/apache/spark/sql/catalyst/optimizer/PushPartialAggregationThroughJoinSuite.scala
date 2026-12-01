@@ -534,25 +534,37 @@ class PushPartialAggregationThroughJoinSuite
           .groupBy($"b")(sum($"c").as("sum_c"))
           .analyze
 
+        val leftAggs = if (ansiEnabled) {
+          Seq($"a", $"b", sum($"c").as("_pushed_sum_c"))
+        } else {
+          Seq($"a", $"b", sum($"c").as("_pushed_sum_c"), count($"c").as("_pushed_count_c"))
+        }
         val correctLeft = partialAgg(Seq($"a", $"b"),
-          Seq($"a", $"b", sum($"c").as("_pushed_sum_c"), count($"c").as("_pushed_count_c")),
+          leftAggs,
           testRelation3.select($"a", $"b", $"c")).as("l")
         val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
           testRelation4.select($"x")).as("r")
 
-        val overflowed = max(org.apache.spark.sql.catalyst.expressions.And(
-          Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull($"_pushed_sum_c")))
-
+        val projectList = if (ansiEnabled) {
+          Seq($"b", $"_pushed_sum_c", $"cnt")
+        } else {
+          Seq($"b", $"_pushed_sum_c", $"l._pushed_count_c", $"cnt")
+        }
+        val newChild = $"_pushed_sum_c" * $"cnt".cast(DecimalType.LongDecimal)
+        val newSum = CheckOverflow(
+          sumWithAnsi(newChild, ansiEnabled), DecimalType(27, 2), !ansiEnabled)
+        val aggExpr = if (ansiEnabled) {
+          newSum
+        } else {
+          val overflowed = max(org.apache.spark.sql.catalyst.expressions.And(
+            Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull(newChild)))
+          If(overflowed, Literal(null, DecimalType(27, 2)), newSum)
+        }
         val correctAnswer =
           correctLeft.join(correctRight,
             joinType = Inner, condition = Some($"a" === $"x"))
-            .select($"b", $"_pushed_sum_c", $"l._pushed_count_c", $"cnt")
-            .groupBy($"b")(
-              If(overflowed, Literal(null, DecimalType(27, 2)),
-                CheckOverflow(
-                  sumWithAnsi($"_pushed_sum_c" * $"cnt".cast(DecimalType.LongDecimal),
-                    ansiEnabled),
-                  DecimalType(27, 2), !ansiEnabled)).as("sum_c"))
+            .select(projectList: _*)
+            .groupBy($"b")(aggExpr.as("sum_c"))
             .analyzePlan
 
         comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -607,8 +619,16 @@ class PushPartialAggregationThroughJoinSuite
           .flatMap(_.collect { case average: Average => average }).head.getContextOrNull()
 
         val countSum = sumWithAnsi($"l._pushed_count_c" * $"r.cnt", ansiEnabled)
-        val overflowed = max(org.apache.spark.sql.catalyst.expressions.And(
-          Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull($"_pushed_sum_c")))
+        val newChild = $"_pushed_sum_c" * Cast($"r.cnt", DecimalType.LongDecimal)
+        val newSum = CheckOverflow(
+          sumWithAnsi(newChild, ansiEnabled), DecimalType(27, 2), !ansiEnabled)
+        val dividend = if (ansiEnabled) {
+          newSum
+        } else {
+          val overflowed = max(org.apache.spark.sql.catalyst.expressions.And(
+            Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull(newChild)))
+          If(overflowed, Literal(null, DecimalType(27, 2)), newSum)
+        }
 
         val correctAnswer =
           correctLeft.join(correctRight,
@@ -618,12 +638,7 @@ class PushPartialAggregationThroughJoinSuite
               If(EqualTo(countSum, Literal(0L)),
                 Literal(null, DecimalType(21, 6)),
                 DecimalDivideWithOverflowCheck(
-                  If(overflowed, Literal(null, DecimalType(27, 2)),
-                    CheckOverflow(
-                      sumWithAnsi(
-                        $"_pushed_sum_c" * Cast($"r.cnt", DecimalType.LongDecimal),
-                        ansiEnabled),
-                      DecimalType(27, 2), !ansiEnabled)),
+                  dividend,
                   Cast(countSum, DecimalType.LongDecimal),
                   DecimalType(21, 6),
                   context,

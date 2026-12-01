@@ -177,18 +177,22 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         val newSum = coerceSumResultType(
           Sum(newChild, evalContext).toAggregateExpression(), resultType, evalContext)
         resultType match {
-          case decType: DecimalType if hasBenefit =>
-            // The pushed partial SUM already ran its own overflow check (CheckOverflowInSum) and
-            // may have evaluated to a plain SQL NULL, indistinguishable at this point from "this
-            // partial group had no rows". Re-summing it with a fresh SUM would then silently treat
-            // an overflowed partial as a zero contribution instead of propagating the overflow.
-            // The pushed COUNT of the same child (always present: injected alongside a bare SUM in
-            // `pushAggThroughJoin`, or already pushed by `rewriteAverage` for AVG) tells the two
-            // apart, so a partial is only "overflowed" when its count is nonzero but its sum isn't.
-            val pushedSumAttr = aliasMap(e.canonicalized).toAttribute
-            val pushedCountAttr = aliasMap(Count(child).canonicalized).toAttribute
-            val partialOverflowed =
-              And(Not(EqualTo(pushedCountAttr, Literal(0L))), IsNull(pushedSumAttr))
+          case decType: DecimalType
+              if (hasBenefit || otherSideCnt.isDefined) &&
+                evalContext.evalMode != EvalMode.ANSI =>
+            // Outside ANSI mode, both the pushed partial SUM (via CheckOverflowInSum) and the
+            // row-count Multiply above return a plain SQL NULL on overflow, indistinguishable to
+            // the outer SUM from "this partial group / input row had no value". Re-summing it
+            // with a fresh SUM would then silently treat an overflowed contribution as zero
+            // instead of propagating the overflow. Check `isGenuinelyNonEmpty` (via the pushed
+            // COUNT when pushed down, or `!child.isNull` when not) against `IsNull(newChild)` so
+            // any partial or multiplication overflow forces the final result to NULL.
+            val isGenuinelyNonEmpty = if (hasBenefit) {
+              Not(EqualTo(aliasMap(Count(child).canonicalized).toAttribute, Literal(0L)))
+            } else {
+              Not(IsNull(child))
+            }
+            val partialOverflowed = And(isGenuinelyNonEmpty, IsNull(newChild))
             If(Max(partialOverflowed).toAggregateExpression(), Literal(null, decType), newSum)
           case _ => newSum
         }
@@ -349,13 +353,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       return agg
     }
 
-    // Push a companion COUNT(child) alongside every decimal SUM(child): `replaceAliasName` needs
-    // it to tell "this partial group overflowed" apart from "this partial group had no rows" (see
-    // its comment). AVG's rewrite above already pushes a COUNT of the same child for its own
-    // division, so this is a no-op there; it only adds anything new for a bare SUM.
+    // Push a companion COUNT(child) alongside every non-ANSI decimal SUM(child):
+    // `replaceAliasName` needs it to tell "this partial group overflowed" apart from "this
+    // partial group had no rows" (see its comment). AVG's rewrite above already pushes a COUNT
+    // of the same child for its own division, so this is a no-op there; it only adds anything
+    // new for a bare SUM.
     val decimalSumChildCounts: Seq[AggregateExpression] = aggregateExpressions.collect {
-      case ae @ AggregateExpression(Sum(child, _), Complete, false, None, _)
-          if ae.dataType.isInstanceOf[DecimalType] =>
+      case ae @ AggregateExpression(Sum(child, evalContext), Complete, false, None, _)
+          if ae.dataType.isInstanceOf[DecimalType] && evalContext.evalMode != EvalMode.ANSI =>
         Count(child).toAggregateExpression()
     }
     val (leftAliasMap, rightAliasMap) = splitAggregateExpressions(

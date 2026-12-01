@@ -479,4 +479,34 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       }
     }
   }
+
+  test("decimal sum and avg overflow across partial groups") {
+    Seq(true, false).foreach { pushAgg =>
+      Seq(0.32, 1.0).foreach { ratio =>
+        withSQLConf(
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
+          SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+          SQLConf.ANSI_ENABLED.key -> "false") {
+          val df = sql(
+            """
+              |SELECT
+              |  item.i_brand_id < 10002004,
+              |  SUM(ss_sales_price),
+              |  AVG(ss_sales_price)
+              |FROM store_sales, item
+              |WHERE store_sales.ss_item_sk = item.i_item_sk
+              |GROUP BY item.i_brand_id < 10002004
+            """.stripMargin)
+          val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
+          val expectedCnt = if (!pushAgg) 0 else if (ratio == 0.32) 1 else 2
+          assert(partialAggCnt === expectedCnt)
+          checkAnswer(
+            df,
+            Row(true, null, null) ::
+            Row(false, BigDecimal("7999999999999999999999999999999994.2540"), null) :: Nil)
+        }
+      }
+    }
+  }
 }
