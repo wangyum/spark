@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
  *
  * This rule should be applied after ColumnPruning.
  */
-object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan] with JoinSelectionHelper {
+object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan] {
 
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.partialAggregationOptimizationEnabled) {

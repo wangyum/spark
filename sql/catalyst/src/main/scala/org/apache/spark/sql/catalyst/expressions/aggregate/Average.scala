@@ -106,8 +106,25 @@ case class Average(
 
   // If all input are nulls, count will be 0 and we will get null after the division.
   // We can't directly use `/` as it throws an exception under ansi mode.
-  override lazy val evaluateExpression: Expression =
-    Average.divideSumByCount(sum, count, child.dataType, resultType, evalMode, getContextOrNull())
+  override lazy val evaluateExpression = child.dataType match {
+    case _: DecimalType =>
+      If(EqualTo(count, Literal(0L)),
+        Literal(null, resultType),
+        DecimalDivideWithOverflowCheck(
+          sum,
+          count.cast(DecimalType.LongDecimal),
+          resultType.asInstanceOf[DecimalType],
+          getContextOrNull(),
+          evalMode != EvalMode.ANSI))
+    case _: YearMonthIntervalType =>
+      If(EqualTo(count, Literal(0L)),
+        Literal(null, YearMonthIntervalType()), DivideYMInterval(sum, count))
+    case _: DayTimeIntervalType =>
+      If(EqualTo(count, Literal(0L)),
+        Literal(null, DayTimeIntervalType()), DivideDTInterval(sum, count))
+    case _ =>
+      Divide(sum.cast(resultType), count.cast(resultType), EvalMode.LEGACY)
+  }
 
   override lazy val updateExpressions: Seq[Expression] = Seq(
     /* sum = */
@@ -127,43 +144,6 @@ case class Average(
     Some(origin.context)
   } else {
     None
-  }
-}
-
-object Average {
-  /**
-   * Builds the `sum / count` expression tree AVG evaluates to, for a `sum`/`count` pair with the
-   * given original child type. Exposed so that rules rewriting AVG in terms of its own SUM/COUNT
-   * (e.g. [[org.apache.spark.sql.catalyst.optimizer.PushPartialAggregationThroughJoin]]) can reuse
-   * this formula instead of re-deriving it.
-   *
-   * If all input are nulls, count will be 0 and we will get null after the division. We can't
-   * directly use `/` as it throws an exception under ansi mode.
-   */
-  def divideSumByCount(
-      sum: Expression,
-      count: Expression,
-      childDataType: DataType,
-      resultType: DataType,
-      evalMode: EvalMode.Value,
-      queryContext: QueryContext): Expression = childDataType match {
-    case _: DecimalType =>
-      If(EqualTo(count, Literal(0L)),
-        Literal(null, resultType),
-        DecimalDivideWithOverflowCheck(
-          sum,
-          count.cast(DecimalType.LongDecimal),
-          resultType.asInstanceOf[DecimalType],
-          queryContext,
-          evalMode != EvalMode.ANSI))
-    case _: YearMonthIntervalType =>
-      If(EqualTo(count, Literal(0L)),
-        Literal(null, YearMonthIntervalType()), DivideYMInterval(sum, count))
-    case _: DayTimeIntervalType =>
-      If(EqualTo(count, Literal(0L)),
-        Literal(null, DayTimeIntervalType()), DivideDTInterval(sum, count))
-    case _ =>
-      Divide(sum.cast(resultType), count.cast(resultType), EvalMode.LEGACY)
   }
 }
 

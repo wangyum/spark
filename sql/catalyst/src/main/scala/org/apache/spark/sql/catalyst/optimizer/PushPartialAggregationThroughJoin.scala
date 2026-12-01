@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN}
-import org.apache.spark.sql.types.{DecimalType, LongType, NumericType}
+import org.apache.spark.sql.types.{DataType, DecimalType, LongType, NumericType}
 
 /**
  * Pushes a map-side-only partial aggregation below an inner equi-join (or below each side of a
@@ -68,14 +68,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   def pushPartialAggHasBenefit(groupingExps: Seq[Expression], plan: LogicalPlan): Boolean = {
     val ratio = plan.stats.rowCount.filter(_ > 0).map { rowCount =>
-      // The combined distinct count of all grouping columns can only be estimated by
-      // multiplying each column's own distinct count (see AggregateEstimation), which assumes
-      // the columns are independent. That systematically overestimates -- and so makes this
-      // ratio look worse than reality for -- correlated columns, e.g. a dimension table's
-      // natural key alongside a derived attribute. Taking the single column that reduces the
-      // least avoids that bias: if even the best-reducing column alone doesn't shrink the row
-      // count enough, grouping by it together with any other columns can only shrink it
-      // further still, never less.
+      // Multiplying per-column distinct counts (see AggregateEstimation) assumes the grouping
+      // columns are independent and systematically overestimates combined groups for correlated
+      // columns, e.g. a dimension table's natural key alongside a derived attribute. Taking the
+      // single grouping column with the highest distinct ratio (a lower bound on the combined
+      // group count) avoids that bias: if even that single column already has too many distinct
+      // values to meet the reduction threshold, adding more grouping columns can only produce at
+      // least as many groups, never fewer.
       groupingExps.map(columnDistinctRatio(_, plan, rowCount)).maxOption.getOrElse(0.0)
     }.getOrElse(1.0)
     ratio <= conf.partialAggregationOptimizationBenefitRatio
@@ -124,7 +123,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   private def toExpressionMap(aggExps: Seq[AggregateExpression]): Map[Expression, Alias] = {
-    aggExps.map { a =>
+    aggExps.distinctBy(_.aggregateFunction.canonicalized).map { a =>
       val name =
         s"_pushed_${a.aggregateFunction.prettyName}_${a.references.map(_.name).mkString("_")}"
       a.aggregateFunction.canonicalized -> Alias(a, name)()
@@ -134,13 +133,28 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def splitAggregateExpressions(
       aggExps: Seq[AggregateExpression],
       left: LogicalPlan,
-      right: LogicalPlan): (Map[Expression, Alias], Map[Expression, Alias], Seq[AggregateExpression]) = {
+      right: LogicalPlan): (Map[Expression, Alias], Map[Expression, Alias]) = {
     val (leftAggExprs, rest) = aggExps.partition(canEvaluateOnly(_, left))
-    val (rightAggExprs, remainingAggExps) = rest.partition(canEvaluateOnly(_, right))
-    (toExpressionMap(leftAggExprs), toExpressionMap(rightAggExprs), remainingAggExps)
+    val rightAggExprs = rest.filter(canEvaluateOnly(_, right))
+    (toExpressionMap(leftAggExprs), toExpressionMap(rightAggExprs))
   }
 
   private def defaultEvalContext: NumericEvalContext = NumericEvalContext.fromSQLConf(conf)
+
+  /**
+   * Re-aggregating an already-widened decimal partial sum with `Sum` widens its precision a
+   * second time (`DecimalType.bounded(precision + 10, scale)`). Narrow the outer `Sum` back to
+   * the original `Sum`'s target type via `CheckOverflow` when the two precisions differ.
+   */
+  private def coerceSumResultType(
+      newSum: Expression,
+      targetType: DataType,
+      evalContext: NumericEvalContext): Expression = targetType match {
+    case decType: DecimalType if newSum.dataType != decType =>
+      CheckOverflow(newSum, decType, evalContext.evalMode != EvalMode.ANSI)
+    case _ =>
+      newSum
+  }
 
   /**
    * Rewrites the aggregate expressions of the original (post-join) aggregate so that they read
@@ -155,19 +169,21 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       hasBenefit: Boolean,
       otherSideCnt: Option[Attribute])(expr: NamedExpression): NamedExpression = {
     expr.mapChildren(_.transformUp {
-      case AggregateExpression(e @ Sum(child, evalContext, dt), Complete, false, None, _)
+      case AggregateExpression(e @ Sum(child, evalContext), Complete, false, None, _)
           if aliasMap.contains(e.canonicalized) =>
         val resultType = e.dataType
         // A Long row-count multiplier can overflow a narrow/high-scale decimal result type, so
         // route it through the overflow-safe LongDecimal first; a non-decimal result type (e.g.
         // DoubleType from AVG's pushed-down SUM) can safely take the cast directly.
-        val countType = if (resultType.isInstanceOf[DecimalType]) DecimalType.LongDecimal else resultType
+        val countType =
+          if (resultType.isInstanceOf[DecimalType]) DecimalType.LongDecimal else resultType
         val sumChild: Expression =
           if (hasBenefit) aliasMap(e.canonicalized).toAttribute else child
         val newChild = otherSideCnt
           .map(c => Multiply(sumChild.cast(resultType), c.cast(countType), evalContext))
           .getOrElse(sumChild)
-        val newSum = Sum(newChild, evalContext, Some(dt.getOrElse(resultType))).toAggregateExpression()
+        val newSum = coerceSumResultType(
+          Sum(newChild, evalContext).toAggregateExpression(), resultType, evalContext)
         resultType match {
           case decType: DecimalType if hasBenefit =>
             // The pushed partial SUM already ran its own overflow check (CheckOverflowInSum) and
@@ -191,25 +207,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           If(e.children.map(IsNull).reduce(Or), Literal(0L, LongType), Literal(1L, LongType))
         }
         val newChild = otherSideCnt.map(Multiply(child, _, defaultEvalContext)).getOrElse(child)
-        Sum(newChild, defaultEvalContext, Some(e.dataType))
-      case e: Min if hasBenefit && aliasMap.contains(e.canonicalized) =>
-        e.copy(child = aliasMap(e.canonicalized).toAttribute)
-      case e: Max if hasBenefit && aliasMap.contains(e.canonicalized) =>
-        e.copy(child = aliasMap(e.canonicalized).toAttribute)
-      case e: First if hasBenefit && aliasMap.contains(e.canonicalized) =>
-        e.copy(child = aliasMap(e.canonicalized).toAttribute)
-      case e: Last if hasBenefit && aliasMap.contains(e.canonicalized) =>
-        e.copy(child = aliasMap(e.canonicalized).toAttribute)
+        Sum(newChild, defaultEvalContext)
+      case e @ (_: Min | _: Max | _: First | _: Last)
+          if hasBenefit && aliasMap.contains(e.canonicalized) =>
+        e.withNewChildren(Seq(aliasMap(e.canonicalized).toAttribute))
     }).asInstanceOf[NamedExpression]
   }
 
   private def pushableAggExp(ae: AggregateExpression): Boolean = ae match {
-    case AggregateExpression(Sum(e, _, _), Complete, false, None, _) =>
+    case AggregateExpression(Sum(e, _), Complete, false, None, _) =>
       e.dataType.isInstanceOf[NumericType]
-    case AggregateExpression(_: Min, Complete, false, None, _) => true
-    case AggregateExpression(_: Max, Complete, false, None, _) => true
-    case AggregateExpression(_: First, Complete, false, None, _) => true
-    case AggregateExpression(_: Last, Complete, false, None, _) => true
+    case AggregateExpression(_: Min | _: Max | _: First | _: Last, Complete, false, None, _) =>
+      true
     case AggregateExpression(Average(e, _), Complete, false, None, _) =>
       e.dataType.isInstanceOf[NumericType]
     case _ => false
@@ -240,11 +249,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         expr.transformUp {
           case AggregateExpression(avg @ Average(e, evalMode), Complete, false, None, _)
               if e.references.nonEmpty =>
-            val evalContext = NumericEvalContext(evalMode)
-            val sum = Sum(e, evalContext, Some(avg.sumDataType)).toAggregateExpression()
+            val sum = Sum(e, NumericEvalContext(evalMode)).toAggregateExpression()
             val count = Count(e).toAggregateExpression()
-            Average.divideSumByCount(
-              sum, count, e.dataType, avg.dataType, evalMode, avg.getContextOrNull())
+            avg.evaluateExpression.transform {
+              case a: Attribute if a.semanticEquals(avg.sum) => sum.cast(avg.sum.dataType)
+              case a: Attribute if a.semanticEquals(avg.count) => count.cast(avg.count.dataType)
+            }
         }.asInstanceOf[NamedExpression]
       }
       agg.copy(aggregateExpressions = newAggregateExpressions)
@@ -276,12 +286,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def constructPartialAgg(
       joinKeys: Seq[Attribute],
       groupExps: Seq[NamedExpression],
-      remainingExps: Seq[NamedExpression],
       aliasMap: Map[Expression, Alias],
       rowCnt: Alias,
       plan: LogicalPlan): Aggregate = {
     val partialGroupingExps = ExpressionSet(joinKeys ++ groupExps).toSeq
-    val partialAggExps = joinKeys ++ groupExps ++ remainingExps ++ (aliasMap.values.toSeq :+ rowCnt)
+    val partialAggExps = joinKeys ++ groupExps ++ (aliasMap.values.toSeq :+ rowCnt)
     partialAggregate(partialGroupingExps, deduplicateNamedExpressions(partialAggExps), plan)
   }
 
@@ -329,10 +338,20 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val (leftGroupExps, rightGroupExps, _) =
       split(rewrittenAgg.groupingExpressions.map(_.asInstanceOf[Attribute]),
         pushedLeftProject, pushedRightProject)
+    // Resolve grouping attributes through `projectList` back to the underlying attributes of
+    // `join.left` / `join.right` before consulting column stats: `ProjectEstimation` does not
+    // propagate `ColumnStat` across complex alias expressions (such as those extracted by
+    // `PullOutGroupingExpressions`), whereas a deterministic function of a column can have at
+    // most as many distinct values as the column itself.
+    val leftAttrToExpr = AttributeMap(leftProjectList.map(ne => ne.toAttribute -> ne))
+    val rightAttrToExpr = AttributeMap(rightProjectList.map(ne => ne.toAttribute -> ne))
+    val leftUnderlyingGroupExps = leftGroupExps.map(g => leftAttrToExpr.getOrElse(g.toAttribute, g))
+    val rightUnderlyingGroupExps =
+      rightGroupExps.map(g => rightAttrToExpr.getOrElse(g.toAttribute, g))
     val pushLeftHasBenefit = pushPartialAggHasBenefit(
-      AttributeSet(leftKeys ++ leftGroupExps).toSeq, pushedLeftProject)
+      AttributeSet(leftKeys ++ leftUnderlyingGroupExps).toSeq, join.left)
     val pushRightHasBenefit = pushPartialAggHasBenefit(
-      AttributeSet(rightKeys ++ rightGroupExps).toSeq, pushedRightProject)
+      AttributeSet(rightKeys ++ rightUnderlyingGroupExps).toSeq, join.right)
 
     if (!pushLeftHasBenefit && !pushRightHasBenefit) {
       return agg
@@ -343,16 +362,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     // its comment). AVG's rewrite above already pushes a COUNT of the same child for its own
     // division, so this is a no-op there; it only adds anything new for a bare SUM.
     val decimalSumChildCounts: Seq[AggregateExpression] = aggregateExpressions.collect {
-      case ae @ AggregateExpression(Sum(child, _, _), Complete, false, None, _)
+      case ae @ AggregateExpression(Sum(child, _), Complete, false, None, _)
           if ae.dataType.isInstanceOf[DecimalType] =>
         Count(child).toAggregateExpression()
     }
-    val (leftAliasMap, rightAliasMap, _) = splitAggregateExpressions(
+    val (leftAliasMap, rightAliasMap) = splitAggregateExpressions(
       aggregateExpressions ++ decimalSumChildCounts, pushedLeftProject, pushedRightProject)
-    val remainingAggregateExps = rewrittenAgg.aggregateExpressions
-      .filterNot(_.exists(_.isInstanceOf[AggregateFunction]))
-    val (leftRemainingExps, rightRemainingExps, _) =
-      split(remainingAggregateExps, pushedLeftProject, pushedRightProject)
     val (newLeftJoinKeys, complexLeftJoinKeys) = pullOutJoinKeys(leftKeys)
     val (newRightJoinKeys, complexRightJoinKeys) = pullOutJoinKeys(rightKeys)
     val pullOutedLeft = pushedLeftProject.copy(
@@ -368,10 +383,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val leftCntAttr = leftCnt.map(_.toAttribute)
     val rightCntAttr = rightCnt.map(_.toAttribute)
 
-    val newLeft = leftCnt.map(constructPartialAgg(newLeftJoinKeys, leftGroupExps,
-      leftRemainingExps, leftAliasMap, _, pullOutedLeft)).getOrElse(pullOutedLeft)
-    val newRight = rightCnt.map(constructPartialAgg(newRightJoinKeys, rightGroupExps,
-      rightRemainingExps, rightAliasMap, _, pullOutedRight)).getOrElse(pullOutedRight)
+    val newLeft = leftCnt.map(constructPartialAgg(
+      newLeftJoinKeys, leftGroupExps, leftAliasMap, _, pullOutedLeft)).getOrElse(pullOutedLeft)
+    val newRight = rightCnt.map(constructPartialAgg(
+      newRightJoinKeys, rightGroupExps, rightAliasMap, _, pullOutedRight)).getOrElse(pullOutedRight)
     val newJoin = join.copy(left = newLeft, right = newRight, condition = newCond)
 
     val bothSideCntMultiplier: Option[Expression] =
@@ -382,18 +397,21 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       .map(replaceAliasName(rightAliasMap, pushRightHasBenefit, leftCntAttr))
       .map { expr =>
         expr.transformUp {
-          case e @ Count(Seq(IntegerLiteral(1))) =>
-            Sum(bothSideCntMultiplier.getOrElse(Literal(1L)), defaultEvalContext, Some(e.dataType))
-          case e @ Sum(v, evalContext, dt) if e.references.isEmpty =>
+          case Count(Seq(IntegerLiteral(1))) =>
+            Sum(bothSideCntMultiplier.getOrElse(Literal(1L)), defaultEvalContext)
+          case ae @ AggregateExpression(e @ Sum(v, evalContext), Complete, false, None, _)
+              if e.references.isEmpty =>
+            val resultType = e.dataType
             val multiply = bothSideCntMultiplier
-              .map(m => v.cast(e.dataType) * m.cast(e.dataType)).getOrElse(v)
-            e.dataType match {
+              .map(m => v.cast(resultType) * m.cast(resultType)).getOrElse(v)
+            val newChild = resultType match {
               case decType: DecimalType =>
-                Sum(CheckOverflow(multiply, decType, evalContext.evalMode != EvalMode.ANSI),
-                  evalContext, Some(decType))
+                CheckOverflow(multiply, decType, evalContext.evalMode != EvalMode.ANSI)
               case _ =>
-                Sum(multiply, evalContext, Some(dt.getOrElse(e.dataType)))
+                multiply
             }
+            val newSum = ae.copy(aggregateFunction = Sum(newChild, evalContext))
+            coerceSumResultType(newSum, resultType, evalContext)
         }.asInstanceOf[NamedExpression]
       }
 

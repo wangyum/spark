@@ -20,92 +20,23 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.scalatest.GivenWhenThen
 
 import org.apache.spark.sql.catalyst.analysis._
-import org.apache.spark.sql.catalyst.catalog.{InMemoryCatalog, SessionCatalog}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Sum}
-import org.apache.spark.sql.catalyst.optimizer.customAnalyze._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.statsEstimation.{StatsEstimationTestBase, StatsTestPlan}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, LongType}
-
-// Custom Analyzer to exclude DecimalPrecision rule
-object ExcludeDecimalPrecisionAnalyzer extends Analyzer(
-    new SessionCatalog(new InMemoryCatalog, EmptyFunctionRegistry)) {
-  override def resolver: Resolver = caseSensitiveResolution
-
-  // TypeCoercion.CombinedTypeCoercionRule/AnsiTypeCoercion.AnsiCombinedTypeCoercionRule no longer
-  // expose their component rule list, so it's reconstructed here (minus DecimalPrecision) from the
-  // same component rules TypeCoercion.scala/AnsiTypeCoercion.scala themselves compose.
-  private val typeCoercionRulesWithoutDecimalPrecision: List[TypeCoercionRule] =
-    CollationTypeCasts ::
-    TypeCoercion.InConversion ::
-    TypeCoercion.PromoteStrings ::
-    TypeCoercion.BooleanEquality ::
-    TypeCoercion.FunctionArgumentConversion ::
-    TypeCoercion.ConcatCoercion ::
-    TypeCoercion.MapZipWithCoercion ::
-    TypeCoercion.EltCoercion ::
-    TypeCoercion.CaseWhenCoercion ::
-    TypeCoercion.IfCoercion ::
-    TypeCoercion.StackCoercion ::
-    TypeCoercion.Division ::
-    TypeCoercion.IntegralDivision ::
-    TypeCoercion.ImplicitTypeCasts ::
-    TypeCoercion.DateTimeOperations ::
-    TypeCoercion.WindowFrameCoercion ::
-    TypeCoercion.StringLiteralCoercion :: Nil
-
-  private val ansiTypeCoercionRulesWithoutDecimalPrecision: List[TypeCoercionRule] =
-    CollationTypeCasts ::
-    AnsiTypeCoercion.InConversion ::
-    AnsiTypeCoercion.PromoteStrings ::
-    AnsiTypeCoercion.FunctionArgumentConversion ::
-    AnsiTypeCoercion.ConcatCoercion ::
-    AnsiTypeCoercion.MapZipWithCoercion ::
-    AnsiTypeCoercion.EltCoercion ::
-    AnsiTypeCoercion.CaseWhenCoercion ::
-    AnsiTypeCoercion.IfCoercion ::
-    AnsiTypeCoercion.StackCoercion ::
-    AnsiTypeCoercion.Division ::
-    AnsiTypeCoercion.IntegralDivision ::
-    AnsiTypeCoercion.ImplicitTypeCasts ::
-    AnsiTypeCoercion.DateTimeOperations ::
-    AnsiTypeCoercion.WindowFrameCoercion ::
-    AnsiTypeCoercion.GetDateFieldOperations :: Nil
-
-  override def batches: Seq[Batch] = {
-    super.batches.map { b =>
-      val newRules = b.rules.map {
-        case _: AnsiTypeCoercion.AnsiCombinedTypeCoercionRule =>
-          new AnsiTypeCoercion.AnsiCombinedTypeCoercionRule(
-            ansiTypeCoercionRulesWithoutDecimalPrecision)
-        case _: TypeCoercion.CombinedTypeCoercionRule =>
-          new TypeCoercion.CombinedTypeCoercionRule(typeCoercionRulesWithoutDecimalPrecision)
-        case r => r
-      }
-      Batch(b.name, b.strategy, newRules: _*)
-    }
-  }
-}
-
-// Custom Analyzer to exclude DecimalPrecision rule
-object customAnalyze { // scalastyle:ignore
-  implicit class CustomDslLogicalPlan(val logicalPlan: LogicalPlan) {
-    def analyzePlan: LogicalPlan = {
-      val analyzed = ExcludeDecimalPrecisionAnalyzer.execute(logicalPlan)
-      ExcludeDecimalPrecisionAnalyzer.checkAnalysis(analyzed)
-      EliminateSubqueryAliases(analyzed)
-    }
-  }
-}
+import org.apache.spark.sql.types.{DecimalType, DoubleType, LongType}
 
 class PushPartialAggregationThroughJoinSuite
   extends StatsEstimationTestBase with PlanTest with GivenWhenThen {
+
+  private implicit class CustomDslLogicalPlan(val logicalPlan: LogicalPlan) {
+    def analyzePlan: LogicalPlan = EliminateSubqueryAliases(logicalPlan.analyze)
+  }
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -182,12 +113,10 @@ class PushPartialAggregationThroughJoinSuite
     Aggregate(groupingExpressions, aggregateExpressions, child, hint = Some(PartialAggregateHint))
   }
 
-  private def sumWithDataType(
+  private def sumWithAnsi(
       sum: Expression,
-      ansiEnabled: Boolean = conf.ansiEnabled,
-      dataType: Option[DataType] = None): AggregateExpression = {
-    Sum(sum, NumericEvalContext(EvalMode.fromBoolean(ansiEnabled)), resultDataType = dataType)
-      .toAggregateExpression()
+      ansiEnabled: Boolean = conf.ansiEnabled): AggregateExpression = {
+    Sum(sum, NumericEvalContext(EvalMode.fromBoolean(ansiEnabled))).toAggregateExpression()
   }
 
   test("Push down sum") {
@@ -207,8 +136,7 @@ class PushPartialAggregationThroughJoinSuite
         correctLeft.join(correctRight,
           joinType = Inner, condition = Some($"a" === $"x"))
           .select($"b", $"_pushed_sum_c", $"cnt")
-          .groupBy($"b")(sumWithDataType($"_pushed_sum_c" * $"cnt", dataType = Some(LongType))
-            .as("sum_c"))
+          .groupBy($"b")(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
           .analyze
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -229,7 +157,7 @@ class PushPartialAggregationThroughJoinSuite
         correctLeft.join(correctRight,
           joinType = Inner, condition = Some($"a" === $"x"))
           .select($"b", $"c", $"cnt")
-          .groupBy($"b")(sumWithDataType($"c" * $"cnt", dataType = Some(LongType)).as("sum_c"))
+          .groupBy($"b")(sumWithAnsi($"c" * $"cnt").as("sum_c"))
           .analyze
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -250,8 +178,7 @@ class PushPartialAggregationThroughJoinSuite
         correctLeft.join(correctRight,
           joinType = Inner, condition = Some($"a" === $"x"))
           .select($"cnt", $"y", $"z")
-          .groupBy($"y")(sumWithDataType($"z".cast(LongType) * $"cnt", dataType = Some(LongType))
-            .as("sum_z"))
+          .groupBy($"y")(sumWithAnsi($"z".cast(LongType) * $"cnt").as("sum_z"))
           .analyze
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -266,7 +193,8 @@ class PushPartialAggregationThroughJoinSuite
         .groupBy($"b")(count($"c").as("cnt"))
         .analyze
 
-      val correctLeft = partialAgg(Seq($"a", $"b"), Seq($"a", $"b", count($"c").as("_pushed_count_c")),
+      val correctLeft = partialAgg(Seq($"a", $"b"),
+        Seq($"a", $"b", count($"c").as("_pushed_count_c")),
         testRelation1.select($"a", $"b", $"c")).as("l")
       val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
         testRelation2.select($"x")).as("r")
@@ -274,8 +202,7 @@ class PushPartialAggregationThroughJoinSuite
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
         condition = Some($"a" === $"x"))
         .select($"b", $"l._pushed_count_c", $"r.cnt")
-        .groupBy($"b")(sumWithDataType($"l._pushed_count_c" * $"r.cnt",
-          dataType = Some(LongType)).as("cnt"))
+        .groupBy($"b")(sumWithAnsi($"l._pushed_count_c" * $"r.cnt").as("cnt"))
         .analyze
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -295,9 +222,8 @@ class PushPartialAggregationThroughJoinSuite
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
         condition = Some($"a" === $"x"))
         .select($"b", $"c", $"r.cnt")
-        .groupBy($"b")(sumWithDataType(
-          If(IsNull($"c"), Literal(0L, LongType), Literal(1L, LongType)) * $"r.cnt",
-          dataType = Some(LongType)).as("cnt"))
+        .groupBy($"b")(sumWithAnsi(
+          If(IsNull($"c"), Literal(0L, LongType), Literal(1L, LongType)) * $"r.cnt").as("cnt"))
         .analyze
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -318,9 +244,8 @@ class PushPartialAggregationThroughJoinSuite
         correctLeft.join(correctRight,
           joinType = Inner, condition = Some($"a" === $"x"))
           .select($"cnt", $"y", $"z")
-          .groupBy($"y")(sumWithDataType(
-            If(IsNull($"z"), Literal(0L, LongType), Literal(1L, LongType)) * $"l.cnt",
-            dataType = Some(LongType)).as("cnt"))
+          .groupBy($"y")(sumWithAnsi(
+            If(IsNull($"z"), Literal(0L, LongType), Literal(1L, LongType)) * $"l.cnt").as("cnt"))
           .analyze
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -336,17 +261,15 @@ class PushPartialAggregationThroughJoinSuite
         .analyze
 
       val correctLeft = partialAgg(Seq($"a", $"b"),
-        Seq($"a", $"b", sumWithDataType($"c", dataType = Some(DoubleType)).as("_pushed_sum_c"),
+        Seq($"a", $"b", sumWithAnsi($"c").as("_pushed_sum_c"),
           count($"c").as("_pushed_count_c")),
         testRelation1.select($"a", $"b", $"c")).as("l")
       val correctRight = partialAgg(Seq($"x"),
         Seq($"x", count(1).as("cnt")),
         testRelation2.select($"x")).as("r")
       val newAvg =
-        Divide(sumWithDataType($"l._pushed_sum_c" * $"r.cnt".cast(DoubleType),
-          dataType = Some(DoubleType)),
-          sumWithDataType($"l._pushed_count_c" * $"r.cnt", dataType = Some(LongType))
-            .cast(DoubleType),
+        Divide(sumWithAnsi($"l._pushed_sum_c" * $"r.cnt").cast(DoubleType),
+          sumWithAnsi($"l._pushed_count_c" * $"r.cnt").cast(DoubleType),
           EvalMode.LEGACY)
 
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
@@ -370,11 +293,10 @@ class PushPartialAggregationThroughJoinSuite
         Seq($"x", count(1).as("cnt")),
         testRelation2.select($"x")).as("r")
       val newAvg =
-        Divide(sumWithDataType($"l.c".cast(DoubleType) * $"r.cnt".cast(DoubleType),
-          dataType = Some(DoubleType)),
-          sumWithDataType(
-            If(IsNull($"c"), Literal(0L, LongType), Literal(1L, LongType)) * $"r.cnt",
-            dataType = Some(LongType)).cast(DoubleType),
+        Divide(sumWithAnsi($"l.c".cast(LongType) * $"r.cnt").cast(DoubleType),
+          sumWithAnsi(
+            If(IsNull($"c"), Literal(0L, LongType), Literal(1L, LongType)) * $"r.cnt")
+            .cast(DoubleType),
           EvalMode.LEGACY)
 
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
@@ -397,11 +319,10 @@ class PushPartialAggregationThroughJoinSuite
         testRelation1.select($"a")).as("l")
       val correctRight = testRelation2.select($"x", $"y", $"z").as("r")
       val newAvg =
-        Divide(sumWithDataType($"r.z".cast(DoubleType) * $"l.cnt".cast(DoubleType),
-          dataType = Some(DoubleType)),
-          sumWithDataType(
-            If(IsNull($"z"), Literal(0L, LongType), Literal(1L, LongType)) * $"l.cnt",
-            dataType = Some(LongType)).cast(DoubleType),
+        Divide(sumWithAnsi($"r.z".cast(LongType) * $"l.cnt").cast(DoubleType),
+          sumWithAnsi(
+            If(IsNull($"z"), Literal(0L, LongType), Literal(1L, LongType)) * $"l.cnt")
+            .cast(DoubleType),
           EvalMode.LEGACY)
 
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
@@ -472,11 +393,14 @@ class PushPartialAggregationThroughJoinSuite
       correctLeft.join(correctRight,
         joinType = Inner, condition = Some($"a" === $"x"))
         .select($"b", $"l.cnt", $"r.cnt")
-        .groupBy($"b")(sumWithDataType(Literal(2).cast(LongType) * ($"l.cnt" * $"r.cnt"),
-          dataType = Some(LongType)).as("sum_2"),
-          sumWithDataType(CheckOverflow(Literal(BigDecimal("2.5")).cast(DecimalType(12, 1)) *
-            ($"l.cnt" * $"r.cnt").cast(DecimalType(12, 1)), DecimalType(12, 1), !conf.ansiEnabled),
-            conf.ansiEnabled, dataType = Some(DecimalType(12, 1))).as("sum_25"),
+        .groupBy($"b")(sumWithAnsi(Literal(2).cast(LongType) * ($"l.cnt" * $"r.cnt")).as("sum_2"),
+          CheckOverflow(
+            sumWithAnsi(
+              CheckOverflow(Literal(BigDecimal("2.5")).cast(DecimalType(12, 1)) *
+                ($"l.cnt" * $"r.cnt").cast(DecimalType(12, 1)),
+                DecimalType(12, 1), !conf.ansiEnabled),
+              conf.ansiEnabled),
+            DecimalType(12, 1), !conf.ansiEnabled).as("sum_25"),
           avg(Literal(2)).as("avg_2"),
           min(Literal(2)).as("min_2"), max(Literal(2)).as("max_2"),
           first(Literal(2)).as("first_2"), last(Literal(2)).as("last_2"))
@@ -556,46 +480,50 @@ class PushPartialAggregationThroughJoinSuite
   }
 
   test("Complex grouping keys") {
-    val originalQuery = testRelation1
-      .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
-      .groupBy($"b" + 1)(max($"c").as("max_c"))
-      .analyze
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.2") {
+      val originalQuery = testRelation1
+        .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
+        .groupBy($"b" + 1)(max($"c").as("max_c"))
+        .analyze
 
-    val correctLeft = partialAgg(Seq($"a", $"_groupingexpression"),
-      Seq($"a", $"_groupingexpression", max($"c").as("_pushed_max_c")),
-      testRelation1.select($"a", $"c", ($"b" + 1).as("_groupingexpression"))).as("l")
-    val correctRight = partialAgg(Seq($"x"), Seq($"x"),
-      testRelation2.select($"x")).as("r")
+      val correctLeft = partialAgg(Seq($"a", $"_groupingexpression"),
+        Seq($"a", $"_groupingexpression", max($"c").as("_pushed_max_c")),
+        testRelation1.select($"a", $"c", ($"b" + 1).as("_groupingexpression"))).as("l")
+      val correctRight = partialAgg(Seq($"x"), Seq($"x"),
+        testRelation2.select($"x")).as("r")
 
-    val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
-      condition = Some($"x" === $"a"))
-      .select($"l._groupingexpression", $"l._pushed_max_c")
-      .groupBy($"_groupingexpression")(max($"_pushed_max_c").as("max_c"))
-      .analyzePlan
+      val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
+        condition = Some($"x" === $"a"))
+        .select($"l._groupingexpression", $"l._pushed_max_c")
+        .groupBy($"_groupingexpression")(max($"_pushed_max_c").as("max_c"))
+        .analyzePlan
 
-    comparePlans(Optimize.execute(originalQuery), correctAnswer)
+      comparePlans(Optimize.execute(originalQuery), correctAnswer)
+    }
   }
 
   test("Complex expressions between Aggregate and Join") {
-    val originalQuery = testRelation1
-      .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
-      .select(($"a" + 1).as("a1"), $"b")
-      .groupBy($"a1")(max($"b").as("max_b"))
-      .analyze
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.2") {
+      val originalQuery = testRelation1
+        .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
+        .select(($"a" + 1).as("a1"), $"b")
+        .groupBy($"a1")(max($"b").as("max_b"))
+        .analyze
 
-    val correctLeft = partialAgg(Seq($"a", $"a1"),
-      Seq($"a", $"a1", max($"b").as("_pushed_max_b")),
-      testRelation1.select($"a", ($"a" + 1).as("a1"), $"b")).as("l")
-    val correctRight = partialAgg(Seq($"x"), Seq($"x"),
-      testRelation2.select($"x")).as("r")
+      val correctLeft = partialAgg(Seq($"a", $"a1"),
+        Seq($"a", $"a1", max($"b").as("_pushed_max_b")),
+        testRelation1.select($"a", ($"a" + 1).as("a1"), $"b")).as("l")
+      val correctRight = partialAgg(Seq($"x"), Seq($"x"),
+        testRelation2.select($"x")).as("r")
 
-    val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
-      condition = Some($"x" === $"a"))
-      .select($"a1", $"l._pushed_max_b")
-      .groupBy($"a1")(max($"_pushed_max_b").as("max_b"))
-      .analyzePlan
+      val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
+        condition = Some($"x" === $"a"))
+        .select($"a1", $"l._pushed_max_b")
+        .groupBy($"a1")(max($"_pushed_max_b").as("max_b"))
+        .analyzePlan
 
-    comparePlans(Optimize.execute(originalQuery), correctAnswer)
+      comparePlans(Optimize.execute(originalQuery), correctAnswer)
+    }
   }
 
   test("Decimal type sum") {
@@ -612,8 +540,8 @@ class PushPartialAggregationThroughJoinSuite
         val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
           testRelation4.select($"x")).as("r")
 
-        val overflowed =
-          max(org.apache.spark.sql.catalyst.expressions.And(Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull($"_pushed_sum_c")))
+        val overflowed = max(org.apache.spark.sql.catalyst.expressions.And(
+          Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull($"_pushed_sum_c")))
 
         val correctAnswer =
           correctLeft.join(correctRight,
@@ -621,9 +549,10 @@ class PushPartialAggregationThroughJoinSuite
             .select($"b", $"_pushed_sum_c", $"l._pushed_count_c", $"cnt")
             .groupBy($"b")(
               If(overflowed, Literal(null, DecimalType(27, 2)),
-                sumWithDataType($"_pushed_sum_c" * $"cnt".cast(DecimalType.LongDecimal),
-                  ansiEnabled,
-                  Some(DecimalType(27, 2)))).as("sum_c"))
+                CheckOverflow(
+                  sumWithAnsi($"_pushed_sum_c" * $"cnt".cast(DecimalType.LongDecimal),
+                    ansiEnabled),
+                  DecimalType(27, 2), !ansiEnabled)).as("sum_c"))
             .analyzePlan
 
         comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -648,7 +577,7 @@ class PushPartialAggregationThroughJoinSuite
           correctLeft.join(correctRight,
             joinType = Inner, condition = Some($"a" === $"x"))
             .select($"b", $"_pushed_count_c", $"cnt")
-            .groupBy($"b")(sumWithDataType($"_pushed_count_c" * $"cnt", ansiEnabled, Some(LongType))
+            .groupBy($"b")(sumWithAnsi($"_pushed_count_c" * $"cnt", ansiEnabled)
               .as("count_c"))
             .analyzePlan
 
@@ -668,7 +597,7 @@ class PushPartialAggregationThroughJoinSuite
         val correctLeft = partialAgg(Seq($"a", $"b"),
           Seq($"a", $"b",
             count($"c").as("_pushed_count_c"),
-            sumWithDataType($"c", ansiEnabled, Some(DecimalType(27, 2))).as("_pushed_sum_c")),
+            sumWithAnsi($"c", ansiEnabled).as("_pushed_sum_c")),
           testRelation3.select($"a", $"b", $"c")).as("l")
         val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
           testRelation4.select($"x")).as("r")
@@ -677,10 +606,9 @@ class PushPartialAggregationThroughJoinSuite
           .aggregateExpressions
           .flatMap(_.collect { case average: Average => average }).head.getContextOrNull()
 
-        val countSum = sumWithDataType($"l._pushed_count_c" * $"r.cnt", ansiEnabled,
-          Some(LongType))
-        val overflowed =
-          max(org.apache.spark.sql.catalyst.expressions.And(Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull($"_pushed_sum_c")))
+        val countSum = sumWithAnsi($"l._pushed_count_c" * $"r.cnt", ansiEnabled)
+        val overflowed = max(org.apache.spark.sql.catalyst.expressions.And(
+          Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull($"_pushed_sum_c")))
 
         val correctAnswer =
           correctLeft.join(correctRight,
@@ -691,9 +619,11 @@ class PushPartialAggregationThroughJoinSuite
                 Literal(null, DecimalType(21, 6)),
                 DecimalDivideWithOverflowCheck(
                   If(overflowed, Literal(null, DecimalType(27, 2)),
-                    sumWithDataType(
-                      $"_pushed_sum_c" * Cast($"r.cnt", DecimalType.LongDecimal),
-                      ansiEnabled, Some(DecimalType(27, 2)))),
+                    CheckOverflow(
+                      sumWithAnsi(
+                        $"_pushed_sum_c" * Cast($"r.cnt", DecimalType.LongDecimal),
+                        ansiEnabled),
+                      DecimalType(27, 2), !ansiEnabled)),
                   Cast(countSum, DecimalType.LongDecimal),
                   DecimalType(21, 6),
                   context,
@@ -720,7 +650,7 @@ class PushPartialAggregationThroughJoinSuite
       correctLeft.join(correctRight,
         joinType = Inner, condition = Some($"a" === $"x"))
         .select($"b", $"_pushed_sum_c", $"cnt")
-        .groupBy($"b")(sumWithDataType($"_pushed_sum_c" * $"cnt", dataType = Some(LongType)).as("sum_c"))
+        .groupBy($"b")(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
         .analyzePlan
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -743,7 +673,7 @@ class PushPartialAggregationThroughJoinSuite
       correctLeft.join(correctRight,
         joinType = Inner, condition = Some($"a" === $"x"))
         .select($"b", $"_pushed_sum_new_c", $"cnt")
-        .groupBy($"b")(sumWithDataType($"_pushed_sum_new_c" * $"cnt", dataType = Some(LongType))
+        .groupBy($"b")(sumWithAnsi($"_pushed_sum_new_c" * $"cnt")
           .as("sum_new_c"))
         .analyzePlan
 
@@ -764,7 +694,7 @@ class PushPartialAggregationThroughJoinSuite
     val correctAnswer =
       correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
         .select($"a", $"_pushed_sum_c", $"cnt")
-        .groupBy($"a")(sumWithDataType($"_pushed_sum_c" * $"cnt", dataType = Some(LongType)).as("sum_c"))
+        .groupBy($"a")(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
         .analyze
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -899,8 +829,7 @@ class PushPartialAggregationThroughJoinSuite
     val correctAnswer =
       correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
         .select($"_pushed_sum_c", $"cnt")
-        .groupBy()(sumWithDataType($"_pushed_sum_c" * $"cnt", dataType = Some(LongType))
-          .as("sum_c"))
+        .groupBy()(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
         .analyze
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
