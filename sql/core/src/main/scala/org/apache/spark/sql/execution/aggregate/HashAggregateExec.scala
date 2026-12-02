@@ -450,8 +450,18 @@ case class HashAggregateExec(
     val isNotByteArrayDecimalType = bufferSchema.map(_.dataType).filter(_.isInstanceOf[DecimalType])
       .forall(!DecimalType.isByteArrayDecimalType(_))
 
+    // `isPushedPartialAggregate` is `Complete`-mode but, like `Partial`/`PartialMerge`, runs
+    // map-side-only within a single partition: `ENABLE_TWOLEVEL_AGG_MAP_PARTIAL_ONLY` excludes
+    // `Final`/`Complete` because a post-shuffle `Final` can see more distinct keys than the
+    // `Partial` phase that fed it, which that reasoning does not apply here. Scoped to primitive
+    // grouping keys: benchmarking showed a large win there (the fast map's packed, fixed-width
+    // layout avoids hashing/probing the regular map's byte-array keys), but a regression for
+    // String keys, where the fast map's own key comparison is no cheaper than the regular map's
+    // and the extra per-row fast-map-then-regular-map check is pure overhead.
     val isEnabledForAggModes =
-      if (modes.forall(mode => mode == Partial || mode == PartialMerge)) {
+      if (modes.forall(mode => mode == Partial || mode == PartialMerge) ||
+          (isPushedPartialAggregate &&
+            groupingKeySchema.forall(f => CodeGenerator.isPrimitiveType(f.dataType)))) {
         true
       } else {
         !conf.getConf(SQLConf.ENABLE_TWOLEVEL_AGG_MAP_PARTIAL_ONLY)

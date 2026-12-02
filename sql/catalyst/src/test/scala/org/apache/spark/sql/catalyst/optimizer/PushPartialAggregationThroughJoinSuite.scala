@@ -106,6 +106,17 @@ class PushPartialAggregationThroughJoinSuite
   private val testRelation4 =
     LocalRelation($"x".decimal(17, 2), $"y".decimal(17, 2), $"z".decimal(17, 2))
 
+  // Fully-unique join key (NDV == rowCount), so grouping or joining on it alone never clears any
+  // benefit ratio > 0 -- used below as an outer-join partner that stays out of the way so the
+  // test's focus remains on the nested join's left side.
+  private val testRelation5 = StatsTestPlan(
+    outputList = Seq(attr("p")),
+    rowCount,
+    size = Some(rowCount * 8),
+    attributeStats = AttributeMap(Seq(attr("p") ->
+      ColumnStat(distinctCount = Some(rowCount), min = Some(1), max = Some(rowCount),
+        nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)))))
+
   private def partialAgg(
       groupingExpressions: Seq[Expression],
       aggregateExpressions: Seq[NamedExpression],
@@ -915,6 +926,35 @@ class PushPartialAggregationThroughJoinSuite
       val originalQuery = testRelation1
         .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x" && $"b" === $"y"))
         .groupBy($"a")(sum($"c").as("sum_c"))
+        .analyze
+
+      comparePlans(Optimize.execute(originalQuery), ColumnPruning(originalQuery))
+    }
+  }
+
+  test("Do not push down when a multi-way star join's masked row count overstates benefit") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.2") {
+      // Star-join shape: one large unfiltered "fact" leaf (testRelation1) inner-joined to a
+      // filtered "dimension" leaf (testRelation2, `y === 1` shrinks it 1000 -> 10 rows), then
+      // joined to a third, fully-unique leaf (testRelation5) that keeps the right side of the
+      // outer join from being pushed on its own account.
+      //
+      // `JoinEstimation` estimates the inner join's own rowCount at 1000 -- the dimension leaf's
+      // filter selectivity is masked because `JoinEstimation` scales column stats, not the join's
+      // own cardinality, by a child filter below it. Naively computing
+      // `pushPartialAggHasBenefit` off that masked 1000 would estimate grouping column `b`'s
+      // (NDV 100 of 1000) conditional distinct count via Yao's formula at rowCount == n0, i.e.
+      // `d0.min(rowCount) = 100`, for a ratio of 100 / 1000 = 0.1 <= 0.2 -- wrongly deciding to
+      // push. `collectLeafSelectivities` instead bounds the subtree's effective row count using
+      // the leaves' own selectivities directly: `maxLeafRows (1000) * combinedSelectivity (1.0 *
+      // 0.01) = 10`, which is below `n0 (1000)`, so Yao's formula instead estimates
+      // `100 * (1 - (1 - 10/1000)^(1000/100)) ~= 9.56` distinct `b` values in those 10 rows, for
+      // the correct ratio of ~0.956 > 0.2 -- correctly not pushing.
+      val nested = testRelation1.join(
+        testRelation2.where($"y" === 1), joinType = Inner, condition = Some($"a" === $"x"))
+      val originalQuery = nested
+        .join(testRelation5, joinType = Inner, condition = Some($"b" === $"p"))
+        .groupBy($"b")(sum($"c").as("sum_c"))
         .analyze
 
       comparePlans(Optimize.execute(originalQuery), ColumnPruning(originalQuery))

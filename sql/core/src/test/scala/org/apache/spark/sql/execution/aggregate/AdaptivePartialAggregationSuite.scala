@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.aggregate
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial, PartialMerge}
-import org.apache.spark.sql.execution.WholeStageCodegenExec
+import org.apache.spark.sql.execution.{SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -1751,6 +1751,85 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
     SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> "true",
     SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "1.0",
     SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
+
+  // The fact side's own pushed partial aggregate groups only by the join key; the dim side's pushed
+  // partial aggregate (the `cnt` row-multiplier `PushPartialAggregationThroughJoin` plants on the
+  // other side) groups by the join key *and* the outer GROUP BY column, so it always has more than
+  // one grouping expression. This tells them apart without depending on plan shape.
+  private def isFactSidePushedPhase(agg: HashAggregateExec): Boolean =
+    isCompletePushedPhase(agg) && agg.groupingExpressions.size == 1
+
+  // Whether `plan`'s *own* codegen stage (not a nested one) directly contains the fact side's
+  // pushed partial aggregate. AQE redisplays each already-materialized query stage as a
+  // `ResultQueryStage`/`ShuffleQueryStage` wrapping its own `WholeStageCodegenExec`, nested inside
+  // every ancestor stage's own tree for `explain`-style display; stopping at the first
+  // `WholeStageCodegenExec` encountered skips back down into those nested stages so an ancestor
+  // stage that merely *contains* (via a materialized child stage) the fact side's pushed partial
+  // aggregate doesn't also match.
+  private def hasOwnFactSidePushedAgg(plan: SparkPlan): Boolean = plan match {
+    case _: WholeStageCodegenExec => false
+    case agg: HashAggregateExec if isFactSidePushedPhase(agg) => true
+    case p => p.children.exists(hasOwnFactSidePushedAgg)
+  }
+
+  private def wholeStageCodeForFactSidePushedAgg(df: DataFrame): String = {
+    val stages = collect(df.queryExecution.executedPlan) {
+      case w: WholeStageCodegenExec if hasOwnFactSidePushedAgg(w.child) => w
+    }
+    assert(stages.size == 1,
+      s"expected exactly one whole-stage-codegen subtree containing the fact side's pushed " +
+        s"partial aggregate, got ${stages.size}")
+    stages.head.doCodeGen()._2.body
+  }
+
+  // Regression test for the primitive-grouping-key restriction on
+  // `HashAggregateExec.isEnabledForAggModes`'s `isPushedPartialAggregate` branch: scoped to
+  // primitive keys because the fast map's packed, fixed-width layout only pays off there, not for
+  // String keys (see that method's comment). This only locks in the gating logic itself -- that a
+  // primitive key is accepted and a String key is not -- not the underlying performance claim.
+  test("fast hash map is used for a pushed partial aggregate with a primitive grouping key") {
+    withTempView("fact_int", "dim_int") {
+      // `id % 5`, not `id` directly: `Range`'s output is already sorted by `id`, which would let
+      // `ReplaceHashWithSortAgg` swap this pushed aggregate for a `SortAggregateExec` instead
+      // (same trick the existing `fact_lc`/`dim_lc` tables below use).
+      spark.range(0, 200).selectExpr("id % 5 as id", "id as v").createOrReplaceTempView("fact_int")
+      spark.range(0, 5).selectExpr("id", "id as k").createOrReplaceTempView("dim_int")
+      withSQLConf(pushedPartialAggConfs: _*) {
+        val df = spark.sql(
+          "SELECT dim_int.k, sum(fact_int.v) FROM fact_int JOIN dim_int " +
+            "ON fact_int.id = dim_int.id GROUP BY dim_int.k")
+        df.collect()
+        val pushedAggs = collect(df.queryExecution.executedPlan) {
+          case agg: HashAggregateExec if isFactSidePushedPhase(agg) => agg
+        }
+        assert(pushedAggs.nonEmpty, "expected a Complete-mode pushed partial HashAggregateExec")
+        assert(wholeStageCodeForFactSidePushedAgg(df).contains("FastHashMap"),
+          "expected the primitive-grouping-key pushed partial aggregate to use the fast hash map")
+      }
+    }
+  }
+
+  test("fast hash map is not used for a pushed partial aggregate with a string grouping key") {
+    withTempView("fact_str", "dim_str") {
+      spark.range(0, 200)
+        .selectExpr("cast(id % 5 as string) as id", "id as v")
+        .createOrReplaceTempView("fact_str")
+      spark.range(0, 5)
+        .selectExpr("cast(id as string) as id", "id as k").createOrReplaceTempView("dim_str")
+      withSQLConf(pushedPartialAggConfs: _*) {
+        val df = spark.sql(
+          "SELECT dim_str.k, sum(fact_str.v) FROM fact_str JOIN dim_str " +
+            "ON fact_str.id = dim_str.id GROUP BY dim_str.k")
+        df.collect()
+        val pushedAggs = collect(df.queryExecution.executedPlan) {
+          case agg: HashAggregateExec if isFactSidePushedPhase(agg) => agg
+        }
+        assert(pushedAggs.nonEmpty, "expected a Complete-mode pushed partial HashAggregateExec")
+        assert(!wholeStageCodeForFactSidePushedAgg(df).contains("FastHashMap"),
+          "expected the string-grouping-key pushed partial aggregate not to use the fast hash map")
+      }
+    }
+  }
 
   // A join where the pushed side's grouping key (the join key) is already unique, so the pushed
   // partial aggregate reduces nothing -- the scenario `adaptivePartialAggEnabled` must bypass.
