@@ -876,6 +876,38 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
+  test("Resolve grouping column stats through a deterministic single-reference alias") {
+    withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.5") {
+      // Mirrors how Spark pads a CHAR(n) column through a separate Project
+      // (`static_invoke(CharVarcharCodegenUtils.readSidePadding(...))`) before it reaches the
+      // join: the grouping column is a deterministic, single-reference function of the
+      // underlying column (here a Cast), materialized through its own Project rather than a
+      // plain rename. Resolving through it to `b`'s real stats (distinctCount 100, merged with
+      // join key `a`'s distinctCount 10 from the same relation, ratio 0.1) is required for the
+      // left side to be pushed down; without it, the grouping column's distinct count falls back
+      // to the full row count (ratio 1.0), which exceeds 0.5 and blocks the push.
+      val leftChild = testRelation1.select($"a", $"c", $"b".cast(LongType).as("b2"))
+      val originalQuery = leftChild
+        .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
+        .groupBy($"b2")(sum($"c").as("sum_c"))
+        .analyze
+
+      val correctLeft = partialAgg(Seq($"a", $"b2"),
+        Seq($"a", $"b2", sum($"c").as("_pushed_sum_c")),
+        leftChild).as("l")
+      val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
+        testRelation2.select($"x")).as("r")
+
+      val correctAnswer =
+        correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
+          .select($"b2", $"_pushed_sum_c", $"cnt")
+          .groupBy($"b2")(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
+          .analyzePlan
+
+      comparePlans(Optimize.execute(originalQuery), correctAnswer)
+    }
+  }
+
   test("Do not push down when composite join keys together exceed benefit ratio") {
     withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.5") {
       // Individually `a` (NDV 10, ratio 0.01) and `b` (NDV 100, ratio 0.10) are below 0.5, but

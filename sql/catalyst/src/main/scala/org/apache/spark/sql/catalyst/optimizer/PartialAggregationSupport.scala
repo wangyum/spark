@@ -130,6 +130,12 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
     case Project(projectList, child) =>
       val underlying = projectList.collectFirst {
         case a @ Alias(inner: Attribute, _) if a.toAttribute.exprId == attr.exprId => inner
+        // A deterministic function of a single column can have at most as many distinct values
+        // as the column itself (e.g. the CHAR-type read-side padding Spark inserts for a CHAR(n)
+        // column materializes it through a separate Project like this one), so resolving through
+        // it to the underlying column's stats is a safe, if conservative, upper bound.
+        case a @ Alias(e, _) if a.toAttribute.exprId == attr.exprId &&
+            e.deterministic && e.references.size == 1 => e.references.head
       }.getOrElse(attr)
       originStats(underlying, child)
     case Filter(cond, child)
