@@ -30,20 +30,17 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
  *
  * This rule should be applied after ColumnPruning.
  */
-object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan] with JoinSelectionHelper {
+object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
+  with JoinSelectionHelper
+  with PartialAggregationSupport {
 
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.partialAggregationOptimizationEnabled) {
       plan
     } else {
       plan.transformWithPruning(_.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
-        case j @ Join(_, _: Aggregate, _, _, _) =>
-          j
-        case j @ Join(_, right, LeftSemiOrAnti(_), _, _)
-            if !canPlanAsBroadcastHashJoin(j, conf) &&
-              PushPartialAggregationThroughJoin.pushPartialAggHasBenefit(right.output, right) =>
-          j.copy(right = Aggregate(
-            right.output, right.output, right, hint = Some(PartialAggregateHint)))
+        case j @ Join(_, right, LeftSemiOrAnti(_), _, _) if !canPlanAsBroadcastHashJoin(j, conf) =>
+          tryPartialDeduplicate(right).map(r => j.copy(right = r)).getOrElse(j)
       }
     }
   }

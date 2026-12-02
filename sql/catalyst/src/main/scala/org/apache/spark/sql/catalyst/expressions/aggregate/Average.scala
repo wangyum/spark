@@ -126,6 +126,21 @@ case class Average(
       Divide(sum.cast(resultType), count.cast(resultType), EvalMode.LEGACY)
   }
 
+  /**
+   * Rewrites this AVG into SUM / COUNT, preserving this aggregate's eval mode (ANSI/TRY/LEGACY):
+   * reuses `evaluateExpression`'s combination of the two (including its decimal overflow
+   * handling) by substituting the pushed-down SUM / COUNT for the buffer attributes it already
+   * refers to.
+   */
+  def splitToSumAndCount(isDistinct: Boolean): Expression = {
+    val sumExpr = Sum(child, NumericEvalContext(evalMode)).toAggregateExpression(isDistinct)
+    val countExpr = Count(child).toAggregateExpression(isDistinct)
+    evaluateExpression.transform {
+      case a: Attribute if a.semanticEquals(sum) => sumExpr.cast(sum.dataType)
+      case a: Attribute if a.semanticEquals(count) => countExpr.cast(count.dataType)
+    }
+  }
+
   override lazy val updateExpressions: Seq[Expression] = Seq(
     /* sum = */
     add(
