@@ -32,10 +32,15 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends PlanTest {
   override def beforeAll(): Unit = {
     super.beforeAll()
     SQLConf.get.setConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO, 1.0)
+    // Without this, the right side's empty `LocalRelation` reports a near-zero size and is always
+    // under the default broadcast threshold, so `canPlanAsBroadcastHashJoin` short-circuits the
+    // rule before it ever runs.
+    SQLConf.get.setConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD, -1L)
   }
 
   override def afterAll(): Unit = {
     SQLConf.get.unsetConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO)
+    SQLConf.get.unsetConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD)
     super.afterAll()
   }
 
