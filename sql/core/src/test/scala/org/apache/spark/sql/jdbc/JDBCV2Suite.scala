@@ -43,7 +43,7 @@ import org.apache.spark.sql.execution.{FormattedMode, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCRDD}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, V1ScanWrapper}
 import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
-import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, udf, when}
+import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, try_avg, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, StringType}
@@ -206,6 +206,17 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         "VALUES (1, 'bottle', 11111111111111111111.123)")
       batchStmt.addBatch("INSERT INTO \"test\".\"item\"" +
         "VALUES (1, 'bottle', 99999999999999999999.123)")
+
+      // Each value fits NUMERIC(38, 0) (Spark's maximum decimal precision) on its own, but their
+      // sum does not, and placed in separate partitions neither value overflows during the
+      // per-partition SUM the data source computes -- only Spark's cross-partition re-aggregation
+      // can overflow here, which is what SPARK-38506's partial aggregate push-down recombines.
+      batchStmt.addBatch(
+        "CREATE TABLE \"test\".\"bignum\" (id INTEGER, amt NUMERIC(38, 0))")
+      batchStmt.addBatch("INSERT INTO \"test\".\"bignum\"" +
+        "VALUES (0, 60000000000000000000000000000000000000)")
+      batchStmt.addBatch("INSERT INTO \"test\".\"bignum\"" +
+        "VALUES (1, 50000000000000000000000000000000000000)")
 
       batchStmt.addBatch(
         "CREATE TABLE \"test\".\"datetime\" (name TEXT(32), date1 DATE, time1 TIMESTAMP)")
@@ -1941,7 +1952,8 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(sql("SHOW TABLES IN h2.test"),
       Seq(Row("test", "address", false), Row("test", "people", false),
         Row("test", "empty_table", false), Row("test", "employee", false),
-        Row("test", "item", false), Row("test", "dept", false),
+        Row("test", "item", false), Row("test", "bignum", false),
+        Row("test", "dept", false),
         Row("test", "null_literal", false), Row("test", "person", false),
         Row("test", "view1", false), Row("test", "view2", false),
         Row("test", "datetime", false), Row("test", "binary_tab", false),
@@ -3236,7 +3248,13 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       Row("cathy", 9000.00), Row("david", 10000.00), Row("jen", 12000.00)))
   }
 
-  test("scan with aggregate push-down: partial push-down AVG with overflow") {
+  test("scan with aggregate push-down: partial push-down AVG with wide decimal values") {
+    // PRICE is NUMERIC(23, 3); the two per-partition values sum to 111111111111111111110.246,
+    // which does not fit back into NUMERIC(23, 3) but fits comfortably in SUM's own (widened by
+    // 10 digits) result type. This used to throw/return null here because the partial sum was
+    // narrowed down to NUMERIC(23, 3) before being re-summed across partitions -- see "partial
+    // push-down SUM detects genuine decimal overflow" above for the case where overflow is real
+    // and still correctly caught after that narrowing was removed.
     Seq(true, false).foreach { ansiEnabled =>
       withSQLConf((SQLConf.ANSI_ENABLED.key, ansiEnabled.toString)) {
         val df = spark.read
@@ -3248,6 +3266,30 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           .agg(avg($"PRICE").as("avg"))
         checkAggregateRemoved(df, false)
         checkPushedInfo(df, "PushedAggregates: [COUNT(PRICE), SUM(PRICE)]")
+        checkAnswer(df, Seq(Row(BigDecimal("55555555555555555555.123"))))
+      }
+    }
+  }
+
+  test("scan with aggregate push-down: partial push-down SUM detects genuine decimal overflow") {
+    // "test".."bignum".."amt" is NUMERIC(38, 0): Spark's maximum decimal precision, so SUM's
+    // result type cannot be widened to make room for the cross-partition re-aggregation the way
+    // it can for narrower decimal columns. Each row fits on its own; only their cross-partition
+    // sum overflows, which is what should still be caught after SPARK-38506's partial aggregate
+    // push-down stops narrowing the pushed-down partial sums before re-summing them (see
+    // "partial push-down AVG with wide decimal values" above for the case where narrowing itself
+    // was the cause of the overflow).
+    Seq(true, false).foreach { ansiEnabled =>
+      withSQLConf((SQLConf.ANSI_ENABLED.key, ansiEnabled.toString)) {
+        val df = spark.read
+          .option("partitionColumn", "id")
+          .option("lowerBound", "0")
+          .option("upperBound", "2")
+          .option("numPartitions", "2")
+          .table("h2.test.bignum")
+          .agg(sum($"amt").as("sum"))
+        checkAggregateRemoved(df, false)
+        checkPushedInfo(df, "PushedAggregates: [SUM(AMT)]")
         if (ansiEnabled) {
           val e = intercept[ArithmeticException] {
             df.collect()
@@ -3258,6 +3300,26 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           checkAnswer(df, Seq(Row(null)))
         }
       }
+    }
+  }
+
+  test("scan with aggregate push-down: TRY_AVG preserves eval mode through partial push-down") {
+    // TRY_AVG carries its own EvalMode.TRY regardless of the session's ANSI setting, so it must
+    // return null on overflow even under ANSI. The partial (non-complete) push-down path rewrites
+    // AVG into SUM/COUNT before re-aggregating across partitions, so that rewrite must carry
+    // TRY_AVG's eval mode along for the pushed-down SUM to inherit -- otherwise the SUM defaults
+    // to the session's own eval mode (ANSI here) and spuriously throws instead of returning null.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val df = spark.read
+        .option("partitionColumn", "id")
+        .option("lowerBound", "0")
+        .option("upperBound", "2")
+        .option("numPartitions", "2")
+        .table("h2.test.bignum")
+        .agg(try_avg($"amt").as("avg"))
+      checkAggregateRemoved(df, false)
+      checkPushedInfo(df, "PushedAggregates: [COUNT(AMT), SUM(AMT)]")
+      checkAnswer(df, Seq(Row(null)))
     }
   }
 
