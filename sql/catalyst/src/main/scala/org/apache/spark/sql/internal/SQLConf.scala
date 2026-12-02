@@ -5524,11 +5524,13 @@ object SQLConf {
     .doubleConf
     .createWithDefault(0.9)
 
-  val PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED =
-    buildConf("spark.sql.optimizer.partialAggregationOptimization.enabled")
+  val PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO =
+    buildConf("spark.sql.optimizer.partialAggregationOptimization.benefitRatio")
       .internal()
-      .doc("When true, the query optimizer will introduce partial aggregations to optimize " +
-        "query. This optimization applies to: " +
+      .doc("A non-positive value (e.g. -1 or 0) disables introducing partial aggregations to " +
+        "optimize query; otherwise, this is the estimated reduction ratio (output rows / input " +
+        "rows) below which a partial aggregation is introduced before a join. This optimization " +
+        "applies to: " +
         "1. Push down partial sum, count, avg, min, max, first and last through inner join. " +
         "2. Partial deduplicate the children of join if the aggregation itself is group only. " +
         "3. Partial deduplicate the right side of left semi/anti join. " +
@@ -5537,20 +5539,9 @@ object SQLConf {
         "collected statistics it is a no-op.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .booleanConf
-      .createWithDefault(false)
-
-  val PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO =
-    buildConf("spark.sql.optimizer.partialAggregationOptimization.benefitRatio")
-      .internal()
-      .doc("The estimated reduction ratio (output rows / input rows) below which a partial " +
-        s"aggregation is introduced before a join (see " +
-        s"'${PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key}').")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
-      .checkValue(r => r >= 0 && r <= 1.0, "The benefit ratio must be in [0, 1].")
-      .createWithDefault(0.3)
+      .checkValue(_ <= 1.0, "The benefit ratio must be at most 1.0.")
+      .createWithDefault(-1.0)
 
   private def isValidTimezone(zone: String): Boolean = {
     Try { DateTimeUtils.getZoneId(zone) }.isSuccess
@@ -11058,7 +11049,7 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def starSchemaFTRatio: Double = getConf(STARSCHEMA_FACT_TABLE_RATIO)
 
   def partialAggregationOptimizationEnabled: Boolean =
-    getConf(PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED)
+    partialAggregationOptimizationBenefitRatio > 0
 
   def partialAggregationOptimizationBenefitRatio: Double =
     getConf(PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO)

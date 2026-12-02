@@ -40,13 +40,11 @@ class PushPartialAggregationThroughJoinSuite
 
   override def beforeAll(): Unit = {
     super.beforeAll()
-    SQLConf.get.setConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED, true)
     SQLConf.get.setConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO, 1.0)
     SQLConf.get.setConf(SQLConf.ANSI_ENABLED, false)
   }
 
   override def afterAll(): Unit = {
-    SQLConf.get.unsetConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED)
     SQLConf.get.unsetConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO)
     SQLConf.get.unsetConf(SQLConf.ANSI_ENABLED)
     super.afterAll()

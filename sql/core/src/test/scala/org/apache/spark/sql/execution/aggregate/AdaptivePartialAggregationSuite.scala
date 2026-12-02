@@ -1748,7 +1748,6 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
   // count estimate defaults to "no reduction" (ratio 1.0), which this threshold still accepts, so
   // no `ANALYZE TABLE`/CBO setup is needed to force the pushdown in these tests.
   private val pushedPartialAggConfs = Seq(
-    SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> "true",
     SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "1.0",
     SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
 

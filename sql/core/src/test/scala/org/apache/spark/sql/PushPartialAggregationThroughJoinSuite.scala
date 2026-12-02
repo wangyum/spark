@@ -106,46 +106,40 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
   test("sum") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
-      Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.32, 1.0).foreach { ratio =>
-          Seq(true, false).foreach { ansi =>
-            withSQLConf(
-              SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-              SQLConf.ANSI_ENABLED.key -> s"$ansi") {
-              val df = sql(
-                """
-                  |SELECT
-                  |  item.i_brand_id,
-                  |  SUM(ss_sales_price)
-                  |FROM store_sales, item
-                  |WHERE store_sales.ss_item_sk = item.i_item_sk
-                  |GROUP BY item.i_brand_id
-                """.stripMargin)
+      Seq(-1.0, 0.1, 0.32, 1.0).foreach { ratio =>
+        Seq(true, false).foreach { ansi =>
+          withSQLConf(
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+            SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+            SQLConf.ANSI_ENABLED.key -> s"$ansi") {
+            val df = sql(
+              """
+                |SELECT
+                |  item.i_brand_id,
+                |  SUM(ss_sales_price)
+                |FROM store_sales, item
+                |WHERE store_sales.ss_item_sk = item.i_item_sk
+                |GROUP BY item.i_brand_id
+              """.stripMargin)
 
-              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
-              if (pushAgg) {
-                ratio match {
-                  case 0.1 => assert(partialAggCnt === 0)
-                  case 0.32 => assert(partialAggCnt === 1)
-                  case 1.0 => assert(partialAggCnt === 2)
-                }
-              } else {
-                assert(partialAggCnt === 0)
+            val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
+            ratio match {
+              case -1.0 => assert(partialAggCnt === 0)
+              case 0.1 => assert(partialAggCnt === 0)
+              case 0.32 => assert(partialAggCnt === 1)
+              case 1.0 => assert(partialAggCnt === 2)
+            }
+            if (ansi) {
+              val error = intercept[SparkArithmeticException] {
+                df.collect()
               }
-              if (ansi) {
-                val error = intercept[SparkArithmeticException] {
-                  df.collect()
-                }
-                assert(error.toString contains "[ARITHMETIC_OVERFLOW] Overflow in sum of decimals")
-              } else {
-                checkAnswer(
-                  df,
-                  Row(10002004, BigDecimal("7999999999999999999999999999999994.2540")) ::
-                  Row(10002003, BigDecimal("65516.1909")) ::
-                  Row(7003002, null) :: Nil)
-              }
+              assert(error.toString contains "[ARITHMETIC_OVERFLOW] Overflow in sum of decimals")
+            } else {
+              checkAnswer(
+                df,
+                Row(10002004, BigDecimal("7999999999999999999999999999999994.2540")) ::
+                Row(10002003, BigDecimal("65516.1909")) ::
+                Row(7003002, null) :: Nil)
             }
           }
         }
@@ -155,43 +149,37 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
   test("count") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
-      Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.32, 1.0).foreach { ratio =>
-          Seq(true, false).foreach { ansi =>
-            withSQLConf(
-              SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-              SQLConf.ANSI_ENABLED.key -> s"$ansi") {
-              val df = sql(
-                """
-                  |SELECT
-                  |  item.i_brand_id,
-                  |  count(ss_sales_price),
-                  |  count(*),
-                  |  count(1),
-                  |  count(2)
-                  |FROM store_sales, item
-                  |WHERE store_sales.ss_item_sk = item.i_item_sk
-                  |GROUP BY item.i_brand_id
-                """.stripMargin)
+      Seq(-1.0, 0.1, 0.32, 1.0).foreach { ratio =>
+        Seq(true, false).foreach { ansi =>
+          withSQLConf(
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+            SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+            SQLConf.ANSI_ENABLED.key -> s"$ansi") {
+            val df = sql(
+              """
+                |SELECT
+                |  item.i_brand_id,
+                |  count(ss_sales_price),
+                |  count(*),
+                |  count(1),
+                |  count(2)
+                |FROM store_sales, item
+                |WHERE store_sales.ss_item_sk = item.i_item_sk
+                |GROUP BY item.i_brand_id
+              """.stripMargin)
 
-              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
-              if (pushAgg) {
-                ratio match {
-                  case 0.1 => assert(partialAggCnt === 0)
-                  case 0.32 => assert(partialAggCnt === 1)
-                  case 1.0 => assert(partialAggCnt === 2)
-                }
-              } else {
-                assert(partialAggCnt === 0)
-              }
-              checkAnswer(
-                df,
-                Row(10002004, 8, 8, 8, 8) ::
-                Row(10002003, 12, 15, 15, 15) ::
-                Row(7003002, 6, 6, 6, 6) :: Nil)
+            val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
+            ratio match {
+              case -1.0 => assert(partialAggCnt === 0)
+              case 0.1 => assert(partialAggCnt === 0)
+              case 0.32 => assert(partialAggCnt === 1)
+              case 1.0 => assert(partialAggCnt === 2)
             }
+            checkAnswer(
+              df,
+              Row(10002004, 8, 8, 8, 8) ::
+              Row(10002003, 12, 15, 15, 15) ::
+              Row(7003002, 6, 6, 6, 6) :: Nil)
           }
         }
       }
@@ -200,43 +188,37 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
   test("first and last") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
-      Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.32, 1.0).foreach { ratio =>
-          Seq(true, false).foreach { ansi =>
-            withSQLConf(
-              SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-              SQLConf.ANSI_ENABLED.key -> s"$ansi") {
-              val df = sql(
-                """
-                  |SELECT
-                  |  item.i_brand_id,
-                  |  first(ss_sales_price),
-                  |  last(ss_sales_price)
-                  |FROM store_sales, item
-                  |WHERE store_sales.ss_item_sk = item.i_item_sk
-                  |GROUP BY item.i_brand_id
-                """.stripMargin)
+      Seq(-1.0, 0.1, 0.32, 1.0).foreach { ratio =>
+        Seq(true, false).foreach { ansi =>
+          withSQLConf(
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+            SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+            SQLConf.ANSI_ENABLED.key -> s"$ansi") {
+            val df = sql(
+              """
+                |SELECT
+                |  item.i_brand_id,
+                |  first(ss_sales_price),
+                |  last(ss_sales_price)
+                |FROM store_sales, item
+                |WHERE store_sales.ss_item_sk = item.i_item_sk
+                |GROUP BY item.i_brand_id
+              """.stripMargin)
 
-              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
-              if (pushAgg) {
-                ratio match {
-                  case 0.1 => assert(partialAggCnt === 0)
-                  case 0.32 => assert(partialAggCnt === 1)
-                  case 1.0 => assert(partialAggCnt === 2)
-                }
-              } else {
-                assert(partialAggCnt === 0)
-              }
-              checkAnswer(
-                df,
-                Row(10002004, BigDecimal("999999999999999999999999999999999.2812"),
-                  BigDecimal("999999999999999999999999999999999.2823")) ::
-                Row(10002003, BigDecimal("6874.6012"), null) ::
-                Row(7003002, BigDecimal("9999999999999999999999999999999999.6012"),
-                  BigDecimal("9999999999999999999999999999999999.2856")) :: Nil)
+            val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
+            ratio match {
+              case -1.0 => assert(partialAggCnt === 0)
+              case 0.1 => assert(partialAggCnt === 0)
+              case 0.32 => assert(partialAggCnt === 1)
+              case 1.0 => assert(partialAggCnt === 2)
             }
+            checkAnswer(
+              df,
+              Row(10002004, BigDecimal("999999999999999999999999999999999.2812"),
+                BigDecimal("999999999999999999999999999999999.2823")) ::
+              Row(10002003, BigDecimal("6874.6012"), null) ::
+              Row(7003002, BigDecimal("9999999999999999999999999999999999.6012"),
+                BigDecimal("9999999999999999999999999999999999.2856")) :: Nil)
           }
         }
       }
@@ -245,43 +227,37 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
   test("min and max") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
-      Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.32, 1.0).foreach { ratio =>
-          Seq(true, false).foreach { ansi =>
-            withSQLConf(
-              SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-              SQLConf.ANSI_ENABLED.key -> s"$ansi") {
-              val df = sql(
-                """
-                  |SELECT
-                  |  item.i_brand_id,
-                  |  min(ss_sales_price),
-                  |  max(ss_sales_price)
-                  |FROM store_sales, item
-                  |WHERE store_sales.ss_item_sk = item.i_item_sk
-                  |GROUP BY item.i_brand_id
-                """.stripMargin)
+      Seq(-1.0, 0.1, 0.32, 1.0).foreach { ratio =>
+        Seq(true, false).foreach { ansi =>
+          withSQLConf(
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+            SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+            SQLConf.ANSI_ENABLED.key -> s"$ansi") {
+            val df = sql(
+              """
+                |SELECT
+                |  item.i_brand_id,
+                |  min(ss_sales_price),
+                |  max(ss_sales_price)
+                |FROM store_sales, item
+                |WHERE store_sales.ss_item_sk = item.i_item_sk
+                |GROUP BY item.i_brand_id
+              """.stripMargin)
 
-              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
-              if (pushAgg) {
-                ratio match {
-                  case 0.1 => assert(partialAggCnt === 0)
-                  case 0.32 => assert(partialAggCnt === 1)
-                  case 1.0 => assert(partialAggCnt === 2)
-                }
-              } else {
-                assert(partialAggCnt === 0)
-              }
-              checkAnswer(
-                df,
-                Row(10002004, BigDecimal("999999999999999999999999999999999.2812"),
-                  BigDecimal("999999999999999999999999999999999.2823")) ::
-                Row(10002003, BigDecimal("2828.9223"), BigDecimal("6874.6012")) ::
-                Row(7003002, BigDecimal("9999999999999999999999999999999999.2856"),
-                  BigDecimal("9999999999999999999999999999999999.9234")) :: Nil)
+            val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
+            ratio match {
+              case -1.0 => assert(partialAggCnt === 0)
+              case 0.1 => assert(partialAggCnt === 0)
+              case 0.32 => assert(partialAggCnt === 1)
+              case 1.0 => assert(partialAggCnt === 2)
             }
+            checkAnswer(
+              df,
+              Row(10002004, BigDecimal("999999999999999999999999999999999.2812"),
+                BigDecimal("999999999999999999999999999999999.2823")) ::
+              Row(10002003, BigDecimal("2828.9223"), BigDecimal("6874.6012")) ::
+              Row(7003002, BigDecimal("9999999999999999999999999999999999.2856"),
+                BigDecimal("9999999999999999999999999999999999.9234")) :: Nil)
           }
         }
       }
@@ -290,46 +266,40 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
   test("avg") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
-      Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.32, 1.0).foreach { ratio =>
-          Seq(true, false).foreach { ansi =>
-            withSQLConf(
-              SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-              SQLConf.ANSI_ENABLED.key -> s"$ansi") {
-              val df = sql(
-                """
-                  |SELECT
-                  |  item.i_brand_id,
-                  |  avg(ss_sales_price)
-                  |FROM store_sales, item
-                  |WHERE store_sales.ss_item_sk = item.i_item_sk
-                  |GROUP BY item.i_brand_id
-                """.stripMargin)
+      Seq(-1.0, 0.1, 0.32, 1.0).foreach { ratio =>
+        Seq(true, false).foreach { ansi =>
+          withSQLConf(
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+            SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+            SQLConf.ANSI_ENABLED.key -> s"$ansi") {
+            val df = sql(
+              """
+                |SELECT
+                |  item.i_brand_id,
+                |  avg(ss_sales_price)
+                |FROM store_sales, item
+                |WHERE store_sales.ss_item_sk = item.i_item_sk
+                |GROUP BY item.i_brand_id
+              """.stripMargin)
 
-              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
-              if (pushAgg) {
-                ratio match {
-                  case 0.1 => assert(partialAggCnt === 0)
-                  case 0.32 => assert(partialAggCnt === 1)
-                  case 1.0 => assert(partialAggCnt === 2)
-                }
-              } else {
-                assert(partialAggCnt === 0)
+            val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
+            ratio match {
+              case -1.0 => assert(partialAggCnt === 0)
+              case 0.1 => assert(partialAggCnt === 0)
+              case 0.32 => assert(partialAggCnt === 1)
+              case 1.0 => assert(partialAggCnt === 2)
+            }
+            if (ansi) {
+              val error = intercept[SparkArithmeticException] {
+                df.collect()
               }
-              if (ansi) {
-                val error = intercept[SparkArithmeticException] {
-                  df.collect()
-                }
-                assert(error.toString contains "SparkArithmeticException")
-              } else {
-                checkAnswer(
-                  df,
-                  Row(10002004, null) ::
-                  Row(10002003, BigDecimal("5459.68257500")) ::
-                  Row(7003002, null) :: Nil)
-              }
+              assert(error.toString contains "SparkArithmeticException")
+            } else {
+              checkAnswer(
+                df,
+                Row(10002004, null) ::
+                Row(10002003, BigDecimal("5459.68257500")) ::
+                Row(7003002, null) :: Nil)
             }
           }
         }
@@ -339,56 +309,50 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
   test("aggregate with Literal") {
     Seq(-1, 1000000000L).foreach { broadcastThreshold =>
-      Seq(true, false).foreach { pushAgg =>
-        Seq(0.1, 0.32, 1.0).foreach { ratio =>
-          Seq(true, false).foreach { ansi =>
-            withSQLConf(
-              SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-              SQLConf.ANSI_ENABLED.key -> s"$ansi") {
-              val df = sql(
-                """
-                  |SELECT
-                  |  item.i_brand_id,
-                  |  count(1),
-                  |  count(2),
-                  |  sum(0),
-                  |  sum(1),
-                  |  sum(2),
-                  |  sum(2.5),
-                  |  sum(3.5BD),
-                  |  min(1),
-                  |  min(2),
-                  |  max(1),
-                  |  max(2),
-                  |  first(1),
-                  |  first(2),
-                  |  last(1),
-                  |  last(2),
-                  |  avg(1),
-                  |  avg(2)
-                  |FROM store_sales, item
-                  |WHERE store_sales.ss_item_sk = item.i_item_sk
-                  |GROUP BY item.i_brand_id
-                """.stripMargin)
+      Seq(-1.0, 0.1, 0.32, 1.0).foreach { ratio =>
+        Seq(true, false).foreach { ansi =>
+          withSQLConf(
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+            SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+            SQLConf.ANSI_ENABLED.key -> s"$ansi") {
+            val df = sql(
+              """
+                |SELECT
+                |  item.i_brand_id,
+                |  count(1),
+                |  count(2),
+                |  sum(0),
+                |  sum(1),
+                |  sum(2),
+                |  sum(2.5),
+                |  sum(3.5BD),
+                |  min(1),
+                |  min(2),
+                |  max(1),
+                |  max(2),
+                |  first(1),
+                |  first(2),
+                |  last(1),
+                |  last(2),
+                |  avg(1),
+                |  avg(2)
+                |FROM store_sales, item
+                |WHERE store_sales.ss_item_sk = item.i_item_sk
+                |GROUP BY item.i_brand_id
+              """.stripMargin)
 
-              val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
-              if (pushAgg) {
-                ratio match {
-                  case 0.1 => assert(partialAggCnt === 0)
-                  case 0.32 => assert(partialAggCnt === 1)
-                  case 1.0 => assert(partialAggCnt === 2)
-                }
-              } else {
-                assert(partialAggCnt === 0)
-              }
-              checkAnswer(
-                df,
-                Row(10002004, 8, 8, 0, 8, 16, 20.0, 28.0, 1, 2, 1, 2, 1, 2, 1, 2, 1.0, 2.0) ::
-                Row(10002003, 15, 15, 0, 15, 30, 37.5, 52.5, 1, 2, 1, 2, 1, 2, 1, 2, 1.0, 2.0) ::
-                Row(7003002, 6, 6, 0, 6, 12, 15.0, 21.0, 1, 2, 1, 2, 1, 2, 1, 2, 1.0, 2.0) :: Nil)
+            val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
+            ratio match {
+              case -1.0 => assert(partialAggCnt === 0)
+              case 0.1 => assert(partialAggCnt === 0)
+              case 0.32 => assert(partialAggCnt === 1)
+              case 1.0 => assert(partialAggCnt === 2)
             }
+            checkAnswer(
+              df,
+              Row(10002004, 8, 8, 0, 8, 16, 20.0, 28.0, 1, 2, 1, 2, 1, 2, 1, 2, 1.0, 2.0) ::
+              Row(10002003, 15, 15, 0, 15, 30, 37.5, 52.5, 1, 2, 1, 2, 1, 2, 1, 2, 1.0, 2.0) ::
+              Row(7003002, 6, 6, 0, 6, 12, 15.0, 21.0, 1, 2, 1, 2, 1, 2, 1, 2, 1.0, 2.0) :: Nil)
           }
         }
       }
@@ -399,38 +363,35 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     "avg(2)").foreach { aggExp =>
     test(s"query empty result: $aggExp") {
       Seq(-1, 1000000000L).foreach { broadcastThreshold =>
-        Seq(true, false).foreach { pushAgg =>
-          Seq(0.1, 0.5, 1.0).foreach { ratio =>
-            Seq(true, false).foreach { ansi =>
-              withSQLConf(
-                SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-                SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-                SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-                SQLConf.ANSI_ENABLED.key -> s"$ansi") {
-                val df = sql(
-                  s"""
-                    |SELECT
-                    |  $aggExp
-                    |FROM store_sales, item
-                    |WHERE store_sales.ss_item_sk = item.i_item_sk AND ss_item_sk < 0
-                  """.stripMargin)
+        Seq(-1.0, 0.1, 0.5, 1.0).foreach { ratio =>
+          Seq(true, false).foreach { ansi =>
+            withSQLConf(
+              SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+              SQLConf.ANSI_ENABLED.key -> s"$ansi") {
+              val df = sql(
+                s"""
+                  |SELECT
+                  |  $aggExp
+                  |FROM store_sales, item
+                  |WHERE store_sales.ss_item_sk = item.i_item_sk AND ss_item_sk < 0
+                """.stripMargin)
 
-                val optimizedPlan = df.queryExecution.optimizedPlan
-                if (aggExp.startsWith("count")) {
-                  assert(!optimizedPlan.exists(isPartialAggregate))
-                  checkAnswer(df, Row(0) :: Nil)
-                } else {
-                  val partialAggCnt = countPartialAggregates(optimizedPlan)
-                  if (broadcastThreshold == -1 && pushAgg) {
-                    ratio match {
-                      case 0.1 | 0.5 => assert(partialAggCnt === 0)
-                      case 1.0 => assert(partialAggCnt === 2)
-                    }
-                  } else {
-                    assert(partialAggCnt === 0)
+              val optimizedPlan = df.queryExecution.optimizedPlan
+              if (aggExp.startsWith("count")) {
+                assert(!optimizedPlan.exists(isPartialAggregate))
+                checkAnswer(df, Row(0) :: Nil)
+              } else {
+                val partialAggCnt = countPartialAggregates(optimizedPlan)
+                if (broadcastThreshold == -1 && ratio > 0) {
+                  ratio match {
+                    case 0.1 | 0.5 => assert(partialAggCnt === 0)
+                    case 1.0 => assert(partialAggCnt === 2)
                   }
-                  checkAnswer(df, Row(null) :: Nil)
+                } else {
+                  assert(partialAggCnt === 0)
                 }
+                checkAnswer(df, Row(null) :: Nil)
               }
             }
           }
@@ -440,38 +401,35 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
     test(s"query empty result and cast to string type: $aggExp") {
       Seq(-1, 1000000000L).foreach { broadcastThreshold =>
-        Seq(true, false).foreach { pushAgg =>
-          Seq(0.1, 0.5, 1.0).foreach { ratio =>
-            Seq(true, false).foreach { ansi =>
-              withSQLConf(
-                SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-                SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-                SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-                SQLConf.ANSI_ENABLED.key -> s"$ansi") {
-                val df = sql(
-                  s"""
-                     |SELECT
-                     |  cast($aggExp as string)
-                     |FROM store_sales, item
-                     |WHERE store_sales.ss_item_sk = item.i_item_sk AND ss_item_sk < 0
-                  """.stripMargin)
+        Seq(-1.0, 0.1, 0.5, 1.0).foreach { ratio =>
+          Seq(true, false).foreach { ansi =>
+            withSQLConf(
+              SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+              SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+              SQLConf.ANSI_ENABLED.key -> s"$ansi") {
+              val df = sql(
+                s"""
+                   |SELECT
+                   |  cast($aggExp as string)
+                   |FROM store_sales, item
+                   |WHERE store_sales.ss_item_sk = item.i_item_sk AND ss_item_sk < 0
+                """.stripMargin)
 
-                val optimizedPlan = df.queryExecution.optimizedPlan
-                if (aggExp.startsWith("count")) {
-                  assert(!optimizedPlan.exists(isPartialAggregate))
-                  checkAnswer(df, Row("0") :: Nil)
-                } else {
-                  val partialAggCnt = countPartialAggregates(optimizedPlan)
-                  if (broadcastThreshold == -1 && pushAgg) {
-                    ratio match {
-                      case 0.1 | 0.5 => assert(partialAggCnt === 0)
-                      case 1.0 => assert(partialAggCnt === 2)
-                    }
-                  } else {
-                    assert(partialAggCnt === 0)
+              val optimizedPlan = df.queryExecution.optimizedPlan
+              if (aggExp.startsWith("count")) {
+                assert(!optimizedPlan.exists(isPartialAggregate))
+                checkAnswer(df, Row("0") :: Nil)
+              } else {
+                val partialAggCnt = countPartialAggregates(optimizedPlan)
+                if (broadcastThreshold == -1 && ratio > 0) {
+                  ratio match {
+                    case 0.1 | 0.5 => assert(partialAggCnt === 0)
+                    case 1.0 => assert(partialAggCnt === 2)
                   }
-                  checkAnswer(df, Row(null) :: Nil)
+                } else {
+                  assert(partialAggCnt === 0)
                 }
+                checkAnswer(df, Row(null) :: Nil)
               }
             }
           }
@@ -481,31 +439,28 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
   }
 
   test("decimal sum and avg overflow across partial groups") {
-    Seq(true, false).foreach { pushAgg =>
-      Seq(0.32, 1.0).foreach { ratio =>
-        withSQLConf(
-          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
-          SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> s"$pushAgg",
-          SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
-          SQLConf.ANSI_ENABLED.key -> "false") {
-          val df = sql(
-            """
-              |SELECT
-              |  item.i_brand_id < 10002004,
-              |  SUM(ss_sales_price),
-              |  AVG(ss_sales_price)
-              |FROM store_sales, item
-              |WHERE store_sales.ss_item_sk = item.i_item_sk
-              |GROUP BY item.i_brand_id < 10002004
-            """.stripMargin)
-          val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
-          val expectedCnt = if (!pushAgg) 0 else if (ratio == 0.32) 1 else 2
-          assert(partialAggCnt === expectedCnt)
-          checkAnswer(
-            df,
-            Row(true, null, null) ::
-            Row(false, BigDecimal("7999999999999999999999999999999994.2540"), null) :: Nil)
-        }
+    Seq(-1.0, 0.32, 1.0).foreach { ratio =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+        SQLConf.ANSI_ENABLED.key -> "false") {
+        val df = sql(
+          """
+            |SELECT
+            |  item.i_brand_id < 10002004,
+            |  SUM(ss_sales_price),
+            |  AVG(ss_sales_price)
+            |FROM store_sales, item
+            |WHERE store_sales.ss_item_sk = item.i_item_sk
+            |GROUP BY item.i_brand_id < 10002004
+          """.stripMargin)
+        val partialAggCnt = countPartialAggregates(df.queryExecution.optimizedPlan)
+        val expectedCnt = if (ratio <= 0) 0 else if (ratio == 0.32) 1 else 2
+        assert(partialAggCnt === expectedCnt)
+        checkAnswer(
+          df,
+          Row(true, null, null) ::
+          Row(false, BigDecimal("7999999999999999999999999999999994.2540"), null) :: Nil)
       }
     }
   }

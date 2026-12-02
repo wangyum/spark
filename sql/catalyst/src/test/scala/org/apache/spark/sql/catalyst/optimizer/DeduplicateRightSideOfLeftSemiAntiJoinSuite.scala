@@ -31,12 +31,10 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends PlanTest {
 
   override def beforeAll(): Unit = {
     super.beforeAll()
-    SQLConf.get.setConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED, true)
     SQLConf.get.setConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO, 1.0)
   }
 
   override def afterAll(): Unit = {
-    SQLConf.get.unsetConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED)
     SQLConf.get.unsetConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO)
     super.afterAll()
   }
