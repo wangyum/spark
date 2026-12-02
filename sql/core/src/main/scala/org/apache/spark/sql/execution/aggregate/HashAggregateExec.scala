@@ -198,7 +198,11 @@ case class HashAggregateExec(
    *     static sibling `spark.sql.execution.bypassPartialAggregation` likewise stays away from
    *     streaming and `session_window` groupings.
    */
-  private val adaptivePartialAggEnabled: Boolean = {
+  // Lazy: `isPushedPartialAggregate` reads `logicalLink`, which `SparkStrategies.plan` only
+  // attaches via `setLogicalLink` *after* this node is fully constructed and returned from the
+  // strategy. An eager `val` would freeze this at construction time, before that tag exists, so
+  // the `isPushedPartialAggregate` branch would always see it as false regardless of the hint.
+  private lazy val adaptivePartialAggEnabled: Boolean = {
     conf.adaptivePartialAggregationEnabled &&
       groupingExpressions.nonEmpty &&
       !isStreaming &&

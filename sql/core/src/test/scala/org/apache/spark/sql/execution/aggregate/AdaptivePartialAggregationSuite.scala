@@ -18,7 +18,7 @@
 package org.apache.spark.sql.execution.aggregate
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial, PartialMerge}
 import org.apache.spark.sql.execution.WholeStageCodegenExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions._
@@ -1722,6 +1722,101 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
         s"expected one reset per child of the fused Union, got ${resets.length}:\n$code")
       assert(resets.distinct.length == 1,
         s"expected every child to reset the same pair of buffers, got ${resets.distinct}")
+    }
+  }
+
+  /////////////////////////////////////////////////////////////////////////////
+  // Part 4: Pushed partial aggregation (Complete mode). `PushPartialAggregationThroughJoin`
+  // plants a `Complete`-mode, map-side-only `HashAggregateExec` below a join
+  // (`isPushedPartialAggregate`), which is also eligible for this feature.
+  /////////////////////////////////////////////////////////////////////////////
+
+  // Whether `agg` is a Complete-mode aggregate with no required child distribution: in these join
+  // plans, the pushed partial aggregate is the only `HashAggregateExec` shaped that way, and only
+  // an eligible one ever registers `numPassthroughRows`.
+  private def isCompletePushedPhase(agg: HashAggregateExec): Boolean =
+    agg.aggregateExpressions.forall(_.mode == Complete) &&
+      agg.requiredChildDistributionExpressions.isEmpty
+
+  private def passThroughRowsPushed(df: DataFrame): Long =
+    collect(df.queryExecution.executedPlan) {
+      case agg: HashAggregateExec if isCompletePushedPhase(agg) => passThroughRows(agg)
+    }.sum
+
+  // `PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO = 1.0` pushes down unconditionally: per
+  // `PushPartialAggregationThroughJoin.pushPartialAggHasBenefit`, an unanalyzed relation's row
+  // count estimate defaults to "no reduction" (ratio 1.0), which this threshold still accepts, so
+  // no `ANALYZE TABLE`/CBO setup is needed to force the pushdown in these tests.
+  private val pushedPartialAggConfs = Seq(
+    SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_ENABLED.key -> "true",
+    SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "1.0",
+    SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
+
+  // A join where the pushed side's grouping key (the join key) is already unique, so the pushed
+  // partial aggregate reduces nothing -- the scenario `adaptivePartialAggEnabled` must bypass.
+  private def highCardinalityPushedJoin(): DataFrame = {
+    spark.range(0, 200).selectExpr("id", "id as v").createOrReplaceTempView("fact_hc")
+    spark.range(0, 200).selectExpr("id", "id % 5 as k").createOrReplaceTempView("dim_hc")
+    spark.sql(
+      "SELECT dim_hc.k, sum(fact_hc.v) FROM fact_hc JOIN dim_hc ON fact_hc.id = dim_hc.id " +
+        "GROUP BY dim_hc.k")
+  }
+
+  test("pass-through fires for a Complete-mode pushed partial aggregate with a unique join key") {
+    // Regression test: `adaptivePartialAggEnabled` is a `private val`, evaluated at
+    // `HashAggregateExec` construction time, but `isPushedPartialAggregate` reads `logicalLink`,
+    // which `SparkStrategies.plan` only attaches via `setLogicalLink` *after* construction. An
+    // eager `val` freezes the Complete-mode branch to false before that tag exists, so this pushed
+    // partial aggregate would never register `numPassthroughRows` and would always build (and,
+    // under memory pressure, spill) its map for nothing, regardless of this feature's config.
+    // Making the field a `lazy val` defers evaluation to first use, by which point the tag is set.
+    withTempView("fact_hc", "dim_hc") {
+      val reference = withSQLConf(
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false") {
+        highCardinalityPushedJoin().collect().toSeq
+      }
+      withSQLConf(
+        (Seq(
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+          // A small `minRows` so the periodic check runs on this modest input; the production
+          // default (100000) would never fire for 200 rows.
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> "8") ++
+          pushedPartialAggConfs): _*) {
+        val df = highCardinalityPushedJoin()
+        df.collect()
+        val pushedAggs = collect(df.queryExecution.executedPlan) {
+          case agg: HashAggregateExec if isCompletePushedPhase(agg) => agg
+        }
+        assert(pushedAggs.nonEmpty, "expected a Complete-mode pushed partial HashAggregateExec")
+        assert(passThroughRowsPushed(df) > 0,
+          "expected the pushed partial aggregate to bypass for a unique join key")
+        checkAnswer(df, reference)
+      }
+    }
+  }
+
+  test("no pass-through for a Complete-mode pushed partial aggregate with a repeated join key") {
+    // Mirror of the test above: the pushed side's grouping key repeats heavily, so the pushed
+    // partial aggregate genuinely reduces rows and must keep aggregating rather than bypass.
+    withTempView("fact_lc", "dim_lc") {
+      spark.range(0, 600).selectExpr("id % 5 as id", "id as v").createOrReplaceTempView("fact_lc")
+      spark.range(0, 5).selectExpr("id", "id as k").createOrReplaceTempView("dim_lc")
+      withSQLConf(
+        (Seq(
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> "8") ++
+          pushedPartialAggConfs): _*) {
+        val df = spark.sql(
+          "SELECT dim_lc.k, sum(fact_lc.v) FROM fact_lc JOIN dim_lc ON fact_lc.id = dim_lc.id " +
+            "GROUP BY dim_lc.k")
+        df.collect()
+        val pushedAggs = collect(df.queryExecution.executedPlan) {
+          case agg: HashAggregateExec if isCompletePushedPhase(agg) => agg
+        }
+        assert(pushedAggs.nonEmpty, "expected a Complete-mode pushed partial HashAggregateExec")
+        assert(passThroughRowsPushed(df) == 0,
+          "expected the pushed partial aggregate to keep aggregating for a repeated join key")
+      }
     }
   }
 }
