@@ -107,65 +107,155 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def defaultEvalContext: NumericEvalContext = NumericEvalContext.fromSQLConf(conf)
 
   /**
-   * Rewrites the aggregate expressions of the original (post-join) aggregate so that they read
-   * from the pushed-down partial results instead of from the raw join output.
-   *
-   * When a side was not pushed down (`hasBenefit` is false), the original aggregate function is
-   * kept as-is, except `COUNT` which is normalized to a `0`/`1` indicator so the caller can always
-   * fold the per-side row multiplier in afterwards (see `pushAggThroughJoin`).
+   * Encapsulates the pushdown context for one side of the join, including its alias map,
+   * whether the partial aggregate was pushed down, and the other side's row multiplier.
    */
-  private def replaceAliasName(
+  private case class PushedSide(
       aliasMap: Map[Expression, Alias],
       hasBenefit: Boolean,
-      otherSideCnt: Option[Attribute])(expr: NamedExpression): NamedExpression = {
-    expr.mapChildren(_.transformUp {
-      case AggregateExpression(e @ Sum(child, evalContext), Complete, false, None, _)
-          if aliasMap.contains(e.canonicalized) =>
-        val resultType = e.dataType
-        // A Long row-count multiplier can overflow a narrow/high-scale decimal result type, so
-        // route it through the overflow-safe LongDecimal first; a non-decimal result type (e.g.
-        // DoubleType from AVG's pushed-down SUM) can safely take the cast directly.
-        val countType =
-          if (resultType.isInstanceOf[DecimalType]) DecimalType.LongDecimal else resultType
-        val sumChild: Expression =
-          if (hasBenefit) aliasMap(e.canonicalized).toAttribute else child
-        val newChild = otherSideCnt
-          .map(c => Multiply(sumChild.cast(resultType), c.cast(countType), evalContext))
-          .getOrElse(sumChild)
-        val newSum = PartialAggregationSupport.coerceSumResultType(
-          Sum(newChild, evalContext).toAggregateExpression(), resultType, evalContext)
-        resultType match {
-          case decType: DecimalType
-              if (hasBenefit || otherSideCnt.isDefined) &&
-                evalContext.evalMode != EvalMode.ANSI =>
-            // Outside ANSI mode, both the pushed partial SUM (via CheckOverflowInSum) and the
-            // row-count Multiply above return a plain SQL NULL on overflow, indistinguishable to
-            // the outer SUM from "this partial group / input row had no value". Re-summing it
-            // with a fresh SUM would then silently treat an overflowed contribution as zero
-            // instead of propagating the overflow. Check `isGenuinelyNonEmpty` (via the pushed
-            // COUNT when pushed down, or `!child.isNull` when not) against `IsNull(newChild)` so
-            // any partial or multiplication overflow forces the final result to NULL.
-            val isGenuinelyNonEmpty = if (hasBenefit) {
-              Not(EqualTo(aliasMap(Count(child).canonicalized).toAttribute, Literal(0L)))
-            } else {
-              Not(IsNull(child))
+      otherSideCnt: Option[Attribute]) {
+    def contains(e: Expression): Boolean = aliasMap.contains(e)
+  }
+
+  /**
+   * Guards against non-ANSI decimal overflow being swallowed when re-aggregating partial results.
+   *
+   * Outside ANSI mode, both the pushed partial SUM (via CheckOverflowInSum) and the row-count
+   * Multiply return a plain SQL NULL on overflow, indistinguishable to the outer SUM from "this
+   * partial group / input row had no value". Re-summing it with a fresh SUM would silently treat
+   * an overflowed contribution as zero instead of propagating the overflow. Check
+   * `isGenuinelyNonEmpty` (via the companion COUNT when pushed down, or `!child.isNull` when not)
+   * against `IsNull(newChild)` so any partial or multiplication overflow forces the final result
+   * to NULL.
+   */
+  private def guardNonAnsiDecimalOverflow(
+      originalChild: Expression,
+      newChild: Expression,
+      reaggregatedSum: Expression,
+      decType: DecimalType,
+      side: PushedSide,
+      evalContext: NumericEvalContext): Expression = {
+    if ((side.hasBenefit || side.otherSideCnt.isDefined) &&
+        evalContext.evalMode != EvalMode.ANSI) {
+      val isGenuinelyNonEmpty = if (side.hasBenefit) {
+        val companionCount = side.aliasMap(Count(originalChild).canonicalized).toAttribute
+        Not(EqualTo(companionCount, Literal(0L)))
+      } else {
+        Not(IsNull(originalChild))
+      }
+      val partialOverflowed = And(isGenuinelyNonEmpty, IsNull(newChild))
+      If(Max(partialOverflowed).toAggregateExpression(), Literal(null, decType), reaggregatedSum)
+    } else {
+      reaggregatedSum
+    }
+  }
+
+  /**
+   * Re-aggregates a pushed-down SUM from either side of the join, scaling by the other side's row
+   * count and applying decimal overflow guards when needed.
+   */
+  private def reaggregateSum(
+      sum: Sum,
+      side: PushedSide): Expression = {
+    val resultType = sum.dataType
+    val countType =
+      if (resultType.isInstanceOf[DecimalType]) DecimalType.LongDecimal else resultType
+    val sumChild: Expression =
+      if (side.hasBenefit) side.aliasMap(sum.canonicalized).toAttribute else sum.child
+    val newChild = side.otherSideCnt
+      .map(c => Multiply(sumChild.cast(resultType), c.cast(countType), sum.evalContext))
+      .getOrElse(sumChild)
+    val newSum = PartialAggregationSupport.coerceSumResultType(
+      Sum(newChild, sum.evalContext).toAggregateExpression(), resultType, sum.evalContext)
+    resultType match {
+      case decType: DecimalType =>
+        guardNonAnsiDecimalOverflow(
+          sum.child, newChild, newSum, decType, side, sum.evalContext)
+      case _ => newSum
+    }
+  }
+
+  /**
+   * Re-aggregates a pushed-down COUNT from either side of the join. When a side was not pushed
+   * down, normalizes the count to a 0/1 indicator before applying the other side's row multiplier.
+   */
+  private def reaggregateCount(
+      count: Count,
+      side: PushedSide): Expression = {
+    val child: Expression = if (side.hasBenefit) {
+      side.aliasMap(count.canonicalized).toAttribute
+    } else {
+      If(count.children.map(IsNull).reduce(Or), Literal(0L, LongType), Literal(1L, LongType))
+    }
+    val newChild = side.otherSideCnt.map(Multiply(child, _, defaultEvalContext)).getOrElse(child)
+    Sum(newChild, defaultEvalContext)
+  }
+
+  /**
+   * Returns the pushed-down partial attribute for an expression when the corresponding side
+   * was pushed down.
+   */
+  private def pushedChildAttribute(
+      e: Expression,
+      leftSide: PushedSide,
+      rightSide: PushedSide): Option[Attribute] = {
+    if (leftSide.hasBenefit && leftSide.contains(e.canonicalized)) {
+      Some(leftSide.aliasMap(e.canonicalized).toAttribute)
+    } else if (rightSide.hasBenefit && rightSide.contains(e.canonicalized)) {
+      Some(rightSide.aliasMap(e.canonicalized).toAttribute)
+    } else {
+      None
+    }
+  }
+
+  /**
+   * Re-aggregates aggregate expressions in a single pass across both sides of the join:
+   *  - expressions belonging to the left or right pushed side are re-aggregated via their side;
+   *  - leaf aggregate expressions without table references (e.g. `COUNT(1)` or `SUM(literal)`)
+   *    are scaled by the combined row multiplier from both sides.
+   */
+  private def reaggregateExpressions(
+      aggregateExpressions: Seq[NamedExpression],
+      leftSide: PushedSide,
+      rightSide: PushedSide,
+      bothSideMultiplier: Option[Expression]): Seq[NamedExpression] = {
+    aggregateExpressions.map { expr =>
+      expr.mapChildren(_.transformUp {
+        case ae @ AggregateExpression(s: Sum, Complete, false, None, _) =>
+          if (leftSide.contains(s.canonicalized)) {
+            reaggregateSum(s, leftSide)
+          } else if (rightSide.contains(s.canonicalized)) {
+            reaggregateSum(s, rightSide)
+          } else if (s.references.isEmpty) {
+            val resultType = s.dataType
+            val multiply = bothSideMultiplier
+              .map(m => s.child.cast(resultType) * m.cast(resultType)).getOrElse(s.child)
+            val newChild = resultType match {
+              case decType: DecimalType =>
+                CheckOverflow(multiply, decType, s.evalContext.evalMode != EvalMode.ANSI)
+              case _ => multiply
             }
-            val partialOverflowed = And(isGenuinelyNonEmpty, IsNull(newChild))
-            If(Max(partialOverflowed).toAggregateExpression(), Literal(null, decType), newSum)
-          case _ => newSum
-        }
-      case e: Count if aliasMap.contains(e.canonicalized) =>
-        val child: Expression = if (hasBenefit) {
-          aliasMap(e.canonicalized).toAttribute
-        } else {
-          If(e.children.map(IsNull).reduce(Or), Literal(0L, LongType), Literal(1L, LongType))
-        }
-        val newChild = otherSideCnt.map(Multiply(child, _, defaultEvalContext)).getOrElse(child)
-        Sum(newChild, defaultEvalContext)
-      case e @ (_: Min | _: Max | _: First | _: Last)
-          if hasBenefit && aliasMap.contains(e.canonicalized) =>
-        e.withNewChildren(Seq(aliasMap(e.canonicalized).toAttribute))
-    }).asInstanceOf[NamedExpression]
+            val newSum = ae.copy(aggregateFunction = Sum(newChild, s.evalContext))
+            PartialAggregationSupport.coerceSumResultType(newSum, resultType, s.evalContext)
+          } else {
+            ae
+          }
+
+        case e: Count if leftSide.contains(e.canonicalized) =>
+          reaggregateCount(e, leftSide)
+
+        case e: Count if rightSide.contains(e.canonicalized) =>
+          reaggregateCount(e, rightSide)
+
+        case Count(Seq(IntegerLiteral(1))) =>
+          Sum(bothSideMultiplier.getOrElse(Literal(1L)), defaultEvalContext)
+
+        case e @ (_: Min | _: Max | _: First | _: Last) =>
+          pushedChildAttribute(e, leftSide, rightSide)
+            .map(attr => e.withNewChildren(Seq(attr)))
+            .getOrElse(e)
+      }).asInstanceOf[NamedExpression]
+    }
   }
 
   private def deduplicateNamedExpressions(
@@ -310,28 +400,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val bothSideCntMultiplier: Option[Expression] =
       (leftCntAttr ++ rightCntAttr).reduceLeftOption[Expression](_ * _)
 
-    val newAggregateExps = rewrittenAgg.aggregateExpressions
-      .map(replaceAliasName(leftAliasMap, pushLeftHasBenefit, rightCntAttr))
-      .map(replaceAliasName(rightAliasMap, pushRightHasBenefit, leftCntAttr))
-      .map { expr =>
-        expr.transformUp {
-          case Count(Seq(IntegerLiteral(1))) =>
-            Sum(bothSideCntMultiplier.getOrElse(Literal(1L)), defaultEvalContext)
-          case ae @ AggregateExpression(e @ Sum(v, evalContext), Complete, false, None, _)
-              if e.references.isEmpty =>
-            val resultType = e.dataType
-            val multiply = bothSideCntMultiplier
-              .map(m => v.cast(resultType) * m.cast(resultType)).getOrElse(v)
-            val newChild = resultType match {
-              case decType: DecimalType =>
-                CheckOverflow(multiply, decType, evalContext.evalMode != EvalMode.ANSI)
-              case _ =>
-                multiply
-            }
-            val newSum = ae.copy(aggregateFunction = Sum(newChild, evalContext))
-            PartialAggregationSupport.coerceSumResultType(newSum, resultType, evalContext)
-        }.asInstanceOf[NamedExpression]
-      }
+    val leftSide = PushedSide(leftAliasMap, pushLeftHasBenefit, rightCntAttr)
+    val rightSide = PushedSide(rightAliasMap, pushRightHasBenefit, leftCntAttr)
+    val newAggregateExps = reaggregateExpressions(
+      rewrittenAgg.aggregateExpressions, leftSide, rightSide, bothSideCntMultiplier)
 
     // The adaptive-skip machinery that upstream's existing `HashAggregateExec` already applies to
     // a no-shuffle `Complete`-mode aggregate makes a dedicated FinalAggregate node unnecessary:

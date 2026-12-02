@@ -124,7 +124,7 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
    * ratio even when filtering on other columns has shrunk the subtree to fewer rows than the
    * column's domain.
    */
-  private def originStats(
+  private def resolveOriginStats(
       attr: Attribute,
       plan: LogicalPlan): Option[(LogicalPlan, BigInt, ColumnStat)] = plan match {
     case Project(projectList, child) =>
@@ -137,16 +137,16 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
         case a @ Alias(e, _) if a.toAttribute.exprId == attr.exprId &&
             e.deterministic && e.references.size == 1 => e.references.head
       }.getOrElse(attr)
-      originStats(underlying, child)
+      resolveOriginStats(underlying, child)
     case Filter(cond, child)
         if !splitConjunctivePredicates(cond)
           .filterNot(_.isInstanceOf[IsNotNull])
           .exists(_.references.contains(attr)) =>
-      originStats(attr, child)
+      resolveOriginStats(attr, child)
     case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
-      originStats(attr, left)
+      resolveOriginStats(attr, left)
     case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
-      originStats(attr, right)
+      resolveOriginStats(attr, right)
     case _ =>
       for {
         rows <- plan.stats.rowCount if rows > 0
@@ -163,7 +163,7 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
       plan: LogicalPlan,
       rowCount: Double): (Option[LogicalPlan], Double) = expr match {
     case a: Attribute =>
-      originStats(a, plan).flatMap { case (originPlan, originRows, columnStat) =>
+      resolveOriginStats(a, plan).flatMap { case (originPlan, originRows, columnStat) =>
         columnStat.distinctCount.map { distinctCount =>
           val adjusted =
             if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
