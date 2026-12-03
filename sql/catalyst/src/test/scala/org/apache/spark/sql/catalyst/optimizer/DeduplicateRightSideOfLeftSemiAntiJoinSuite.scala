@@ -97,4 +97,20 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends PlanTest {
         CollapseProject(ColumnPruning(originalQuery)))
     }
   }
+
+  test("Do not deduplicate if right side can be planned as a broadcast hash join") {
+    // beforeAll forces AUTO_BROADCASTJOIN_THRESHOLD to -1 so the other tests exercise the dedup
+    // transformation; restore the default threshold here to cover the opposite branch, where the
+    // right side is small enough to be broadcast and canPlanAsBroadcastHashJoin skips the rule.
+    withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10MB") {
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val originalQuery = testRelation1
+          .join(testRelation2, joinType = joinType, condition = Some($"a" === $"x"))
+          .analyze
+
+        comparePlans(Optimize.execute(originalQuery),
+          CollapseProject(ColumnPruning(originalQuery)))
+      }
+    }
+  }
 }
