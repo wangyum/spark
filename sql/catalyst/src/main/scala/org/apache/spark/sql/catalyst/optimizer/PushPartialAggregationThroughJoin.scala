@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN}
-import org.apache.spark.sql.types.{DecimalType, LongType}
+import org.apache.spark.sql.types.{DecimalType, LongType, NumericType}
 
 /**
  * Pushes a map-side-only partial aggregation below an inner equi-join (or below each side of a
@@ -275,6 +275,21 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
   }
 
+  private def pushableAggExp(ae: AggregateExpression): Boolean = ae match {
+    case AggregateExpression(Sum(e, _), Complete, false, None, _) =>
+      e.dataType.isInstanceOf[NumericType]
+    case AggregateExpression(_: Min | _: Max | _: First | _: Last, Complete, false, None, _) =>
+      true
+    case AggregateExpression(Average(e, _), Complete, false, None, _) =>
+      e.dataType.isInstanceOf[NumericType]
+    case _ => false
+  }
+
+  private def pushableCountExp(ae: AggregateExpression): Boolean = ae match {
+    case AggregateExpression(_: Count, Complete, false, None, _) => true
+    case _ => false
+  }
+
   /**
    * Rewrites `AVG` into `SUM` / `COUNT`, mirroring `Average.evaluateExpression`, so that the rest
    * of this rule only has to special-case `Sum` and `Count` when deciding what is pushable and
@@ -318,12 +333,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val partialGroupingExps = ExpressionSet(joinKeys ++ groupingExps).toSeq
     val partialAggExps = joinKeys ++ groupingExps ++ (aliasMap.values.toSeq :+ rowCnt)
     partialAggregate(partialGroupingExps, deduplicateNamedExpressions(partialAggExps), plan)
-  }
-
-  private def deduplicateJoinChildren(join: Join): Join = {
-    val newLeft = tryPartialDeduplicate(join.left).getOrElse(join.left)
-    val newRight = tryPartialDeduplicate(join.right).getOrElse(join.right)
-    join.copy(left = newLeft, right = newRight)
   }
 
   private def pushAggThroughJoin(
@@ -402,9 +411,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val rightCntAttr = rightCnt.map(_.toAttribute)
 
     val newLeft = leftCnt.map(constructPartialAgg(
-      newLeftJoinKeys, leftGroupingExps, leftAliasMap, _, pulledOutLeft)).getOrElse(pulledOutLeft)
+      newLeftJoinKeys, leftGroupingExps, leftAliasMap, _, pulledOutLeft))
+      .getOrElse(pulledOutLeft)
     val newRight = rightCnt.map(constructPartialAgg(
-      newRightJoinKeys, rightGroupingExps, rightAliasMap, _, pulledOutRight)).getOrElse(pulledOutRight)
+      newRightJoinKeys, rightGroupingExps, rightAliasMap, _, pulledOutRight))
+      .getOrElse(pulledOutRight)
     val newJoin = join.copy(left = newLeft, right = newRight, condition = newCond)
 
     val bothSidesRowMultiplier: Option[Expression] =
@@ -423,6 +434,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     ResolveTimeZone(SimplifyCasts(CollapseProject(ColumnPruning(newAgg))))
   }
 
+  private def deduplicateJoinChildren(join: Join): Join = {
+    val newLeft = tryPartialDeduplicate(join.left).getOrElse(join.left)
+    val newRight = tryPartialDeduplicate(join.right).getOrElse(join.right)
+    join.copy(left = newLeft, right = newRight)
+  }
+
   private def tryPushDistinct(
       agg: Aggregate,
       join: Join,
@@ -437,8 +454,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   private def tryPushAggThroughJoin(
       agg: Aggregate,
-      projectList: Seq[NamedExpression],
-      join: Join): Option[LogicalPlan] = {
+      join: Join,
+      projectList: Seq[NamedExpression]): Option[LogicalPlan] = {
     join match {
       case ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _)
           if leftKeys.nonEmpty &&
@@ -463,7 +480,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             supportedJoin(j) && aggExps.forall(_.deterministic) &&
             projectList.forall(_.deterministic) =>
         tryPushDistinct(agg, j, wrap)
-          .orElse(tryPushAggThroughJoin(agg, projectList, j))
+          .orElse(tryPushAggThroughJoin(agg, j, projectList))
           .getOrElse(agg)
     }
   }

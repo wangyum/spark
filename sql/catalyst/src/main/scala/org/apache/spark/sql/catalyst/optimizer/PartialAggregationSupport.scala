@@ -19,10 +19,8 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.types.NumericType
 
 /**
  * Shared primitives for rules that push a map-side-only partial aggregation (tagged with
@@ -40,7 +38,7 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
    * more than one (a composite equi-join), is used to avoid double-counting a join key's own
    * selectivity against its per-column distinct-count estimate.
    */
-  def pushPartialAggHasBenefit(
+  protected def pushPartialAggHasBenefit(
       groupingExps: Seq[Expression],
       plan: LogicalPlan,
       joinKeys: Seq[Expression] = Nil): Boolean = {
@@ -181,7 +179,7 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
       (None, rowCount)
   }
 
-  def partialAggregate(
+  protected def partialAggregate(
       groupingExps: Seq[Expression],
       aggregateExps: Seq[NamedExpression],
       child: LogicalPlan): Aggregate = {
@@ -193,26 +191,11 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
    * CBO estimate says doing so would shrink it. Used both to dedup a semi/anti join's build side
    * and, per side, to push a distinct-only aggregate through a join of any type.
    */
-  def tryPartialDeduplicate(plan: LogicalPlan): Option[Aggregate] = {
+  protected def tryPartialDeduplicate(plan: LogicalPlan): Option[Aggregate] = {
     if (!plan.isInstanceOf[Aggregate] && pushPartialAggHasBenefit(plan.output, plan)) {
       Some(partialAggregate(plan.output, plan.output, plan))
     } else {
       None
     }
-  }
-
-  def pushableAggExp(ae: AggregateExpression): Boolean = ae match {
-    case AggregateExpression(Sum(e, _), Complete, false, None, _) =>
-      e.dataType.isInstanceOf[NumericType]
-    case AggregateExpression(_: Min | _: Max | _: First | _: Last, Complete, false, None, _) =>
-      true
-    case AggregateExpression(Average(e, _), Complete, false, None, _) =>
-      e.dataType.isInstanceOf[NumericType]
-    case _ => false
-  }
-
-  def pushableCountExp(ae: AggregateExpression): Boolean = ae match {
-    case AggregateExpression(_: Count, Complete, false, None, _) => true
-    case _ => false
   }
 }
