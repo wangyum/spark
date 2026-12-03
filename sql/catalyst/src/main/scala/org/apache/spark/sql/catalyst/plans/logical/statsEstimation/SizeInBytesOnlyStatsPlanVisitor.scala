@@ -67,7 +67,7 @@ object SizeInBytesOnlyStatsPlanVisitor extends LogicalPlanVisitor[Statistics] {
       if (p.hint.contains(PartialAggregateHint)) {
         p.child.stats
       } else {
-        AggregateEstimation.estimate(p).getOrElse(visitUnaryNode(p))
+        visitUnaryNode(p)
       }
     }
   }
