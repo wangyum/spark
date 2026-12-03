@@ -136,7 +136,7 @@ class PushPartialAggregationThroughJoinSuite
         .groupBy($"b")(sum($"c").as("sum_c"))
         .analyze
 
-      val correctLeft = partialAgg(Seq($"a", $"b"), Seq($"a", $"b", sum($"c").as("_pushed_sum_c")),
+      val correctLeft = partialAgg(Seq($"a", $"b"), Seq($"a", $"b", sum($"c").as("_pushed_sum")),
         testRelation1.select($"a", $"b", $"c")).as("l")
       val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
         testRelation2.select($"x")).as("r")
@@ -144,8 +144,8 @@ class PushPartialAggregationThroughJoinSuite
       val correctAnswer =
         correctLeft.join(correctRight,
           joinType = Inner, condition = Some($"a" === $"x"))
-          .select($"b", $"_pushed_sum_c", $"cnt")
-          .groupBy($"b")(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
+          .select($"b", $"_pushed_sum", $"cnt")
+          .groupBy($"b")(sumWithAnsi($"_pushed_sum" * $"cnt").as("sum_c"))
           .analyze
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -203,15 +203,15 @@ class PushPartialAggregationThroughJoinSuite
         .analyze
 
       val correctLeft = partialAgg(Seq($"a", $"b"),
-        Seq($"a", $"b", count($"c").as("_pushed_count_c")),
+        Seq($"a", $"b", count($"c").as("_pushed_count")),
         testRelation1.select($"a", $"b", $"c")).as("l")
       val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
         testRelation2.select($"x")).as("r")
 
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
         condition = Some($"a" === $"x"))
-        .select($"b", $"l._pushed_count_c", $"r.cnt")
-        .groupBy($"b")(sumWithAnsi($"l._pushed_count_c" * $"r.cnt").as("cnt"))
+        .select($"b", $"l._pushed_count", $"r.cnt")
+        .groupBy($"b")(sumWithAnsi($"l._pushed_count" * $"r.cnt").as("cnt"))
         .analyze
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -270,20 +270,20 @@ class PushPartialAggregationThroughJoinSuite
         .analyze
 
       val correctLeft = partialAgg(Seq($"a", $"b"),
-        Seq($"a", $"b", sumWithAnsi($"c").as("_pushed_sum_c"),
-          count($"c").as("_pushed_count_c")),
+        Seq($"a", $"b", sumWithAnsi($"c").as("_pushed_sum"),
+          count($"c").as("_pushed_count")),
         testRelation1.select($"a", $"b", $"c")).as("l")
       val correctRight = partialAgg(Seq($"x"),
         Seq($"x", count(1).as("cnt")),
         testRelation2.select($"x")).as("r")
       val newAvg =
-        Divide(sumWithAnsi($"l._pushed_sum_c" * $"r.cnt").cast(DoubleType),
-          sumWithAnsi($"l._pushed_count_c" * $"r.cnt").cast(DoubleType),
+        Divide(sumWithAnsi($"l._pushed_sum" * $"r.cnt").cast(DoubleType),
+          sumWithAnsi($"l._pushed_count" * $"r.cnt").cast(DoubleType),
           EvalMode.LEGACY)
 
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
         condition = Some($"a" === $"x"))
-        .select($"b", $"l._pushed_sum_c", $"l._pushed_count_c", $"r.cnt")
+        .select($"b", $"l._pushed_sum", $"l._pushed_count", $"r.cnt")
         .groupBy($"b")(newAvg.as("avg_c"))
         .analyze
 
@@ -351,14 +351,14 @@ class PushPartialAggregationThroughJoinSuite
       .analyze
 
     val correctLeft = partialAgg(Seq($"a", $"b"),
-      Seq($"a", $"b", first($"c").as("_pushed_first_c"), last($"c").as("_pushed_last_c")),
+      Seq($"a", $"b", first($"c").as("_pushed_first"), last($"c").as("_pushed_last")),
       testRelation1.select($"a", $"b", $"c")).as("l")
     val correctRight = partialAgg(Seq($"x"), Seq($"x"), testRelation2.select($"x")).as("r")
 
     val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
       condition = Some($"a" === $"x"))
-      .select($"b", $"l._pushed_first_c", $"l._pushed_last_c")
-      .groupBy($"b")(first($"_pushed_first_c").as("first_c"), last($"_pushed_last_c").as("last_c"))
+      .select($"b", $"l._pushed_first", $"l._pushed_last")
+      .groupBy($"b")(first($"_pushed_first").as("first_c"), last($"_pushed_last").as("last_c"))
       .analyze
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -371,14 +371,14 @@ class PushPartialAggregationThroughJoinSuite
       .analyze
 
     val correctLeft = partialAgg(Seq($"a", $"b"),
-      Seq($"a", $"b", max($"c").as("_pushed_max_c"), min($"c").as("_pushed_min_c")),
+      Seq($"a", $"b", max($"c").as("_pushed_max"), min($"c").as("_pushed_min")),
       testRelation1.select($"a", $"b", $"c")).as("l")
     val correctRight = partialAgg(Seq($"x"), Seq($"x"), testRelation2.select($"x")).as("r")
 
     val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
       condition = Some($"a" === $"x"))
-      .select($"b", $"l._pushed_max_c", $"l._pushed_min_c")
-      .groupBy($"b")(max($"_pushed_max_c").as("max_c"), min($"_pushed_min_c").as("min_c"))
+      .select($"b", $"l._pushed_max", $"l._pushed_min")
+      .groupBy($"b")(max($"_pushed_max").as("max_c"), min($"_pushed_min").as("min_c"))
       .analyze
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -473,16 +473,16 @@ class PushPartialAggregationThroughJoinSuite
       .groupBy($"b")(max($"c").as("max_c"))
       .analyze
 
-    val correctLeft = partialAgg(Seq($"_pullout_a", $"b"),
-      Seq($"_pullout_a", $"b", max($"c").as("_pushed_max_c")),
-      testRelation1.select($"b", $"c", ($"a" + 1).as("_pullout_a"))).as("l")
-    val correctRight = partialAgg(Seq($"_pullout_x"), Seq($"_pullout_x"),
-      testRelation2.select(($"x" + 2).as("_pullout_x"))).as("r")
+    val correctLeft = partialAgg(Seq($"_pullout_left", $"b"),
+      Seq($"_pullout_left", $"b", max($"c").as("_pushed_max")),
+      testRelation1.select($"b", $"c", ($"a" + 1).as("_pullout_left"))).as("l")
+    val correctRight = partialAgg(Seq($"_pullout_right"), Seq($"_pullout_right"),
+      testRelation2.select(($"x" + 2).as("_pullout_right"))).as("r")
 
     val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
-      condition = Some($"_pullout_a" === $"_pullout_x"))
-      .select($"b", $"l._pushed_max_c")
-      .groupBy($"b")(max($"_pushed_max_c").as("max_c"))
+      condition = Some($"_pullout_left" === $"_pullout_right"))
+      .select($"b", $"l._pushed_max")
+      .groupBy($"b")(max($"_pushed_max").as("max_c"))
       .analyzePlan
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -496,15 +496,15 @@ class PushPartialAggregationThroughJoinSuite
         .analyze
 
       val correctLeft = partialAgg(Seq($"a", $"_groupingexpression"),
-        Seq($"a", $"_groupingexpression", max($"c").as("_pushed_max_c")),
+        Seq($"a", $"_groupingexpression", max($"c").as("_pushed_max")),
         testRelation1.select($"a", $"c", ($"b" + 1).as("_groupingexpression"))).as("l")
       val correctRight = partialAgg(Seq($"x"), Seq($"x"),
         testRelation2.select($"x")).as("r")
 
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
         condition = Some($"x" === $"a"))
-        .select($"l._groupingexpression", $"l._pushed_max_c")
-        .groupBy($"_groupingexpression")(max($"_pushed_max_c").as("max_c"))
+        .select($"l._groupingexpression", $"l._pushed_max")
+        .groupBy($"_groupingexpression")(max($"_pushed_max").as("max_c"))
         .analyzePlan
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -520,15 +520,15 @@ class PushPartialAggregationThroughJoinSuite
         .analyze
 
       val correctLeft = partialAgg(Seq($"a", $"a1"),
-        Seq($"a", $"a1", max($"b").as("_pushed_max_b")),
+        Seq($"a", $"a1", max($"b").as("_pushed_max")),
         testRelation1.select($"a", ($"a" + 1).as("a1"), $"b")).as("l")
       val correctRight = partialAgg(Seq($"x"), Seq($"x"),
         testRelation2.select($"x")).as("r")
 
       val correctAnswer = correctLeft.join(correctRight, joinType = Inner,
         condition = Some($"x" === $"a"))
-        .select($"a1", $"l._pushed_max_b")
-        .groupBy($"a1")(max($"_pushed_max_b").as("max_b"))
+        .select($"a1", $"l._pushed_max")
+        .groupBy($"a1")(max($"_pushed_max").as("max_b"))
         .analyzePlan
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -544,9 +544,9 @@ class PushPartialAggregationThroughJoinSuite
           .analyze
 
         val leftAggs = if (ansiEnabled) {
-          Seq($"a", $"b", sum($"c").as("_pushed_sum_c"))
+          Seq($"a", $"b", sum($"c").as("_pushed_sum"))
         } else {
-          Seq($"a", $"b", sum($"c").as("_pushed_sum_c"), count($"c").as("_pushed_count_c"))
+          Seq($"a", $"b", sum($"c").as("_pushed_sum"), count($"c").as("_pushed_count"))
         }
         val correctLeft = partialAgg(Seq($"a", $"b"),
           leftAggs,
@@ -555,18 +555,18 @@ class PushPartialAggregationThroughJoinSuite
           testRelation4.select($"x")).as("r")
 
         val projectList = if (ansiEnabled) {
-          Seq($"b", $"_pushed_sum_c", $"cnt")
+          Seq($"b", $"_pushed_sum", $"cnt")
         } else {
-          Seq($"b", $"_pushed_sum_c", $"l._pushed_count_c", $"cnt")
+          Seq($"b", $"_pushed_sum", $"l._pushed_count", $"cnt")
         }
-        val newChild = $"_pushed_sum_c" * $"cnt".cast(DecimalType.LongDecimal)
+        val newChild = $"_pushed_sum" * $"cnt".cast(DecimalType.LongDecimal)
         val newSum = CheckOverflow(
           sumWithAnsi(newChild, ansiEnabled), DecimalType(27, 2), !ansiEnabled)
         val aggExpr = if (ansiEnabled) {
           newSum
         } else {
           val overflowed = max(org.apache.spark.sql.catalyst.expressions.And(
-            Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull(newChild)))
+            Not(EqualTo($"l._pushed_count", Literal(0L))), IsNull(newChild)))
           If(overflowed, Literal(null, DecimalType(27, 2)), newSum)
         }
         val correctAnswer =
@@ -589,7 +589,7 @@ class PushPartialAggregationThroughJoinSuite
           .groupBy($"b")(count($"c").as("count_c"))
 
         val correctLeft = partialAgg(Seq($"a", $"b"),
-          Seq($"a", $"b", count($"c").as("_pushed_count_c")),
+          Seq($"a", $"b", count($"c").as("_pushed_count")),
           testRelation3.select($"a", $"b", $"c")).as("l")
         val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
           testRelation4.select($"x")).as("r")
@@ -597,8 +597,8 @@ class PushPartialAggregationThroughJoinSuite
         val correctAnswer =
           correctLeft.join(correctRight,
             joinType = Inner, condition = Some($"a" === $"x"))
-            .select($"b", $"_pushed_count_c", $"cnt")
-            .groupBy($"b")(sumWithAnsi($"_pushed_count_c" * $"cnt", ansiEnabled)
+            .select($"b", $"_pushed_count", $"cnt")
+            .groupBy($"b")(sumWithAnsi($"_pushed_count" * $"cnt", ansiEnabled)
               .as("count_c"))
             .analyzePlan
 
@@ -617,8 +617,8 @@ class PushPartialAggregationThroughJoinSuite
 
         val correctLeft = partialAgg(Seq($"a", $"b"),
           Seq($"a", $"b",
-            count($"c").as("_pushed_count_c"),
-            sumWithAnsi($"c", ansiEnabled).as("_pushed_sum_c")),
+            count($"c").as("_pushed_count"),
+            sumWithAnsi($"c", ansiEnabled).as("_pushed_sum")),
           testRelation3.select($"a", $"b", $"c")).as("l")
         val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
           testRelation4.select($"x")).as("r")
@@ -627,22 +627,22 @@ class PushPartialAggregationThroughJoinSuite
           .aggregateExpressions
           .flatMap(_.collect { case average: Average => average }).head.getContextOrNull()
 
-        val countSum = sumWithAnsi($"l._pushed_count_c" * $"r.cnt", ansiEnabled)
-        val newChild = $"_pushed_sum_c" * Cast($"r.cnt", DecimalType.LongDecimal)
+        val countSum = sumWithAnsi($"l._pushed_count" * $"r.cnt", ansiEnabled)
+        val newChild = $"_pushed_sum" * Cast($"r.cnt", DecimalType.LongDecimal)
         val newSum = CheckOverflow(
           sumWithAnsi(newChild, ansiEnabled), DecimalType(27, 2), !ansiEnabled)
         val dividend = if (ansiEnabled) {
           newSum
         } else {
           val overflowed = max(org.apache.spark.sql.catalyst.expressions.And(
-            Not(EqualTo($"l._pushed_count_c", Literal(0L))), IsNull(newChild)))
+            Not(EqualTo($"l._pushed_count", Literal(0L))), IsNull(newChild)))
           If(overflowed, Literal(null, DecimalType(27, 2)), newSum)
         }
 
         val correctAnswer =
           correctLeft.join(correctRight,
             joinType = Inner, condition = Some($"a" === $"x"))
-            .select($"b", $"_pushed_sum_c", $"l._pushed_count_c", $"r.cnt")
+            .select($"b", $"_pushed_sum", $"l._pushed_count", $"r.cnt")
             .groupBy($"b")(
               If(EqualTo(countSum, Literal(0L)),
                 Literal(null, DecimalType(21, 6)),
@@ -665,7 +665,7 @@ class PushPartialAggregationThroughJoinSuite
       .groupBy($"b")(sum($"c").as("sum_c"))
       .analyze
 
-    val correctLeft = partialAgg(Seq($"a", $"b"), Seq($"a", $"b", sum($"c").as("_pushed_sum_c")),
+    val correctLeft = partialAgg(Seq($"a", $"b"), Seq($"a", $"b", sum($"c").as("_pushed_sum")),
       testRelation1.select($"a", $"b", $"c")).as("l")
     val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
       testRelation2.select($"x")).as("r")
@@ -673,8 +673,8 @@ class PushPartialAggregationThroughJoinSuite
     val correctAnswer =
       correctLeft.join(correctRight,
         joinType = Inner, condition = Some($"a" === $"x"))
-        .select($"b", $"_pushed_sum_c", $"cnt")
-        .groupBy($"b")(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
+        .select($"b", $"_pushed_sum", $"cnt")
+        .groupBy($"b")(sumWithAnsi($"_pushed_sum" * $"cnt").as("sum_c"))
         .analyzePlan
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -688,7 +688,7 @@ class PushPartialAggregationThroughJoinSuite
       .analyze
 
     val correctLeft = partialAgg(Seq($"a", $"b"),
-      Seq($"a", $"b", sum($"new_c").as("_pushed_sum_new_c")),
+      Seq($"a", $"b", sum($"new_c").as("_pushed_sum")),
       testRelation1.select($"a", $"b", $"c".as("new_c"))).as("l")
     val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
       testRelation2.select($"x")).as("r")
@@ -696,8 +696,8 @@ class PushPartialAggregationThroughJoinSuite
     val correctAnswer =
       correctLeft.join(correctRight,
         joinType = Inner, condition = Some($"a" === $"x"))
-        .select($"b", $"_pushed_sum_new_c", $"cnt")
-        .groupBy($"b")(sumWithAnsi($"_pushed_sum_new_c" * $"cnt")
+        .select($"b", $"_pushed_sum", $"cnt")
+        .groupBy($"b")(sumWithAnsi($"_pushed_sum" * $"cnt")
           .as("sum_new_c"))
         .analyzePlan
 
@@ -710,15 +710,15 @@ class PushPartialAggregationThroughJoinSuite
       .groupBy($"a")(sum($"c").as("sum_c"))
       .analyze
 
-    val correctLeft = partialAgg(Seq($"a"), Seq($"a", sum($"c").as("_pushed_sum_c")),
+    val correctLeft = partialAgg(Seq($"a"), Seq($"a", sum($"c").as("_pushed_sum")),
       testRelation1.select($"a", $"c")).as("l")
     val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
       testRelation2.select($"x")).as("r")
 
     val correctAnswer =
       correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
-        .select($"a", $"_pushed_sum_c", $"cnt")
-        .groupBy($"a")(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
+        .select($"a", $"_pushed_sum", $"cnt")
+        .groupBy($"a")(sumWithAnsi($"_pushed_sum" * $"cnt").as("sum_c"))
         .analyze
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -846,14 +846,14 @@ class PushPartialAggregationThroughJoinSuite
       .groupBy()(sum($"c").as("sum_c"))
       .analyze
 
-    val correctLeft = partialAgg(Seq($"a"), Seq($"a", sum($"c").as("_pushed_sum_c")),
+    val correctLeft = partialAgg(Seq($"a"), Seq($"a", sum($"c").as("_pushed_sum")),
       testRelation1.select($"a", $"c")).as("l")
     val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
       testRelation2.select($"x")).as("r")
     val correctAnswer =
       correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
-        .select($"_pushed_sum_c", $"cnt")
-        .groupBy()(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
+        .select($"_pushed_sum", $"cnt")
+        .groupBy()(sumWithAnsi($"_pushed_sum" * $"cnt").as("sum_c"))
         .analyze
 
     comparePlans(Optimize.execute(originalQuery), correctAnswer)
@@ -902,15 +902,15 @@ class PushPartialAggregationThroughJoinSuite
         .analyze
 
       val correctLeft = partialAgg(Seq($"a", $"b2"),
-        Seq($"a", $"b2", sum($"c").as("_pushed_sum_c")),
+        Seq($"a", $"b2", sum($"c").as("_pushed_sum")),
         leftChild).as("l")
       val correctRight = partialAgg(Seq($"x"), Seq($"x", count(1).as("cnt")),
         testRelation2.select($"x")).as("r")
 
       val correctAnswer =
         correctLeft.join(correctRight, joinType = Inner, condition = Some($"a" === $"x"))
-          .select($"b2", $"_pushed_sum_c", $"cnt")
-          .groupBy($"b2")(sumWithAnsi($"_pushed_sum_c" * $"cnt").as("sum_c"))
+          .select($"b2", $"_pushed_sum", $"cnt")
+          .groupBy($"b2")(sumWithAnsi($"_pushed_sum" * $"cnt").as("sum_c"))
           .analyzePlan
 
       comparePlans(Optimize.execute(originalQuery), correctAnswer)

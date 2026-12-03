@@ -66,7 +66,7 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
             case (None, d) =>
               (false, idx) -> d
           }
-        }.groupMapReduce(_._1)(_._2)(math.max(_, _)).values
+        }.groupMapReduce(_._1)(_._2)(math.max).values
         (perGroupDistinct.product / rowCount).min(1.0)
       }
     }.getOrElse(1.0)

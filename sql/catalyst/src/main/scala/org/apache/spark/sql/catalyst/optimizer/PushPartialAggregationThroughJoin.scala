@@ -78,7 +78,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def canEvaluateOnly(expr: Expression, plan: LogicalPlan): Boolean =
     expr.references.nonEmpty && canEvaluate(expr, plan)
 
-  private def split(
+  private def splitByChild(
       expressions: Seq[NamedExpression],
       left: LogicalPlan,
       right: LogicalPlan): (Seq[NamedExpression], Seq[NamedExpression], Seq[NamedExpression]) = {
@@ -87,10 +87,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     (leftExprs, rightExprs, remainingExps)
   }
 
-  private def toExpressionMap(aggExps: Seq[AggregateExpression]): Map[Expression, Alias] = {
+  private def buildPushedAliasMap(aggExps: Seq[AggregateExpression]): Map[Expression, Alias] = {
     aggExps.distinctBy(_.aggregateFunction.canonicalized).map { a =>
-      val name =
-        s"_pushed_${a.aggregateFunction.prettyName}_${a.references.map(_.name).mkString("_")}"
+      val name = s"_pushed_${a.aggregateFunction.prettyName}"
       a.aggregateFunction.canonicalized -> Alias(a, name)()
     }.toMap
   }
@@ -101,7 +100,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       right: LogicalPlan): (Map[Expression, Alias], Map[Expression, Alias]) = {
     val (leftAggExprs, rest) = aggExps.partition(canEvaluateOnly(_, left))
     val rightAggExprs = rest.filter(canEvaluateOnly(_, right))
-    (toExpressionMap(leftAggExprs), toExpressionMap(rightAggExprs))
+    (buildPushedAliasMap(leftAggExprs), buildPushedAliasMap(rightAggExprs))
   }
 
   private def defaultEvalContext: NumericEvalContext = NumericEvalContext.fromSQLConf(conf)
@@ -263,7 +262,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     ExpressionSet(aggregateExpressions).toSeq.map(_.asInstanceOf[NamedExpression])
   }
 
-  private def collectAggregateExprs(a: Aggregate): Seq[AggregateExpression] = {
+  private def collectAggregates(a: Aggregate): Seq[AggregateExpression] = {
     a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
   }
 
@@ -273,7 +272,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
    * how to recombine pushed-down partial results.
    */
   private def rewriteAverage(agg: Aggregate): Aggregate = {
-    if (collectAggregateExprs(agg).exists(_.aggregateFunction.isInstanceOf[Average])) {
+    if (collectAggregates(agg).exists(_.aggregateFunction.isInstanceOf[Average])) {
       val newAggregateExpressions = agg.aggregateExpressions.map { expr =>
         expr.transformUp {
           case AggregateExpression(avg @ Average(e, _), Complete, false, None, _)
@@ -288,12 +287,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   private def pullOutJoinKeys(
+      side: String,
       joinKeys: Seq[Expression]): (Seq[Attribute], Seq[NamedExpression]) = {
     val complexJoinKeys = new ArrayBuffer[NamedExpression]()
     val newJoinKeys = joinKeys.map {
       case a: Attribute => a
       case o =>
-        val ne = Alias(o, s"_pullout_${o.references.map(_.name).mkString("_")}")()
+        val ne = Alias(o, s"_pullout_$side")()
         complexJoinKeys += ne
         ne.toAttribute
     }
@@ -311,7 +311,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     partialAggregate(partialGroupingExps, deduplicateNamedExpressions(partialAggExps), plan)
   }
 
-  private def pushDistinctThroughJoin(join: Join): Join = {
+  private def deduplicateJoinChildren(join: Join): Join = {
     val newLeft = tryPartialDeduplicate(join.left).getOrElse(join.left)
     val newRight = tryPartialDeduplicate(join.right).getOrElse(join.right)
     join.copy(left = newLeft, right = newRight)
@@ -324,10 +324,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       rightKeys: Seq[Expression],
       join: Join): LogicalPlan = {
     val rewrittenAgg = rewriteAverage(agg)
-    val aggregateExpressions = collectAggregateExprs(rewrittenAgg)
+    val aggregateExpressions = collectAggregates(rewrittenAgg)
     val joinConditionRefs = join.condition.map(_.references.toSeq).getOrElse(Nil)
     val (leftProjectList, rightProjectList, remainingProjectList) =
-      split(deduplicateNamedExpressions(joinConditionRefs ++ projectList), join.left, join.right)
+      splitByChild(
+        deduplicateNamedExpressions(joinConditionRefs ++ projectList), join.left, join.right)
 
     val pushedLeftProject = Project(leftProjectList, join.left)
     val pushedRightProject = Project(rightProjectList, join.right)
@@ -342,7 +343,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
 
     val (leftGroupExps, rightGroupExps, _) =
-      split(rewrittenAgg.groupingExpressions.map(_.asInstanceOf[Attribute]),
+      splitByChild(rewrittenAgg.groupingExpressions.map(_.asInstanceOf[Attribute]),
         pushedLeftProject, pushedRightProject)
     // Resolve grouping attributes through `projectList` back to the underlying attributes of
     // `join.left` / `join.right` before consulting column stats: `ProjectEstimation` does not
@@ -376,11 +377,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
     val (leftAliasMap, rightAliasMap) = splitAggregateExpressions(
       aggregateExpressions ++ decimalSumChildCounts, pushedLeftProject, pushedRightProject)
-    val (newLeftJoinKeys, complexLeftJoinKeys) = pullOutJoinKeys(leftKeys)
-    val (newRightJoinKeys, complexRightJoinKeys) = pullOutJoinKeys(rightKeys)
-    val pullOutedLeft = pushedLeftProject.copy(
+    val (newLeftJoinKeys, complexLeftJoinKeys) = pullOutJoinKeys("left", leftKeys)
+    val (newRightJoinKeys, complexRightJoinKeys) = pullOutJoinKeys("right", rightKeys)
+    val pulledOutLeft = pushedLeftProject.copy(
       projectList = deduplicateNamedExpressions(leftProjectList ++ complexLeftJoinKeys))
-    val pullOutedRight = pushedRightProject.copy(
+    val pulledOutRight = pushedRightProject.copy(
       projectList = deduplicateNamedExpressions(rightProjectList ++ complexRightJoinKeys))
     val newCond = newLeftJoinKeys.zip(newRightJoinKeys)
       .map { case (l, r) => EqualTo(l, r): Expression }.reduceLeftOption(And)
@@ -392,18 +393,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val rightCntAttr = rightCnt.map(_.toAttribute)
 
     val newLeft = leftCnt.map(constructPartialAgg(
-      newLeftJoinKeys, leftGroupExps, leftAliasMap, _, pullOutedLeft)).getOrElse(pullOutedLeft)
+      newLeftJoinKeys, leftGroupExps, leftAliasMap, _, pulledOutLeft)).getOrElse(pulledOutLeft)
     val newRight = rightCnt.map(constructPartialAgg(
-      newRightJoinKeys, rightGroupExps, rightAliasMap, _, pullOutedRight)).getOrElse(pullOutedRight)
+      newRightJoinKeys, rightGroupExps, rightAliasMap, _, pulledOutRight)).getOrElse(pulledOutRight)
     val newJoin = join.copy(left = newLeft, right = newRight, condition = newCond)
 
-    val bothSideCntMultiplier: Option[Expression] =
+    val bothSidesRowMultiplier: Option[Expression] =
       (leftCntAttr ++ rightCntAttr).reduceLeftOption[Expression](_ * _)
 
     val leftSide = PushedSide(leftAliasMap, pushLeftHasBenefit, rightCntAttr)
     val rightSide = PushedSide(rightAliasMap, pushRightHasBenefit, leftCntAttr)
     val newAggregateExps = reaggregateExpressions(
-      rewrittenAgg.aggregateExpressions, leftSide, rightSide, bothSideCntMultiplier)
+      rewrittenAgg.aggregateExpressions, leftSide, rightSide, bothSidesRowMultiplier)
 
     // The adaptive-skip machinery that upstream's existing `HashAggregateExec` already applies to
     // a no-shuffle `Complete`-mode aggregate makes a dedicated FinalAggregate node unnecessary:
@@ -427,8 +428,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       case agg @ Aggregate(_, aggExps, JoinWithOptionalProject(projectListOpt,
         j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | Cross, _, _)), _)
           if !isPartial(agg) && aggExps.forall(_.deterministic) &&
-            collectAggregateExprs(agg).forall(_.isDistinct) && supportedJoin(j) =>
-        val newChild = pushDistinctThroughJoin(j)
+            collectAggregates(agg).forall(_.isDistinct) && supportedJoin(j) =>
+        val newChild = deduplicateJoinChildren(j)
         agg.copy(child = projectListOpt.map(Project(_, newChild)).getOrElse(newChild))
 
       case agg @ Aggregate(groupExps, aggExps, JoinWithOptionalProject(projectListOpt,
@@ -437,7 +438,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             leftKeys.nonEmpty &&
             aggExps.forall(e => e.deterministic && isSimpleExpression(e)) &&
             projectListOpt.forall(_.forall(_.deterministic)) &&
-            collectAggregateExprs(agg).forall(e => pushableAggExp(e) || pushableCountExp(e)) &&
+            collectAggregates(agg).forall(e => pushableAggExp(e) || pushableCountExp(e)) &&
             supportedJoin(j) =>
         pushAggThroughJoin(agg, projectListOpt.getOrElse(j.output), leftKeys, rightKeys, j)
     }
