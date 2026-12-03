@@ -26,7 +26,7 @@ import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLU
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, GetArrayStructFields, GetStructField, IntegerLiteral, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.optimizer.{CollapseGroupedSumOfCount, CollapseProject, PartialAggregationSupport}
+import org.apache.spark.sql.catalyst.optimizer.{CollapseGroupedSumOfCount, CollapseProject}
 import org.apache.spark.sql.catalyst.planning.{PhysicalOperation, ScanOperation}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, Limit, LimitAndOffset, LocalLimit, LocalRelation, LogicalPlan, Offset, OffsetAndLimit, Project, Sample, SampleMethod, Sort, Subquery}
 import org.apache.spark.sql.catalyst.plans.logical.PlanHelper
@@ -806,8 +806,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
                 // need the extra precision room `sum.dataType` already gave it over
                 // `sum.child.dataType`.
                 val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
-                PartialAggregationSupport.coerceSumResultType(
-                  newSum, sum.dataType, sum.evalContext)
+                aggregate.Sum.coerceSumResultType(newSum, sum.dataType, sum.evalContext)
               case max: aggregate.Max =>
                 agg.copy(aggregateFunction = max.copy(child = aggAttribute))
               case min: aggregate.Min =>

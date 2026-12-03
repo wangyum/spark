@@ -165,7 +165,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val newChild = side.otherSideCnt
       .map(c => Multiply(sumChild.cast(resultType), c.cast(countType), sum.evalContext))
       .getOrElse(sumChild)
-    val newSum = PartialAggregationSupport.coerceSumResultType(
+    val newSum = Sum.coerceSumResultType(
       Sum(newChild, sum.evalContext).toAggregateExpression(), resultType, sum.evalContext)
     resultType match {
       case decType: DecimalType =>
@@ -236,7 +236,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
               case _ => multiply
             }
             val newSum = ae.copy(aggregateFunction = Sum(newChild, s.evalContext))
-            PartialAggregationSupport.coerceSumResultType(newSum, resultType, s.evalContext)
+            Sum.coerceSumResultType(newSum, resultType, s.evalContext)
           } else {
             ae
           }

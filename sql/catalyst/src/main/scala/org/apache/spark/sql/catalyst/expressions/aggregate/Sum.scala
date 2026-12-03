@@ -203,6 +203,26 @@ case class Sum(
     copy(child = newChild)
 }
 
+object Sum {
+
+  /**
+   * Re-aggregating an already-widened decimal partial sum with `Sum` widens its precision a
+   * second time (`DecimalType.bounded(precision + 10, scale)`). Narrow the outer `Sum` back to
+   * the original `Sum`'s target type via `CheckOverflow` when the two precisions differ, rather
+   * than narrowing the partial sum being fed into it: the partial sum may need the extra
+   * precision room `Sum.resultType` gave it, since it can combine more than one row.
+   */
+  def coerceSumResultType(
+      newSum: Expression,
+      targetType: DataType,
+      evalContext: NumericEvalContext): Expression = targetType match {
+    case decType: DecimalType if newSum.dataType != decType =>
+      CheckOverflow(newSum, decType, evalContext.evalMode != EvalMode.ANSI)
+    case _ =>
+      newSum
+  }
+}
+
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = "_FUNC_(expr) - Returns the sum calculated from values of a group and the result is null on overflow.",

@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.types.{DataType, DecimalType, NumericType}
+import org.apache.spark.sql.types.NumericType
 
 /**
  * Shared primitives for rules that push a map-side-only partial aggregation (tagged with
@@ -30,7 +30,7 @@ import org.apache.spark.sql.types.{DataType, DecimalType, NumericType}
  * estimate deciding whether doing so is worth it, and the plumbing to build the tagged
  * [[Aggregate]] itself. Mixed into [[PushPartialAggregationThroughJoin]] (pushes below an
  * equi-join) and [[DeduplicateRightSideOfLeftSemiAntiJoin]] (dedups a semi/anti join's probe
- * side) -- the only two rules that need it today.
+ * side).
  */
 trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
 
@@ -214,25 +214,5 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
   def pushableCountExp(ae: AggregateExpression): Boolean = ae match {
     case AggregateExpression(_: Count, Complete, false, None, _) => true
     case _ => false
-  }
-}
-
-object PartialAggregationSupport {
-
-  /**
-   * Re-aggregating an already-widened decimal partial sum with `Sum` widens its precision a
-   * second time (`DecimalType.bounded(precision + 10, scale)`). Narrow the outer `Sum` back to
-   * the original `Sum`'s target type via `CheckOverflow` when the two precisions differ, rather
-   * than narrowing the partial sum being fed into it: the partial sum may need the extra
-   * precision room `Sum.resultType` gave it, since it can combine more than one row.
-   */
-  def coerceSumResultType(
-      newSum: Expression,
-      targetType: DataType,
-      evalContext: NumericEvalContext): Expression = targetType match {
-    case decType: DecimalType if newSum.dataType != decType =>
-      CheckOverflow(newSum, decType, evalContext.evalMode != EvalMode.ANSI)
-    case _ =>
-      newSum
   }
 }
