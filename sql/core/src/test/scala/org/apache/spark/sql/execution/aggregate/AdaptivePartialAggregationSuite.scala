@@ -1808,6 +1808,44 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
     }
   }
 
+  // Regression test for the `isPushedPartialAggregate=true` marker `HashAggregateExec.toString`
+  // appends so EXPLAIN/the Spark UI can tell a pushed partial Complete-mode aggregate apart from
+  // an ordinary, fully-combined one.
+  test("EXPLAIN marks a pushed partial aggregate with isPushedPartialAggregate=true") {
+    withTempView("fact_marker", "dim_marker") {
+      spark.range(0, 200).selectExpr("id % 5 as id", "id as v")
+        .createOrReplaceTempView("fact_marker")
+      spark.range(0, 5).selectExpr("id", "id as k").createOrReplaceTempView("dim_marker")
+      withSQLConf(pushedPartialAggConfs: _*) {
+        val df = spark.sql(
+          "SELECT dim_marker.k, sum(fact_marker.v) FROM fact_marker JOIN dim_marker " +
+            "ON fact_marker.id = dim_marker.id GROUP BY dim_marker.k")
+        df.collect()
+        val pushedAggs = collect(df.queryExecution.executedPlan) {
+          case agg: HashAggregateExec if isFactSidePushedPhase(agg) => agg
+        }
+        assert(pushedAggs.nonEmpty, "expected a Complete-mode pushed partial HashAggregateExec")
+        assert(pushedAggs.head.toString().contains("isPushedPartialAggregate=true"),
+          "expected the pushed partial aggregate's EXPLAIN string to be marked")
+      }
+    }
+
+    // Groups by a key derived from (not equal to) `Range`'s own output partitioning column, so
+    // `EnsureRequirements` inserts a real `Exchange` between the two phases: otherwise
+    // `CombineAdjacentAggregation`/`ReplaceHashWithSortAgg` would collapse or convert this away
+    // from the plain Partial+Final `HashAggregateExec` shape this assertion needs (see those
+    // rules' own comment above `fixedPlanConfs`).
+    val ordinary = spark.range(0, 200).selectExpr("id % 5 as k", "id as v")
+      .groupBy($"k").agg(sum($"v"))
+    ordinary.collect()
+    val ordinaryAggs = collect(ordinary.queryExecution.executedPlan) {
+      case agg: HashAggregateExec => agg
+    }
+    assert(ordinaryAggs.nonEmpty, "expected at least one ordinary HashAggregateExec")
+    assert(ordinaryAggs.forall(!_.toString().contains("isPushedPartialAggregate=true")),
+      "ordinary Complete-mode aggregates should not carry the pushed-partial marker")
+  }
+
   test("fast hash map is not used for a pushed partial aggregate with a string grouping key") {
     withTempView("fact_str", "dim_str") {
       spark.range(0, 200)

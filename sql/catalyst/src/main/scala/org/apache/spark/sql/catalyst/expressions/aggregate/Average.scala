@@ -126,6 +126,14 @@ case class Average(
       Divide(sum.cast(resultType), count.cast(resultType), EvalMode.LEGACY)
   }
 
+  override lazy val updateExpressions: Seq[Expression] = Seq(
+    /* sum = */
+    add(
+      sum,
+      coalesce(child.cast(sumDataType), Literal.default(sumDataType))),
+    /* count = */ If(child.isNull, count, count + 1L)
+  )
+
   /**
    * Rewrites this AVG into SUM / COUNT, preserving this aggregate's eval mode (ANSI/TRY/LEGACY):
    * reuses `evaluateExpression`'s combination of the two (including its decimal overflow
@@ -140,14 +148,6 @@ case class Average(
       case a: Attribute if a.semanticEquals(count) => countExpr.cast(count.dataType)
     }
   }
-
-  override lazy val updateExpressions: Seq[Expression] = Seq(
-    /* sum = */
-    add(
-      sum,
-      coalesce(child.cast(sumDataType), Literal.default(sumDataType))),
-    /* count = */ If(child.isNull, count, count + 1L)
-  )
 
   // The flag `useAnsiAdd` won't be shown in the `toString` or `toAggString` methods
   override def flatArguments: Iterator[Any] = Iterator(child)

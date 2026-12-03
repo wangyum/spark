@@ -23,10 +23,10 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
 
 /**
- * Partial deduplicate the right side of a left semi/anti join: its join output never multiplies a
- * right-side match (a left row is emitted or dropped based on the mere existence of a match), so
- * when the right side has few distinct values relative to its row count, grouping it down to those
- * distinct values before the join shrinks the join's probe side for free.
+ * Partially deduplicate the right side of a left semi/anti join: its join output never
+ * multiplies a right-side match (a left row is emitted or dropped based on the mere existence of
+ * a match), so when the right side has few distinct values relative to its row count, grouping it
+ * down to those distinct values before the join shrinks the join's build side for free.
  *
  * This rule should be applied after ColumnPruning.
  */

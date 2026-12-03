@@ -303,6 +303,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       LimitPushDown,
       ColumnPruning,
       CollapseProject,
+      // Re-run here (see also batch "Partial Aggregation Optimization") because
+      // RewritePredicateSubquery above creates new left semi/anti joins that this batch must
+      // still dedupe.
       DeduplicateRightSideOfLeftSemiAntiJoin,
       RemoveRedundantAliases,
       RemoveNoopOperators),

@@ -619,8 +619,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
   object Aggregation extends Strategy {
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
       case a: Aggregate if a.hint.contains(PartialAggregateHint) =>
-        val Some((groupingExpressions, aggExpressions, resultExpressions, child)) =
-          PhysicalAggregation.unapply(a)
+        val PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child) = a
         AggUtils.planPushedPartialAggregate(
           groupingExpressions, aggExpressions, resultExpressions, planLater(child))
 

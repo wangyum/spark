@@ -40,8 +40,8 @@ import org.apache.spark.sql.types.{DecimalType, LongType}
  * it, know not to push through it again. Grouping by the join keys on the pushed side preserves
  * the number of join matches per row, and a `COUNT(*)` carried alongside each pushed aggregate
  * records how many original rows it replaces, which `pushAggThroughJoin` uses to reconstruct the
- * exact original aggregate result (e.g. `sum(c)` becomes `sum(pushed_sum_c * other_side_cnt)`) on
- * top of the shrunk join. Whether pushing down is actually introduced is gated by
+ * exact original aggregate result (e.g. `sum(c)` becomes `sum(_pushed_sum * cnt)`) on top of the
+ * shrunk join. Whether pushing down is actually introduced is gated by
  * `pushPartialAggHasBenefit`, a CBO row-count estimate: without collected statistics the estimate
  * defaults to no reduction, so the rule is a no-op by default even when enabled.
  */
@@ -57,17 +57,26 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   /**
    * Matches a [[Join]], optionally wrapped in a [[Project]], as a single shape so the `apply`
    * cases below don't need a separate branch for each.
+   *
+   * Returns:
+   *  - `projectList`: the projection expressions above the join (`projectList` if wrapped in
+   *    [[Project]], or `join.output` otherwise);
+   *  - `join`: the matched [[Join]];
+   *  - `wrap`: a constructor that places a replacement join under the same optional [[Project]].
    */
   private object JoinWithOptionalProject {
-    def unapply(plan: LogicalPlan): Option[(Option[Seq[NamedExpression]], Join)] = plan match {
-      case j: Join => Some((None, j))
-      case Project(projectList, j: Join) => Some((Some(projectList), j))
-      case _ => None
+    def unapply(
+        plan: LogicalPlan): Option[(Seq[NamedExpression], Join, LogicalPlan => LogicalPlan)] = {
+      plan match {
+        case j: Join => Some((j.output, j, identity))
+        case Project(projectList, j: Join) => Some((projectList, j, Project(projectList, _)))
+        case _ => None
+      }
     }
   }
 
   // A broadcast hash join already avoids a shuffle on the build side, and a partial aggregation
-  // only helps there when it would shrink the broadcast by at least half.
+  // only helps there when the join would expand rows by more than 2x.
   private def supportedJoin(join: Join): Boolean = {
     !(canPlanAsBroadcastHashJoin(join, conf) &&
       join.stats.rowCount.exists { joinCnt =>
@@ -302,12 +311,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   private def constructPartialAgg(
       joinKeys: Seq[Attribute],
-      groupExps: Seq[NamedExpression],
+      groupingExps: Seq[NamedExpression],
       aliasMap: Map[Expression, Alias],
       rowCnt: Alias,
       plan: LogicalPlan): Aggregate = {
-    val partialGroupingExps = ExpressionSet(joinKeys ++ groupExps).toSeq
-    val partialAggExps = joinKeys ++ groupExps ++ (aliasMap.values.toSeq :+ rowCnt)
+    val partialGroupingExps = ExpressionSet(joinKeys ++ groupingExps).toSeq
+    val partialAggExps = joinKeys ++ groupingExps ++ (aliasMap.values.toSeq :+ rowCnt)
     partialAggregate(partialGroupingExps, deduplicateNamedExpressions(partialAggExps), plan)
   }
 
@@ -342,7 +351,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       return agg
     }
 
-    val (leftGroupExps, rightGroupExps, _) =
+    val (leftGroupingExps, rightGroupingExps, _) =
       splitByChild(rewrittenAgg.groupingExpressions.map(_.asInstanceOf[Attribute]),
         pushedLeftProject, pushedRightProject)
     // Resolve grouping attributes through `projectList` back to the underlying attributes of
@@ -350,26 +359,26 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     // propagate `ColumnStat` across complex alias expressions (such as those extracted by
     // `PullOutGroupingExpressions`), whereas a deterministic function of a column can have at
     // most as many distinct values as the column itself.
-    val leftGroupSet = AttributeSet(leftGroupExps)
-    val rightGroupSet = AttributeSet(rightGroupExps)
-    val leftUnderlyingGroupExps =
+    val leftGroupSet = AttributeSet(leftGroupingExps)
+    val rightGroupSet = AttributeSet(rightGroupingExps)
+    val leftUnderlyingGroupingExps =
       leftProjectList.filter(ne => leftGroupSet.contains(ne.toAttribute))
-    val rightUnderlyingGroupExps =
+    val rightUnderlyingGroupingExps =
       rightProjectList.filter(ne => rightGroupSet.contains(ne.toAttribute))
     val pushLeftHasBenefit = pushPartialAggHasBenefit(
-      AttributeSet(leftKeys ++ leftUnderlyingGroupExps).toSeq, join.left, leftKeys)
+      AttributeSet(leftKeys ++ leftUnderlyingGroupingExps).toSeq, join.left, leftKeys)
     val pushRightHasBenefit = pushPartialAggHasBenefit(
-      AttributeSet(rightKeys ++ rightUnderlyingGroupExps).toSeq, join.right, rightKeys)
+      AttributeSet(rightKeys ++ rightUnderlyingGroupingExps).toSeq, join.right, rightKeys)
 
     if (!pushLeftHasBenefit && !pushRightHasBenefit) {
       return agg
     }
 
     // Push a companion COUNT(child) alongside every non-ANSI decimal SUM(child):
-    // `replaceAliasName` needs it to tell "this partial group overflowed" apart from "this
-    // partial group had no rows" (see its comment). AVG's rewrite above already pushes a COUNT
-    // of the same child for its own division, so this is a no-op there; it only adds anything
-    // new for a bare SUM.
+    // `guardNonAnsiDecimalOverflow` needs it to tell "this partial group overflowed" apart from
+    // "this partial group had no rows" (see its comment). AVG's rewrite above already pushes a
+    // COUNT of the same child for its own division, so this is a no-op there; it only adds
+    // anything new for a bare SUM.
     val decimalSumChildCounts: Seq[AggregateExpression] = aggregateExpressions.collect {
       case ae @ AggregateExpression(Sum(child, evalContext), Complete, false, None, _)
           if ae.dataType.isInstanceOf[DecimalType] && evalContext.evalMode != EvalMode.ANSI =>
@@ -393,9 +402,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val rightCntAttr = rightCnt.map(_.toAttribute)
 
     val newLeft = leftCnt.map(constructPartialAgg(
-      newLeftJoinKeys, leftGroupExps, leftAliasMap, _, pulledOutLeft)).getOrElse(pulledOutLeft)
+      newLeftJoinKeys, leftGroupingExps, leftAliasMap, _, pulledOutLeft)).getOrElse(pulledOutLeft)
     val newRight = rightCnt.map(constructPartialAgg(
-      newRightJoinKeys, rightGroupExps, rightAliasMap, _, pulledOutRight)).getOrElse(pulledOutRight)
+      newRightJoinKeys, rightGroupingExps, rightAliasMap, _, pulledOutRight)).getOrElse(pulledOutRight)
     val newJoin = join.copy(left = newLeft, right = newRight, condition = newCond)
 
     val bothSidesRowMultiplier: Option[Expression] =
@@ -414,6 +423,33 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     ResolveTimeZone(SimplifyCasts(CollapseProject(ColumnPruning(newAgg))))
   }
 
+  private def tryPushDistinct(
+      agg: Aggregate,
+      join: Join,
+      wrap: LogicalPlan => LogicalPlan): Option[LogicalPlan] = {
+    join.joinType match {
+      case Inner | LeftOuter | RightOuter | FullOuter | Cross
+          if collectAggregates(agg).forall(_.isDistinct) =>
+        Some(agg.copy(child = wrap(deduplicateJoinChildren(join))))
+      case _ => None
+    }
+  }
+
+  private def tryPushAggThroughJoin(
+      agg: Aggregate,
+      projectList: Seq[NamedExpression],
+      join: Join): Option[LogicalPlan] = {
+    join match {
+      case ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _)
+          if leftKeys.nonEmpty &&
+            agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+            agg.aggregateExpressions.forall(isSimpleExpression) &&
+            collectAggregates(agg).forall(e => pushableAggExp(e) || pushableCountExp(e)) =>
+        Some(pushAggThroughJoin(agg, projectList, leftKeys, rightKeys, join))
+      case _ => None
+    }
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.partialAggregationOptimizationEnabled) {
       return plan
@@ -422,25 +458,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       // A join with an Aggregate child is either already the result of a previous application of
       // this rule, or one whose own grouping already caps how much further pushing a partial
       // aggregation below it could reduce; either way, leave it alone.
-      case agg @ Aggregate(_, _, JoinWithOptionalProject(_, j), _)
-          if j.children.exists(_.isInstanceOf[Aggregate]) => agg
-
-      case agg @ Aggregate(_, aggExps, JoinWithOptionalProject(projectListOpt,
-        j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | Cross, _, _)), _)
-          if !isPartial(agg) && aggExps.forall(_.deterministic) &&
-            collectAggregates(agg).forall(_.isDistinct) && supportedJoin(j) =>
-        val newChild = deduplicateJoinChildren(j)
-        agg.copy(child = projectListOpt.map(Project(_, newChild)).getOrElse(newChild))
-
-      case agg @ Aggregate(groupExps, aggExps, JoinWithOptionalProject(projectListOpt,
-        j @ ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _)), _)
-          if !isPartial(agg) && groupExps.forall(_.isInstanceOf[Attribute]) &&
-            leftKeys.nonEmpty &&
-            aggExps.forall(e => e.deterministic && isSimpleExpression(e)) &&
-            projectListOpt.forall(_.forall(_.deterministic)) &&
-            collectAggregates(agg).forall(e => pushableAggExp(e) || pushableCountExp(e)) &&
-            supportedJoin(j) =>
-        pushAggThroughJoin(agg, projectListOpt.getOrElse(j.output), leftKeys, rightKeys, j)
+      case agg @ Aggregate(_, aggExps, JoinWithOptionalProject(projectList, j, wrap), _)
+          if !isPartial(agg) && !j.children.exists(_.isInstanceOf[Aggregate]) &&
+            supportedJoin(j) && aggExps.forall(_.deterministic) &&
+            projectList.forall(_.deterministic) =>
+        tryPushDistinct(agg, j, wrap)
+          .orElse(tryPushAggThroughJoin(agg, projectList, j))
+          .getOrElse(agg)
     }
   }
 }

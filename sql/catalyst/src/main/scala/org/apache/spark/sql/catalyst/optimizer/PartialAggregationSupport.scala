@@ -29,7 +29,7 @@ import org.apache.spark.sql.types.NumericType
  * [[PartialAggregateHint]]) below a plan to shrink its input before it runs: a CBO row-count
  * estimate deciding whether doing so is worth it, and the plumbing to build the tagged
  * [[Aggregate]] itself. Mixed into [[PushPartialAggregationThroughJoin]] (pushes below an
- * equi-join) and [[DeduplicateRightSideOfLeftSemiAntiJoin]] (dedups a semi/anti join's probe
+ * equi-join) and [[DeduplicateRightSideOfLeftSemiAntiJoin]] (dedups a semi/anti join's build
  * side).
  */
 trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
@@ -190,7 +190,7 @@ trait PartialAggregationSupport extends SQLConfHelper with PredicateHelper {
 
   /**
    * Wraps `plan` in a [[PartialAggregateHint]]-tagged aggregate grouped by its own output, if a
-   * CBO estimate says doing so would shrink it. Used both to dedup a semi/anti join's probe side
+   * CBO estimate says doing so would shrink it. Used both to dedup a semi/anti join's build side
    * and, per side, to push a distinct-only aggregate through a join of any type.
    */
   def tryPartialDeduplicate(plan: LogicalPlan): Option[Aggregate] = {
