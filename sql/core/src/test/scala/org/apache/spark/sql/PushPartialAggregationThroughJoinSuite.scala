@@ -293,7 +293,12 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               val error = intercept[SparkArithmeticException] {
                 df.collect()
               }
-              assert(error.toString contains "SparkArithmeticException")
+              ratio match {
+                case -1.0 | 0.1 =>
+                  assert(error.toString contains "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]")
+                case 0.32 | 1.0 =>
+                  assert(error.toString contains "[ARITHMETIC_OVERFLOW] Overflow in sum of decimals")
+              }
             } else {
               checkAnswer(
                 df,

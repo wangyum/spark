@@ -213,7 +213,7 @@ object AggUtils {
    * `Complete`-mode aggregation with no required child distribution, so it runs within each
    * partition without a shuffle.
    */
-  def planPartialAggregateWithoutDistinct(
+  def planPushedPartialAggregate(
       groupingExpressions: Seq[NamedExpression],
       aggregateExpressions: Seq[AggregateExpression],
       resultExpressions: Seq[NamedExpression],

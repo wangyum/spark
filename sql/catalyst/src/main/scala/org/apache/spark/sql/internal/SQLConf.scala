@@ -5537,7 +5537,7 @@ object SQLConf {
         "This rule should be applied after join reorder, and relies on cost-based statistics " +
         "(see 'spark.sql.cbo.enabled') to decide whether pushing down is worthwhile; without " +
         "collected statistics it is a no-op.")
-      .version("4.5.0")
+      .version("5.0.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
       .checkValue(_ <= 1.0, "The benefit ratio must be at most 1.0.")

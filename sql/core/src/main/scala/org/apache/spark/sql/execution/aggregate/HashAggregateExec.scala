@@ -165,9 +165,14 @@ case class HashAggregateExec(
    * may bypass partial aggregation at runtime and pass the remaining input rows through as
    * single-row partial buffers (see [[SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED]]). It only
    * applies to a pre-shuffle partial aggregation with grouping keys:
-   *   - `Partial` and `PartialMerge` modes only: the downstream `Final` aggregation merges the
-   *     passed-through single-row buffers. `Final`/`Complete` produce the result themselves and
-   *     have no such downstream. A `PartialMerge` member is the non-distinct aggregate of the
+   *   - `Partial`/`PartialMerge` modes, or a `Complete`-mode pushed partial aggregate (see
+   *     [[isPushedPartialAggregate]]): in the ordinary case, the downstream `Final` aggregation
+   *     merges the passed-through single-row buffers; an ordinary `Final`/`Complete` aggregation
+   *     produces the result itself and has no such downstream, so it is excluded. The exception is
+   *     a `Complete`-mode aggregate tagged [[PartialAggregateHint]]: it is not actually final, and
+   *     the join and re-aggregation that [[PushPartialAggregationThroughJoin]] or
+   *     [[DeduplicateRightSideOfLeftSemiAntiJoin]] built above it is its downstream merge. A
+   *     `PartialMerge` member is the non-distinct aggregate of the
    *     DISTINCT intermediate phase (`AggUtils.planAggregateWithOneDistinct`): its input row is
    *     already a partial buffer, so the pass-through applies the merge to an empty buffer, which
    *     leaves the incoming buffer unchanged, and the downstream `Final` re-merges it. A pure
@@ -217,10 +222,14 @@ case class HashAggregateExec(
    * Whether this aggregate's logical origin is a map-side-only partial aggregate hinted with
    * [[PartialAggregateHint]], i.e. one that a sibling rule has already proven safe to run without
    * a `Final` stage because something above re-aggregates its output by the same grouping key.
-   * Only reachable for a `Complete`-mode aggregate when `CombineAdjacentAggregation` collapsed a
-   * `Partial`+`Final` pair sharing that same logical origin; `logicalLink` survives both that
-   * collapse and AQE's query-stage materialization since it is a tree tag that
-   * `TreeNode.transformDown`/`copyTagsFrom` carries over whenever a rule replaces a node.
+   * Reachable when `SparkStrategies.Aggregation` plans such a hinted logical `Aggregate` directly
+   * into this `Complete`-mode node via `AggUtils.planPushedPartialAggregate`; `logicalLink`
+   * is attached to it right after, by the generic `setLogicalLink` call every strategized node goes
+   * through, not by any aggregation-specific rule. It also survives AQE's query-stage
+   * materialization since it is a tree tag that `TreeNode.transformDown`/`copyTagsFrom` carries
+   * over whenever a rule replaces a node. A `Complete`-mode aggregate produced by
+   * `CombineAdjacentAggregation` collapsing an ordinary `Partial`+`Final` pair is unaffected: its
+   * `logicalLink` points at the original, unhinted logical `Aggregate`, so this returns false.
    */
   private def isPushedPartialAggregate: Boolean = logicalLink.exists {
     case a: Aggregate => a.hint.contains(PartialAggregateHint)
@@ -1338,10 +1347,16 @@ case class HashAggregateExec(
         val keyString = truncatedString(groupingExpressions, "[", ", ", "]", maxFields)
         val functionString = truncatedString(allAggregateExpressions, "[", ", ", "]", maxFields)
         val outputString = truncatedString(output, "[", ", ", "]", maxFields)
+        // Marks a Complete-mode node whose output is not actually final (see
+        // isPushedPartialAggregate's doc), so EXPLAIN/the Spark UI distinguish it from an
+        // ordinary, fully-combined Complete-mode aggregate.
+        val pushedPartialString =
+          if (isPushedPartialAggregate) ", isPushedPartialAggregate=true" else ""
         if (verbose) {
-          s"HashAggregate(keys=$keyString, functions=$functionString, output=$outputString)"
+          s"HashAggregate(keys=$keyString, functions=$functionString, " +
+            s"output=$outputString$pushedPartialString)"
         } else {
-          s"HashAggregate(keys=$keyString, functions=$functionString)"
+          s"HashAggregate(keys=$keyString, functions=$functionString$pushedPartialString)"
         }
       case Some(fallbackStartsAt) =>
         s"HashAggregateWithControlledFallback $groupingExpressions " +
