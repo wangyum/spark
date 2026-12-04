@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.datasources.parquet;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.time.ZoneId;
 import java.util.Map;
 
@@ -157,6 +158,13 @@ public class VectorizedColumnReader {
       // This decompresses the page eagerly for some codecs, e.g. ZSTD.
       DictionaryPage dictionaryPage = pageReader.readDictionaryPage();
       if (dictionaryPage != null) {
+        // Detach onto a uniquely-owned heap copy: the direct-memory codec factory hands back
+        // pages backed by a single decompressor output buffer that later decompress() calls
+        // (for subsequent pages/columns sharing the same codec) overwrite, but parquet-mr's
+        // dictionary decoding keeps a live, lazily-read reference into that buffer without
+        // copying it. Without this copy, a dictionary value read after further pages have
+        // been decompressed would silently return stale/overwritten bytes.
+        dictionaryPage = dictionaryPage.copy();
         dict = dictionaryPage.getEncoding().initDictionary(descriptor, dictionaryPage);
       }
     } catch (IOException e) {
@@ -172,6 +180,12 @@ public class VectorizedColumnReader {
       // length of an entry, a NegativeArraySizeException for a negative size, and an
       // UnsupportedOperationException for an encoding that has no dictionary. An entry that
       // claims more bytes than the page has is not detected here (SPARK-60316).
+      throw new ParquetDecodingException(
+        "could not decode the dictionary for " + descriptor + ": " + e, e);
+    } catch (RuntimeException e) {
+      // The heap copy above forces eager decompression of the dictionary page, which can
+      // surface a native codec's own unchecked exception (e.g. zstd-jni's ZstdException) for a
+      // corrupted frame instead of one of the checked/specific types caught above.
       throw new ParquetDecodingException(
         "could not decode the dictionary for " + descriptor + ": " + e, e);
     }
@@ -370,6 +384,11 @@ public class VectorizedColumnReader {
     } catch (ParquetDecodingException e) {
       throw new ParquetDecodingException(
         "could not read the next page in col " + descriptor + ": " + e.getMessage(), e);
+    } catch (RuntimeException e) {
+      // Eager decompression can surface a native codec's own unchecked exception (e.g.
+      // zstd-jni's ZstdException) for a corrupted frame instead of a ParquetDecodingException.
+      throw new ParquetDecodingException(
+        "could not read the next page in col " + descriptor + ": " + e, e);
     }
     if (page == null) {
       return -1;
@@ -484,8 +503,7 @@ public class VectorizedColumnReader {
     this.defColumn = new VectorizedRleValuesReader(dlBitWidth);
 
     try {
-      BytesInput bytes = page.getBytes();
-      ByteBufferInputStream in = bytes.toInputStream();
+      ByteBufferInputStream in = toInputStream(page.getBytes());
 
       repColumn.initFromPage(pageValueCount, in);
       defColumn.initFromPage(pageValueCount, in);
@@ -505,14 +523,14 @@ public class VectorizedColumnReader {
     // do not read the length from the stream. v2 pages handle dividing the page bytes.
     int rlBitWidth = BytesUtils.getWidthFromMaxInt(descriptor.getMaxRepetitionLevel());
     repColumn = new VectorizedRleValuesReader(rlBitWidth, false);
-    repColumn.initFromPage(pageValueCount, page.getRepetitionLevels().toInputStream());
+    repColumn.initFromPage(pageValueCount, toInputStream(page.getRepetitionLevels()));
 
     int dlBitWidth = BytesUtils.getWidthFromMaxInt(descriptor.getMaxDefinitionLevel());
     defColumn = new VectorizedRleValuesReader(dlBitWidth, false);
-    defColumn.initFromPage(pageValueCount, page.getDefinitionLevels().toInputStream());
+    defColumn.initFromPage(pageValueCount, toInputStream(page.getDefinitionLevels()));
 
     try {
-      initDataReader(pageValueCount, page.getDataEncoding(), page.getData().toInputStream());
+      initDataReader(pageValueCount, page.getDataEncoding(), toInputStream(page.getData()));
       return pageValueCount;
     } catch (IOException e) {
       throw new IOException("could not read page " + page + " in col " + descriptor, e);
@@ -520,5 +538,21 @@ public class VectorizedColumnReader {
       throw new ParquetDecodingException(
         "could not read page " + page + " in col " + descriptor + ": " + e.getMessage(), e);
     }
+  }
+
+  /**
+   * Converts the page bytes to a {@link ByteBufferInputStream} backed by an on-heap buffer.
+   * Some value readers (e.g. {@link VectorizedByteStreamSplitValuesReader} across batch
+   * boundaries) and other low-level RLE/bit-packing decode paths have only been verified
+   * against array-backed buffers; the direct-memory codec factory used by
+   * {@link SpecificParquetRecordReaderBase#getCodecFactory} can hand back pages backed by
+   * direct ByteBuffers, so pages that are not array-backed are copied onto the heap once here.
+   */
+  private static ByteBufferInputStream toInputStream(BytesInput bytes) throws IOException {
+    ByteBufferInputStream in = bytes.toInputStream();
+    if (!in.slice(0).hasArray()) {
+      in = ByteBufferInputStream.wrap(ByteBuffer.wrap(bytes.toByteArray()));
+    }
+    return in;
   }
 }

@@ -2456,10 +2456,6 @@
         <scope>${parquet.deps.scope}</scope>
         <exclusions>
           <exclusion>
-            <groupId>commons-pool</groupId>
-            <artifactId>commons-pool</artifactId>
-          </exclusion>
-          <exclusion>
             <groupId>javax.annotation</groupId>
             <artifactId>javax.annotation-api</artifactId>
           </exclusion>

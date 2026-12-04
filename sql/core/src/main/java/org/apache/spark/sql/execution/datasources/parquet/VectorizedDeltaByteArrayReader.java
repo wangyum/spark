@@ -113,7 +113,6 @@ public class VectorizedDeltaByteArrayReader extends VectorizedReaderBase
       // because of PARQUET-246.
       int prefixLength = prefixLengthVector.getInt(currentRow);
       checkPrefixLength(prefixLength);
-      byte[] suffixArray = suffix.array();
       int suffixLength = suffix.limit() - suffix.position();
       int length = prefixLength + suffixLength;
 
@@ -121,9 +120,9 @@ public class VectorizedDeltaByteArrayReader extends VectorizedReaderBase
       WritableColumnVector arrayData = c.arrayData();
       int offset = arrayData.getElementsAppended();
       if (prefixLength != 0) {
-        arrayData.appendBytes(prefixLength, previous.array(), previous.position());
+        arrayData.appendBytes(prefixLength, previous, previous.position());
       }
-      arrayData.appendBytes(suffixLength, suffixArray, suffix.position());
+      arrayData.appendBytes(suffixLength, suffix, suffix.position());
       c.putArray(rowId + i, offset, length);
       previous = arrayData.getByteBuffer(offset, length);
       currentRow++;
@@ -203,16 +202,15 @@ public class VectorizedDeltaByteArrayReader extends VectorizedReaderBase
       ByteBuffer suffix = suffixReader.getBytes(currentRow);
       int prefixLength = prefixLengthVector.getInt(currentRow);
       checkPrefixLength(prefixLength);
-      byte[] suffixArray = suffix.array();
       int suffixLength = suffix.limit() - suffix.position();
       int length = prefixLength + suffixLength;
 
       WritableColumnVector arrayData = c1.arrayData();
       c1.reset();
       if (prefixLength != 0) {
-        arrayData.appendBytes(prefixLength, previous.array(), previous.position());
+        arrayData.appendBytes(prefixLength, previous, previous.position());
       }
-      arrayData.appendBytes(suffixLength, suffixArray, suffix.position());
+      arrayData.appendBytes(suffixLength, suffix, suffix.position());
       previous = arrayData.getByteBuffer(0, length);
       currentRow++;
 

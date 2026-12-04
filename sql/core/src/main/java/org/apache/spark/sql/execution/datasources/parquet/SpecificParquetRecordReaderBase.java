@@ -40,7 +40,9 @@ import org.apache.parquet.HadoopReadOptions;
 import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.VersionParser;
 import org.apache.parquet.VersionParser.ParsedVersion;
+import org.apache.parquet.bytes.DirectByteBufferAllocator;
 import org.apache.parquet.column.page.PageReadStore;
+import org.apache.parquet.compression.CompressionCodecFactory;
 import org.apache.parquet.hadoop.BadConfigurationException;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetInputFormat;
@@ -48,6 +50,7 @@ import org.apache.parquet.hadoop.api.InitContext;
 import org.apache.parquet.hadoop.api.ReadSupport;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.hadoop.util.ConfigurationUtil;
+import org.apache.parquet.hadoop.util.HadoopCodecs;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.parquet.io.SeekableInputStream;
 import org.apache.parquet.schema.MessageType;
@@ -118,6 +121,7 @@ public abstract class SpecificParquetRecordReaderBase<T> extends RecordReader<Vo
     readOptions = HadoopReadOptions
         .builder(configuration, file)
         .withRange(split.getStart(), split.getStart() + split.getLength())
+        .withCodecFactory(getCodecFactory(configuration))
         .build();
     if (inputFile.isDefined() && fileFooter.isDefined() && inputStream.isDefined()) {
       fileReader = new ParquetFileReader(
@@ -168,6 +172,22 @@ public abstract class SpecificParquetRecordReaderBase<T> extends RecordReader<Vo
   }
 
   /**
+   * Returns the codec factory used to decompress the pages of the files read by this reader.
+   * The factory is direct memory based (created via HadoopCodecs.newDirectFactory), so native
+   * decompressors (e.g. zstd) operate on direct ByteBuffers and never hold a JNI critical
+   * reference to a heap array. Holding such a reference would pin the G1 region containing the
+   * array for the duration of the decompression, which leads to "Evacuation Failure: Pinned"
+   * under heavy concurrent read load. The factory is released by
+   * {@link ParquetFileReader#close()}.
+   *
+   * @param configuration the Hadoop configuration of the task
+   * @return the codec factory used to decompress the pages of the read files
+   */
+  static CompressionCodecFactory getCodecFactory(Configuration configuration) {
+    return HadoopCodecs.newDirectFactory(configuration, new DirectByteBufferAllocator(), 0);
+  }
+
+  /**
    * Initializes the reader to read the file at `path` with `columns` projected. If columns is
    * null, all the columns are projected.
    *
@@ -189,6 +209,7 @@ public abstract class SpecificParquetRecordReaderBase<T> extends RecordReader<Vo
     readOptions = HadoopReadOptions
       .builder(configuration, file)
       .withRange(0, length)
+      .withCodecFactory(getCodecFactory(configuration))
       .build();
     fileReader = ParquetFileReader.open(
       HadoopInputFile.fromPath(file, configuration), readOptions);

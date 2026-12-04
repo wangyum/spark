@@ -193,10 +193,7 @@ public interface VectorizedValuesReader {
 
     static void writeArrayByteBuffer(WritableColumnVector c, int rowId, ByteBuffer val,
         int length) {
-      c.putByteArray(rowId,
-          val.array(),
-          val.arrayOffset() + val.position(),
-          length);
+      c.putByteArray(rowId, val, val.position(), length);
     }
 
     static void skipWrite(WritableColumnVector c, int rowId, ByteBuffer val, int length) { }

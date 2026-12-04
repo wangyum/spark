@@ -474,7 +474,7 @@ public abstract class WritableColumnVector extends ColumnVector {
     return result;
   }
 
-  final int appendBytes(int length, ByteBuffer src, int srcPosition) {
+  public final int appendBytes(int length, ByteBuffer src, int srcPosition) {
     reserve(elementsAppended + length);
     int result = elementsAppended;
     putBytes(elementsAppended, length, src, srcPosition);
