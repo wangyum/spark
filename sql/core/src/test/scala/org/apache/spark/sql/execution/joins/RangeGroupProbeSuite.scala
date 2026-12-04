@@ -226,11 +226,11 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
       val consumer = neverSpillConsumer(tc.taskMemoryManager())
       val handle = RangeGroupProbe.build(array, pointInRangeSpec(threshold = 2), consumer)
       assert(handle != null)
-      assert(handle.relation.estimatedSize > 0)
-      assert(handle.allocatedBytes == handle.relation.estimatedSize,
+      assert(handle.relation.indexEstimatedSize > 0)
+      assert(handle.allocatedBytes == handle.relation.indexEstimatedSize,
         "the TaskMemoryManager allocation must be trued up to exactly the relation's real " +
-          "footprint, releasing peakBuildBytes's transient-staging margin back once build() " +
-          "measures it")
+          "zero-copy structural footprint, releasing peakBuildBytes's transient-staging " +
+          "margin back once build() measures it")
 
       // Probe [25, 55]: should match points 30, 40, 50 (3 matches)
       val candidates = handle.candidates(InternalRow(1L, 25L, 55L)).toSeq
@@ -431,7 +431,7 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
       val probeConsumer = neverSpillConsumer(tc.taskMemoryManager())
       val probeHandle = RangeGroupProbe.build(array, spec, probeConsumer)
       assert(probeHandle != null)
-      val actualBytes = probeHandle.relation.estimatedSize
+      val actualBytes = probeHandle.relation.indexEstimatedSize
       RangeGroupProbe.release(probeHandle, probeConsumer)
 
       // Rebuild with maxBytes capped just below the real footprint: even with plenty of
@@ -705,7 +705,7 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
   }
 
   test("Session.spill() declines to release while a candidate iterator is " +
-    "still in-flight, and executes pending spill once probe completes") {
+    "still in-flight, and executes pending spill once the probe is finished") {
     withRowArray(inMemoryRows = 1000, totalRows = 10) { (array, tc) =>
       val session = RangeGroupProbe.Session(pointInRangeSpec(threshold = 2))
       probeThroughGate(session, array)
@@ -724,9 +724,15 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
       assert(session.currentRelationOrNull != null,
         "the index must survive a spill request while its candidate iterator is in-flight")
 
+      // Draining to exhaustion alone no longer ends the probe: the caller (as every real one
+      // does once it's done reading, e.g. OneSideOuterIterator.advanceStream before moving to
+      // the next row) must call finishProbe() itself for a pending spill to be reclaimed.
       while (candidates.hasNext) candidates.next()
+      assert(session.currentRelationOrNull != null,
+        "draining the iterator alone must not finish the probe or trigger the pending spill")
+      session.finishProbe()
       assert(session.currentRelationOrNull == null,
-        "once the in-flight iterator completes, pending spill must be executed")
+        "once finishProbe() is called, pending spill must be executed")
     }
   }
 
@@ -749,16 +755,15 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
     }
   }
 
-  test("Session.finishProbe is a harmless no-op once the wrapped iterator already " +
-    "self-cleared on an empty probe") {
+  test("Session.finishProbe is a harmless no-op for a probe that found no candidates") {
     withRowArray(inMemoryRows = 1000, totalRows = 10) { (array, tc) =>
       val session = RangeGroupProbe.Session(pointInRangeSpec(threshold = 2))
       probeThroughGate(session, array)
       assert(session.currentRelationOrNull != null, "the group must be indexed by now")
 
-      // A streamed row whose window matches no buffered point (routine for LeftSemi): codegen's
-      // own `while (it.hasNext())` loop condition already drains and self-clears the wrapped
-      // iterator before finishProbe() runs, so finishProbe() must still be safe to call.
+      // A streamed row whose window matches no buffered point (routine for LeftSemi): the
+      // candidate iterator is immediately exhausted, but the probe itself is still marked
+      // in-flight until the caller calls finishProbe(), which must be safe to call here too.
       val candidates = session.candidates(array, InternalRow(1L, 1000L, 1001L))
       assert(!candidates.hasNext)
       session.finishProbe()
@@ -896,7 +901,7 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
 
       // A group transition abandons the outstanding iterator instead of draining it. If
       // resetGroup didn't also clear pendingSpill, the stale flag would survive into the next
-      // group and evict its brand-new index on the very first probe (see wrapOutstanding).
+      // group and evict its brand-new index on the very first probe.
       session.resetGroup()
       assert(session.currentRelationOrNull == null, "resetGroup must release the index")
 
@@ -920,9 +925,12 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
       assert(candidates1.hasNext)
       candidates1.next()
 
-      // Row 2 probes and drains to completion:
+      // Row 2's probe implicitly finishes row 1's abandoned one first (beginProbe finishes a
+      // still-in-flight probe before starting a new one), then drains to completion and the
+      // caller finishes it explicitly, as every real caller does once it's done reading.
       val candidates2 = session.candidates(array, InternalRow(1L, 25L, 55L))
       while (candidates2.hasNext) candidates2.next()
+      session.finishProbe()
 
       // A spill now must succeed because row 1's abandoned iterator does not leak:
       val otherConsumer = neverSpillConsumer(tc.taskMemoryManager())

@@ -1321,13 +1321,17 @@ object SQLConf {
         "range index budgeted via TaskMemoryManager, probing that index per streamed row " +
         "instead of linearly rescanning the group. The index is built only once a group has " +
         "also been probed often enough to amortize its one-time build cost; groups below " +
-        "that keep the linear scan at parity with the feature disabled. Supported on both " +
-        "interpreted and whole-stage codegen paths. Unlike the broadcast range join " +
+        "that keep the linear scan at parity with the feature disabled. A range key whose " +
+        "evaluation could throw (e.g. a division or an unsafe cast) is never indexed, so " +
+        "this cannot make a query fail that would otherwise succeed via the join " +
+        "condition's own short-circuit evaluation. Supported on both interpreted and " +
+        "whole-stage codegen paths. Unlike the broadcast range join " +
         "(spark.sql.join.broadcastRangeJoin.enabled), this does not change the chosen join " +
-        "strategy or its planning-time cost estimate, and the full join condition is always " +
-        "re-evaluated on every candidate the index returns, so an incorrect index can only " +
-        "produce extra candidates to filter, never drop a match; it is therefore enabled by " +
-        "default. Set to -1 to disable range indexing entirely.")
+        "strategy or its planning-time cost estimate. The index is only ever consulted to " +
+        "narrow candidates, which the original join condition re-filters, so a defect in " +
+        "the index's implementation can at most return extra candidates to filter, not " +
+        "silently drop a real match; it is therefore enabled by default. Set to -1 to " +
+        "disable range indexing entirely.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf

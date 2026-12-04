@@ -298,7 +298,7 @@ case class BroadcastRangeJoinExec(
     val boundStreamedKeys = BindReferences.bindReferences(streamedKeys, streamed.output)
     val keys = RangeIndexProbeCodegen.genProbeKeys(ctx, input, boundStreamedKeys, usesLongKeys)
     val candidateExpr = RangeIndexProbeCodegen.genCandidateExpr(
-      ctx, relationTerm, probeKind, usesLongKeys, keys)
+      relationTerm, probeKind, usesLongKeys, keys)
     val matches = ctx.freshName("matches")
     val iterCls = classOf[Iterator[InternalRow]].getName
     val iteratorCode = s"$iterCls $matches = $candidateExpr;"

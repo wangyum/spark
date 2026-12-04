@@ -103,16 +103,16 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
             s"expected no group to be range-indexed when exercising the fallback path:\n$plan")
         }
         if (expectNeverAttempted) {
-          // nodeName's "(rangeIndex=true)" suffix reflects plan-time recognition
-          // (rangeProbeSpec.isDefined), independent of the runtime metrics checked below. Without
-          // this, the same zero/zero metric reading would also be produced by a regression where
-          // the range condition is no longer recognized at all (rangeProbeSpec = None, no
-          // Session ever created) -- a silent, untested loss of the feature for this join shape,
-          // not the intended deferred-build behavior.
-          assert(smj.forall(_.nodeName.contains("(rangeIndex=true)")),
-            s"expected the range condition to still be recognized (rangeIndex=true in " +
-              s"nodeName), so a zero/zero metric reading reflects deferred build, not a " +
-              s"regression that stopped recognizing the range condition entirely:\n$plan")
+          // isRangeIndexEnabled reflects plan-time recognition (rangeProbeSpec.isDefined),
+          // independent of the runtime metrics checked below. Without this, the same zero/zero
+          // metric reading would also be produced by a regression where the range condition is
+          // no longer recognized at all (rangeProbeSpec = None, no Session ever created) -- a
+          // silent, untested loss of the feature for this join shape, not the intended
+          // deferred-build behavior.
+          assert(smj.forall(_.isRangeIndexEnabled),
+            s"expected the range condition to still be recognized, so a zero/zero metric " +
+              s"reading reflects deferred build, not a regression that stopped recognizing " +
+              s"the range condition entirely:\n$plan")
           assert(smj.map(_.metrics("numRangeIndexedGroups").value).sum == 0 &&
             smj.map(_.metrics("numRangeIndexFallbackGroups").value).sum == 0,
             s"expected every eligible group to be probed exactly once and never attempt a " +
@@ -293,12 +293,45 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
         val smj = collectSortMergeJoin(plan)
         assert(smj.nonEmpty, plan)
         checkAnswer(df, baseline)
-        assert(smj.forall(j => !j.nodeName.contains("(rangeIndex=true)")),
+        assert(smj.forall(j => !j.isRangeIndexEnabled),
           s"a range key overlapping an equi key must never be recognized " +
             s"(RangeGroupProbe.createSpec returns None for it):\n$plan")
         assert(smj.forall(j => !j.metrics.contains("numRangeIndexedGroups") &&
           !j.metrics.contains("numRangeIndexFallbackGroups")),
           s"an overlapping range/equi key must never register range-index metrics:\n$plan")
+      }
+    }
+  }
+
+  test("sort merge join never recognizes a range key that could throw, under ANSI mode") {
+    // `event_pt % denom` can throw DIVIDE_BY_ZERO under ANSI mode when `denom` is 0; the
+    // surrounding `denom != 0 AND ...` is only safe because the join condition's AND
+    // short-circuits before ever evaluating it for a zero-denominator row.
+    // RangeGroupProbe.createSpec must reject this range key
+    // (ExprUtils.canEvaluateUnconditionally) so the index probe -- which runs ahead of that
+    // short-circuit -- can never throw where the plain condition wouldn't.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val events = spark.range(equiKeyBuckets.toLong * probesPerGroup).selectExpr(
+        s"id % $equiKeyBuckets as e_id",
+        s"((id div $equiKeyBuckets) % $probesPerGroup) * $rangeSpanWidth + " +
+          s"${rangeSpanWidth / 2} as event_pt",
+        s"(id div $equiKeyBuckets) % 7 as denom")
+      val spans = largeGroupSpans()
+      val expr = events("event_pt") % events("denom")
+      val cond = events("e_id") === spans("s_id") && events("denom") =!= 0 &&
+        expr >= spans("lo") && expr <= spans("hi")
+      def joined: DataFrame = events.hint("merge").join(spans.hint("merge"), cond)
+      for (codegen <- Seq(true, false)) {
+        withSQLConf(smjConfigs :+
+          (SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString): _*) {
+          val df = joined
+          val plan = df.queryExecution.executedPlan
+          val smj = collectSortMergeJoin(plan)
+          assert(smj.nonEmpty, plan)
+          df.collect() // must not throw: AND still short-circuits around denom = 0 rows
+          assert(smj.forall(j => !j.isRangeIndexEnabled),
+            s"a range key that could throw must never be recognized:\n$plan")
+        }
       }
     }
   }
@@ -389,14 +422,12 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
     assertDirectIndexProbe(joined, classOf[LongIntervalIndex])
   }
 
-  test("sort merge point-in-range left outer join calls finishProbe on the streamed-only " +
+  test("sort merge point-in-range left outer join probes only after the streamed-only " +
     "guard's early continue") {
     // When the condition also has a streamed-only conjunct and splitStreamedSideJoinCondition
-    // hoists it, createIterator's onProbe/wrapOutstanding already ran before the guard is
-    // checked, so a row the guard rejects must still call finishProbe() before its "continue;"
-    // - otherwise the wrapped candidate iterator stays marked in-flight for the rest of the
-    // group, the same bug class fixed for LeftSemi above, just reached through the guard path
-    // instead of the match loop.
+    // hoists it, the guard is checked before createIterator ever calls beginProbe(), so a row
+    // the guard rejects never starts a probe at all - there's nothing to finish, unlike the
+    // match-loop early-exit case covered below.
     val events = largeGroupEvents()
     val spans = largeGroupSpans()
     // `e_id > 5` references only the streamed (left) side and is a total comparison (safe to
@@ -410,8 +441,14 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
       SQLConf.SPLIT_STREAMED_SIDE_JOIN_CONDITION.key -> "true" :+
       SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true": _*) {
       val code = generatedCode(joined)
-      assert(""".finishProbe\(\);\s*\n\s*continue;""".r.findFirstIn(code).isDefined,
-        s"expected finishProbe() immediately before the streamed-only guard's continue;:\n$code")
+      assert(!""".finishProbe\(\);\s*\n\s*continue;""".r.findFirstIn(code).isDefined,
+        s"the guard's continue; must not need a finishProbe() call: no probe has started yet " +
+          s"for a row the guard rejects:\n$code")
+      val continueIdx = code.indexOf("continue;")
+      val beginProbeIdx = code.indexOf(".beginProbe(")
+      assert(continueIdx >= 0 && beginProbeIdx >= 0 && continueIdx < beginProbeIdx,
+        s"expected the guard's continue; to appear before beginProbe() is ever called " +
+          s"for a row:\n$code")
     }
   }
 
@@ -487,7 +524,7 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
         val smj = collectSortMergeJoin(plan)
         assert(smj.nonEmpty, plan)
         checkAnswer(df, baseline)
-        assert(smj.forall(j => !j.nodeName.contains("(rangeIndex=true)")),
+        assert(smj.forall(j => !j.isRangeIndexEnabled),
           s"FullOuter must never recognize a range condition " +
             s"(RangeGroupProbe.createSpec returns None for it):\n$plan")
         assert(smj.forall(j => !j.metrics.contains("numRangeIndexedGroups") &&
@@ -649,27 +686,27 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
     assertDirectIndexProbe(joined, classOf[PointIndex])
   }
 
-  test("sort merge join nodeName reports rangeIndex=true and stacks after skew=true") {
+  test("sort merge join nodeName never reports rangeIndex, isRangeIndexEnabled does") {
     val events = largeGroupEvents()
     val spans = largeGroupSpans()
     val cond = pointCond(events, spans)
     withSQLConf(smjConfigs: _*) {
       val joined = events.hint("merge").join(spans.hint("merge"), cond)
       val smj = collectSortMergeJoin(joined.queryExecution.executedPlan).head
-      assert(smj.nodeName.contains("(rangeIndex=true)"),
-        s"expected nodeName to report rangeIndex=true when the index is engaged: ${smj.nodeName}")
+      assert(smj.isRangeIndexEnabled,
+        "expected the range condition to be recognized at plan time")
+      assert(!smj.nodeName.contains("rangeIndex"),
+        s"nodeName must not reflect range-index recognition: ${smj.nodeName}")
 
+      // isSkewJoin's own `(skew=true)` nodeName suffix (ShuffledJoin.nodeName) is unaffected.
       val skewed = smj.copy(isSkewJoin = true)
-      assert(skewed.nodeName.contains("(skew=true)") &&
-        skewed.nodeName.contains("(rangeIndex=true)"))
-      assert(skewed.nodeName.indexOf("(skew=true)") < skewed.nodeName.indexOf("(rangeIndex=true)"),
-        s"expected (skew=true) to precede (rangeIndex=true): ${skewed.nodeName}")
+      assert(skewed.nodeName.contains("(skew=true)") && !skewed.nodeName.contains("rangeIndex"))
     }
     withSQLConf(smjConfigs :+ SQLConf.SORT_MERGE_JOIN_RANGE_INDEX_THRESHOLD.key -> "-1": _*) {
       val joined = events.hint("merge").join(spans.hint("merge"), cond)
       val smj = collectSortMergeJoin(joined.queryExecution.executedPlan).head
-      assert(!smj.nodeName.contains("(rangeIndex=true)"),
-        s"expected no rangeIndex suffix when the feature is disabled: ${smj.nodeName}")
+      assert(!smj.isRangeIndexEnabled,
+        "expected the range condition not to be recognized when the feature is disabled")
       assert(!smj.metrics.contains("numRangeIndexedGroups") &&
         !smj.metrics.contains("numRangeIndexFallbackGroups"),
         s"expected no rangeIndex metrics when the feature is disabled: ${smj.metrics.keys}")

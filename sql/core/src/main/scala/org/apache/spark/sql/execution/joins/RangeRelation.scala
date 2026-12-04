@@ -50,6 +50,53 @@ import org.apache.spark.util.collection.unsafe.sort.PrefixComparators.DoublePref
  */
 private[execution] sealed trait RangeRelation extends KnownSizeEstimation with Serializable {
   def keyType: DataType
+
+  /**
+   * The index's own structural footprint (keys and row-reference arrays), assuming rows are
+   * referenced zero-copy rather than duplicated. Unlike `estimatedSize` - a `KnownSizeEstimation`
+   * override consulted by `BroadcastExchangeExec`, which always measures a relation built with
+   * `copyRows = true` and so must include row payload bytes - this is for
+   * `RangeGroupProbe.build`'s local, never-broadcast, always-zero-copy index, which owns no row
+   * payload at all: only the structural arrays this measures.
+   */
+  private[joins] def indexEstimatedSize: Long
+}
+
+private[joins] object RangeRelation {
+
+  /**
+   * Builds the concrete `RangeRelation` for `indexKind`/`buildKeys`' data types, picking the
+   * long-specialized index when every build key maps to one order-preserving long. The single
+   * dispatch point for both the broadcast path (`RangeRelationBroadcastMode.transform`) and
+   * sort-merge join's local, non-broadcast per-group index (`RangeGroupProbe.build`), mirroring
+   * `HashedRelation.apply`/`HashedRelationBroadcastMode.transform`.
+   */
+  def apply(
+      rows: Iterator[InternalRow],
+      buildKeys: Seq[Expression],
+      indexKind: RangeIndexKind,
+      sizeHint: Option[Long],
+      copyRows: Boolean = true): RangeRelation = {
+    val longKeys = RangeIndex.canMapKeysToLong(buildKeys)
+    indexKind match {
+      case IntervalIndexKind =>
+        require(buildKeys.nonEmpty && buildKeys.length <= 2,
+          "An interval index expects (low, high), or one point used as both ends.")
+        if (longKeys) {
+          LongIntervalIndex(rows, buildKeys, buildKeys.head.dataType, sizeHint, copyRows)
+        } else {
+          IntervalIndex(rows, buildKeys, buildKeys.head.dataType, sizeHint, copyRows)
+        }
+
+      case PointIndexKind =>
+        require(buildKeys.length == 1, "A point index expects one build key.")
+        if (longKeys) {
+          LongPointIndex(rows, buildKeys, buildKeys.head.dataType, sizeHint, copyRows)
+        } else {
+          PointIndex(rows, buildKeys, buildKeys.head.dataType, sizeHint, copyRows)
+        }
+    }
+  }
 }
 
 /**
@@ -274,12 +321,11 @@ private[joins] class IntervalIndex private (
     private[this] var lows: Array[Any],
     private[this] var highs: Array[Any],
     private[this] var maxHighIdx: Array[Int],
-    private[this] var rows: Array[InternalRow],
-    private[this] var copyRows: Boolean = true)
+    private[this] var rows: Array[InternalRow])
   extends BoxedKeyOrdering with Externalizable with KryoSerializable {
 
   // Needed for Java/Kryo deserialization; see readExternal/read below.
-  def this() = this(null, null, null, null, null, true)
+  def this() = this(null, null, null, null, null)
 
   def keyType: DataType = _keyType
 
@@ -296,19 +342,18 @@ private[joins] class IntervalIndex private (
    * Measured over the retained arrays, not the index object: SizeEstimator
    * would consult `estimatedSize` for a KnownSizeEstimation and recurse.
    * Its identity tracking charges a key shared by `lows` and `highs`, or
-   * aliased across indexes, exactly once.
-   *
-   * When `copyRows = false` (zero-copy indexing), row payloads are referenced
-   * directly from the caller without duplication; only the structural arrays
-   * and the row reference array container are counted.
+   * aliased across indexes, exactly once. Always measures a `copyRows = true`
+   * build (row payloads included): the only caller is `BroadcastExchangeExec`,
+   * via a relation `RangeRelationBroadcastMode` always builds with `copyRows =
+   * true`. See `indexEstimatedSize` for the zero-copy structural-only measure.
    */
-  override def estimatedSize: Long = {
-    if (copyRows) {
-      SizeEstimator.estimate(Array[AnyRef](lows, highs, maxHighIdx, rows))
-    } else {
-      SizeEstimator.estimate(Array[AnyRef](lows, highs, maxHighIdx)) + (16L + 8L * rows.length)
-    }
-  }
+  override def estimatedSize: Long =
+    SizeEstimator.estimate(Array[AnyRef](lows, highs, maxHighIdx, rows))
+
+  // Row payloads are referenced directly from the caller without duplication under zero-copy
+  // indexing, so only the structural arrays and the row reference array container are counted.
+  private[joins] override def indexEstimatedSize: Long =
+    SizeEstimator.estimate(Array[AnyRef](lows, highs, maxHighIdx)) + (16L + 8L * rows.length)
 
   def overlapping(low: Any, high: Any): Iterator[InternalRow] = {
     if (lows.isEmpty || low == null || high == null) return Iterator.empty
@@ -496,14 +541,13 @@ private[joins] object IntervalIndex {
       }
     }
 
-    sortAndBuild(keyType, ordering, buffer.toArray, copyRows)
+    sortAndBuild(keyType, ordering, buffer.toArray)
   }
 
   private def sortAndBuild(
       keyType: DataType,
       ordering: Ordering[Any],
-      valid: Array[(Any, Any, InternalRow)],
-      copyRows: Boolean): IntervalIndex = {
+      valid: Array[(Any, Any, InternalRow)]): IntervalIndex = {
     java.util.Arrays.sort(valid, Ordering.by[(Any, Any, InternalRow), Any](_._1)(ordering))
     val length = valid.length
     val lows = new Array[Any](length)
@@ -535,7 +579,7 @@ private[joins] object IntervalIndex {
     }
 
     fillMaxHigh(0, length)
-    new IntervalIndex(keyType, lows, highs, maxHighIdx, rows, copyRows)
+    new IntervalIndex(keyType, lows, highs, maxHighIdx, rows)
   }
 }
 
@@ -616,24 +660,22 @@ private[joins] class OverlapIterator(
 private[joins] class PointIndex private (
     private[this] var _keyType: DataType,
     private[this] var keys: Array[Any],
-    private[this] var rows: Array[InternalRow],
-    private[this] var copyRows: Boolean = true)
+    private[this] var rows: Array[InternalRow])
   extends BoxedKeyOrdering with Externalizable with KryoSerializable {
 
   // Needed for Java/Kryo deserialization; see readExternal/read below.
-  def this() = this(null, null, null, true)
+  def this() = this(null, null, null)
 
   def keyType: DataType = _keyType
 
   private[this] def length: Int = keys.length
 
-  override def estimatedSize: Long = {
-    if (copyRows) {
-      SizeEstimator.estimate(Array[AnyRef](keys, rows))
-    } else {
-      SizeEstimator.estimate(keys) + (16L + 8L * rows.length)
-    }
-  }
+  // Always measures a `copyRows = true` build (row payloads included): see
+  // `IntervalIndex.estimatedSize`'s doc for why that's the only caller.
+  override def estimatedSize: Long = SizeEstimator.estimate(Array[AnyRef](keys, rows))
+
+  private[joins] override def indexEstimatedSize: Long =
+    SizeEstimator.estimate(keys) + (16L + 8L * rows.length)
 
   /**
    * Points whose key is below `value`, or at it when `strict` is false. For a
@@ -741,14 +783,13 @@ private[joins] object PointIndex {
       }
     }
 
-    sortAndBuild(keyType, ordering, buffer.toArray, copyRows)
+    sortAndBuild(keyType, ordering, buffer.toArray)
   }
 
   private def sortAndBuild(
       keyType: DataType,
       ordering: Ordering[Any],
-      valid: Array[(Any, InternalRow)],
-      copyRows: Boolean): PointIndex = {
+      valid: Array[(Any, InternalRow)]): PointIndex = {
     java.util.Arrays.sort(valid, Ordering.by[(Any, InternalRow), Any](_._1)(ordering))
     val length = valid.length
     val keys = new Array[Any](length)
@@ -759,7 +800,7 @@ private[joins] object PointIndex {
       rows(i) = valid(i)._2
       i += 1
     }
-    new PointIndex(keyType, keys, rows, copyRows)
+    new PointIndex(keyType, keys, rows)
   }
 }
 
@@ -793,12 +834,11 @@ private[joins] class LongIntervalIndex private (
     private[this] var lows: Array[Long],
     private[this] var highs: Array[Long],
     private[this] var maxHighs: Array[Long],
-    private[this] var rows: Array[InternalRow],
-    private[this] var copyRows: Boolean = true)
+    private[this] var rows: Array[InternalRow])
   extends LongKeyConversion with Externalizable with KryoSerializable {
 
   // Needed for Java/Kryo deserialization; see readExternal/read below.
-  def this() = this(null, null, null, null, null, true)
+  def this() = this(null, null, null, null, null)
 
   def keyType: DataType = _keyType
 
@@ -811,14 +851,16 @@ private[joins] class LongIntervalIndex private (
   private[this] var coreLow: Long = LongIntervalIndex.coreLow(lows)
   private[this] var coreHigh: Long = LongIntervalIndex.coreHigh(highs)
 
-  override def estimatedSize: Long = {
-    if (copyRows) {
-      SizeEstimator.estimate(Array[AnyRef](lows, highs, maxHighs, rows))
-    } else {
-      SizeEstimator.estimate(lows) + SizeEstimator.estimate(highs) +
-        SizeEstimator.estimate(maxHighs) + (16L + 8L * rows.length)
-    }
-  }
+  // Always measures a `copyRows = true` build (row payloads included): see
+  // `IntervalIndex.estimatedSize`'s doc for why that's the only caller.
+  override def estimatedSize: Long =
+    SizeEstimator.estimate(Array[AnyRef](lows, highs, maxHighs, rows))
+
+  // Every bound is a primitive long, so the structural footprint is a fixed per-row
+  // constant (`RangeGroupProbe.Spec.keyOverhead`'s 24 bytes for lows/highs/maxHighs, plus
+  // the row-reference array's 8 bytes/row) computed directly instead of walking the three
+  // backing arrays through `SizeEstimator`'s reflection-based estimate.
+  private[joins] override def indexEstimatedSize: Long = 64L + 32L * rows.length
 
   def overlapping(low: Long, high: Long): Iterator[InternalRow] = {
     if (lows.isEmpty) return Iterator.empty
@@ -1035,7 +1077,7 @@ private[joins] object LongIntervalIndex {
     }
 
     fillMaxHigh(0, length)
-    new LongIntervalIndex(keyType, lows, highs, maxHighs, rowArr, copyRows)
+    new LongIntervalIndex(keyType, lows, highs, maxHighs, rowArr)
   }
 }
 
@@ -1111,24 +1153,25 @@ private[joins] class LongOverlapIterator(
 private[joins] class LongPointIndex private (
     private[this] var _keyType: DataType,
     private[this] var keys: Array[Long],
-    private[this] var rows: Array[InternalRow],
-    private[this] var copyRows: Boolean = true)
+    private[this] var rows: Array[InternalRow])
   extends LongKeyConversion with Externalizable with KryoSerializable {
 
   // Needed for Java/Kryo deserialization; see readExternal/read below.
-  def this() = this(null, null, null, true)
+  def this() = this(null, null, null)
 
   def keyType: DataType = _keyType
 
   private[this] def length: Int = keys.length
 
-  override def estimatedSize: Long = {
-    if (copyRows) {
-      SizeEstimator.estimate(Array[AnyRef](keys, rows))
-    } else {
-      SizeEstimator.estimate(keys) + (16L + 8L * rows.length)
-    }
-  }
+  // Always measures a `copyRows = true` build (row payloads included): see
+  // `IntervalIndex.estimatedSize`'s doc for why that's the only caller.
+  override def estimatedSize: Long = SizeEstimator.estimate(Array[AnyRef](keys, rows))
+
+  // The single key is a primitive long, so the structural footprint is a fixed per-row
+  // constant (8 bytes for the key, plus the row-reference array's 8 bytes/row) computed
+  // directly instead of walking the backing array through `SizeEstimator`'s reflection-based
+  // estimate.
+  private[joins] override def indexEstimatedSize: Long = 32L + 16L * rows.length
 
   /**
    * Points whose key is below `value`, or at it when `strict` is false. For a
@@ -1259,7 +1302,7 @@ private[joins] object LongPointIndex {
       rowArr(i) = staged(i).row
       i += 1
     }
-    new LongPointIndex(keyType, keys, rowArr, copyRows)
+    new LongPointIndex(keyType, keys, rowArr)
   }
 }
 
@@ -1338,27 +1381,8 @@ private[execution] case class RangeRelationBroadcastMode private (
   def transform(
       rows: Iterator[InternalRow],
       sizeHint: Option[Long],
-      copyRows: Boolean): RangeRelation = {
-    val longKeys = RangeIndex.canMapKeysToLong(buildKeys)
-    indexKind match {
-      case IntervalIndexKind =>
-        require(buildKeys.nonEmpty && buildKeys.length <= 2,
-          "An interval index expects (low, high), or one point used as both ends.")
-        if (longKeys) {
-          LongIntervalIndex(rows, buildKeys, buildKeys.head.dataType, sizeHint, copyRows)
-        } else {
-          IntervalIndex(rows, buildKeys, buildKeys.head.dataType, sizeHint, copyRows)
-        }
-
-      case PointIndexKind =>
-        require(buildKeys.length == 1, "A point index expects one build key.")
-        if (longKeys) {
-          LongPointIndex(rows, buildKeys, buildKeys.head.dataType, sizeHint, copyRows)
-        } else {
-          PointIndex(rows, buildKeys, buildKeys.head.dataType, sizeHint, copyRows)
-        }
-    }
-  }
+      copyRows: Boolean): RangeRelation =
+    RangeRelation(rows, buildKeys, indexKind, sizeHint, copyRows)
 
   override lazy val canonicalized: RangeRelationBroadcastMode =
     RangeRelationBroadcastMode(buildKeys.map(_.canonicalized), indexKind)
@@ -1531,7 +1555,6 @@ private[joins] object RangeIndexProbeCodegen {
    * so there is nothing here that could disagree with `probeKind`.
    */
   def genCandidateExpr(
-      ctx: CodegenContext,
       relationTerm: String,
       probeKind: RangeProbeKind,
       usesLongKeys: Boolean,

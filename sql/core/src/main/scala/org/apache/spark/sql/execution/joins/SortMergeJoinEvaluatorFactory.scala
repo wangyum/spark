@@ -21,7 +21,7 @@ import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, JoinedRow, Predicate, Projection, RowOrdering, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray, RowIterator, SparkPlan}
+import org.apache.spark.sql.execution.{RowIterator, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 
 class SortMergeJoinEvaluatorFactory(
@@ -125,7 +125,6 @@ class SortMergeJoinEvaluatorFactory(
         case _: InnerLike =>
           new RowIterator {
             private[this] var currentLeftRow: InternalRow = _
-            private[this] var currentRightMatches: ExternalAppendOnlyUnsafeRowArray = _
             private[this] var rightMatchesIterator: Iterator[InternalRow] = null
             private[this] val smjScanner = createScanner(
               createLeftKeyGenerator(),
@@ -135,7 +134,6 @@ class SortMergeJoinEvaluatorFactory(
             private[this] val joinRow = new JoinedRow
 
             if (smjScanner.findNextInnerJoinRows()) {
-              currentRightMatches = smjScanner.getBufferedMatches
               currentLeftRow = smjScanner.getStreamedRow
               rightMatchesIterator = smjScanner.candidatesFor(smjScanner.getStreamedRow)
             }
@@ -143,12 +141,14 @@ class SortMergeJoinEvaluatorFactory(
             override def advanceNext(): Boolean = {
               while (rightMatchesIterator != null) {
                 if (!rightMatchesIterator.hasNext) {
+                  // The current streamed row's candidates are exhausted; mark its probe
+                  // finished before moving on, whether that means a new row's candidates or
+                  // the end of the stream.
+                  smjScanner.finishProbe()
                   if (smjScanner.findNextInnerJoinRows()) {
-                    currentRightMatches = smjScanner.getBufferedMatches
                     currentLeftRow = smjScanner.getStreamedRow
                     rightMatchesIterator = smjScanner.candidatesFor(currentLeftRow)
                   } else {
-                    currentRightMatches = null
                     currentLeftRow = null
                     rightMatchesIterator = null
                     return false

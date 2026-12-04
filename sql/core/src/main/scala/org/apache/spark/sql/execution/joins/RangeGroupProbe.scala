@@ -26,7 +26,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{NUM_BYTES, NUM_ROWS, THRESHOLD}
 import org.apache.spark.memory.{MemoryConsumer, MemoryMode}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, BindReferences, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, BindReferences,
+  Expression, ExprUtils}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.planning.ExtractRangeJoinKeys
 import org.apache.spark.sql.catalyst.plans._
@@ -65,7 +66,14 @@ private[joins] object RangeGroupProbe extends Logging {
           ExtractRangeJoinKeys.fromJoinCondition(cond, leftOutput, rightOutput).flatMap {
             case (leftRange, rightRange, kind) =>
               val equiRefs = AttributeSet(equiLeftKeys ++ equiRightKeys)
-              if (AttributeSet(leftRange ++ rightRange).intersect(equiRefs).nonEmpty) {
+              val rangeAttrs = leftRange ++ rightRange
+              // A range key shared with an equi-key is already covered by the sort-merge
+              // comparison. A range key that may throw (e.g. a division or an unsafe cast)
+              // must stay behind the join condition's own short-circuit evaluation instead
+              // of being evaluated unconditionally by the index probe, which runs ahead of
+              // that short-circuit.
+              if (AttributeSet(rangeAttrs).intersect(equiRefs).nonEmpty ||
+                  !rangeAttrs.forall(ExprUtils.canEvaluateUnconditionally)) {
                 None
               } else {
                 val (streamOutput, bufferOutput, streamRange, bufferRange) = buildSide match {
@@ -75,9 +83,8 @@ private[joins] object RangeGroupProbe extends Logging {
                 val boundBufferKeys = BindReferences.bindReferences(bufferRange, bufferOutput)
                 val boundStreamKeys = BindReferences.bindReferences(streamRange, streamOutput)
                 val probeKind = RangeProbeKind.forJoin(kind, buildSide)
-                val mode = RangeRelationBroadcastMode(boundBufferKeys, probeKind.indexKind)
                 Some(new Spec(
-                  mode,
+                  boundBufferKeys,
                   boundStreamKeys,
                   probeKind,
                   threshold,
@@ -101,9 +108,9 @@ private[joins] object RangeGroupProbe extends Logging {
     // allocated during sorting (see `Spec.peakBuildBytes`). Row payloads already buffered in
     // `matches` are referenced zero-copy, so wide rows with 100+ columns add no extra allocation.
     val peakBytes = spec.peakBuildBytes(matches)
-    val acquired = if (consumer != null) consumer.acquireMemory(peakBytes) else peakBytes
+    val acquired = consumer.acquireMemory(peakBytes)
     if (acquired < peakBytes) {
-      if (consumer != null && acquired > 0) consumer.freeMemory(acquired)
+      if (acquired > 0) consumer.freeMemory(acquired)
       return null
     }
 
@@ -114,28 +121,28 @@ private[joins] object RangeGroupProbe extends Logging {
     // below releases exactly what this attempt is holding at the point it failed.
     var heldBytes = acquired
     try {
-      val relation = spec.mode.transform(matches.generateIterator(), Some(n), copyRows = false)
+      val relation = RangeRelation(
+        matches.generateIterator(), spec.boundBufferKeys, spec.probeKind.indexKind,
+        Some(n), copyRows = false)
       // peakBuildBytes above is based on the group's real row bytes, not a schema guess, but
       // remains an approximation of transform()'s actual staging cost; check it against the
       // real, SizeEstimator-based footprint so TaskMemoryManager's accounting never under- (or
       // permanently over-) counts this consumer's usage.
-      val actualBytes = relation.estimatedSize
+      val actualBytes = relation.indexEstimatedSize
 
       if (actualBytes > spec.maxBytes) {
         // The real footprint exceeds the configured cap even though the pre-admission estimate
         // didn't predict it; release and fall back instead of silently exceeding maxBytes.
-        if (consumer != null) consumer.freeMemory(heldBytes)
+        consumer.freeMemory(heldBytes)
         return null
       }
 
       val allocatedBytes = if (actualBytes > heldBytes) {
         val extra = actualBytes - heldBytes
-        val extraAcquired = if (consumer != null) consumer.acquireMemory(extra) else extra
+        val extraAcquired = consumer.acquireMemory(extra)
         if (extraAcquired < extra) {
-          if (consumer != null) {
-            if (extraAcquired > 0) consumer.freeMemory(extraAcquired)
-            consumer.freeMemory(heldBytes)
-          }
+          if (extraAcquired > 0) consumer.freeMemory(extraAcquired)
+          consumer.freeMemory(heldBytes)
           return null
         }
         heldBytes += extraAcquired
@@ -144,19 +151,17 @@ private[joins] object RangeGroupProbe extends Logging {
         // peakBuildBytes's transient-staging margin (boxed key/row tuples, sort scratch space)
         // is garbage now that transform() has returned; release it instead of permanently
         // over-counting this consumer's usage for the rest of the group's lifetime.
-        if (consumer != null) consumer.freeMemory(heldBytes - actualBytes)
+        consumer.freeMemory(heldBytes - actualBytes)
         heldBytes = actualBytes
         heldBytes
       } else {
         heldBytes
       }
 
-      val candidateFn = RangeIndexProbe.makeCandidateFn(
-        relation, spec.boundStreamKeys, spec.probeKind)
-      new Handle(relation, allocatedBytes, candidateFn)
+      new Handle(relation, allocatedBytes, spec.boundStreamKeys, spec.probeKind)
     } catch {
       case NonFatal(e) =>
-        if (consumer != null && heldBytes > 0) consumer.freeMemory(heldBytes)
+        if (heldBytes > 0) consumer.freeMemory(heldBytes)
         logWarning(log"range index build failed for a buffered group of " +
           log"${MDC(NUM_ROWS, n)} rows; falling back to a linear scan", e)
         null
@@ -164,7 +169,7 @@ private[joins] object RangeGroupProbe extends Logging {
   }
 
   def release(handle: Handle, consumer: MemoryConsumer): Unit = {
-    if (handle != null && consumer != null && handle.allocatedBytes > 0) {
+    if (handle != null && handle.allocatedBytes > 0) {
       consumer.freeMemory(handle.allocatedBytes)
     }
   }
@@ -185,7 +190,7 @@ private[joins] object RangeGroupProbe extends Logging {
   private[joins] val MIN_PROBES_BEFORE_BUILD = 128
 
   final class Spec(
-      val mode: RangeRelationBroadcastMode,
+      val boundBufferKeys: Seq[Expression],
       val boundStreamKeys: Seq[Expression],
       val probeKind: RangeProbeKind,
       val threshold: Int,
@@ -195,9 +200,9 @@ private[joins] object RangeGroupProbe extends Logging {
      * Whether the build keys map to one order-preserving long (`RangeIndex.longKey`), fixed
      * for the life of the plan. Computed once here instead of per group build, and consulted
      * by codegen (`RangeIndexProbeCodegen`) to pick the concrete index class and key encoding
-     * without re-deriving it from `mode.buildKeys` on every probe.
+     * without re-deriving it from `boundBufferKeys` on every probe.
      */
-    val usesLongKeys: Boolean = RangeIndex.canMapKeysToLong(mode.buildKeys)
+    val usesLongKeys: Boolean = RangeIndex.canMapKeysToLong(boundBufferKeys)
 
     /**
      * Fixed per-row overhead of the index's own bookkeeping arrays once built - `lows`/`highs`/
@@ -211,18 +216,16 @@ private[joins] object RangeGroupProbe extends Logging {
      * counts and this fixed constant does not) - negligible next to the per-row term; see
      * `perRowKeyBytes` for the boxed-key case.
      */
-    private val keyOverhead: Long = mode.indexKind match {
+    private val keyOverhead: Long = probeKind.indexKind match {
       case IntervalIndexKind => 24L // lows, highs, and maxHighs: one primitive long each
       case PointIndexKind => 8L // one primitive long key
     }
 
-    /** Boxed key values the index owns per row: two bounds for an interval index, one key for
-     * a point index - used to project a boxed key's per-row cost from the group's average
-     * buffered-row width below. */
-    private val boxedKeysPerRow: Int = mode.indexKind match {
-      case IntervalIndexKind => 2
-      case PointIndexKind => 1
-    }
+    /** Boxed key values the index owns per row - one deep copy per range-join build key (a
+     * point-in-range interval index has one build key reused as both bounds, so it deep-copies
+     * only once; an interval-overlap index has two) - used to project a boxed key's per-row
+     * cost from the group's average buffered-row width below. */
+    private val boxedKeysPerRow: Int = boundBufferKeys.length
 
     /**
      * Per-row key storage cost. For `usesLongKeys`, every bound the index stores is a primitive
@@ -305,7 +308,14 @@ private[joins] object RangeGroupProbe extends Logging {
   final class Handle private[RangeGroupProbe] (
       val relation: RangeRelation,
       val allocatedBytes: Long,
-      val candidateFn: InternalRow => Iterator[InternalRow]) {
+      boundStreamKeys: Seq[Expression],
+      probeKind: RangeProbeKind) {
+
+    // Only the interpreted path ever calls candidates(); whole-stage codegen probes
+    // `relation` directly via generated code and never touches this closure, so building
+    // it eagerly for every indexed group would waste an allocation on the codegen path.
+    private lazy val candidateFn: InternalRow => Iterator[InternalRow] =
+      RangeIndexProbe.makeCandidateFn(relation, boundStreamKeys, probeKind)
 
     def candidates(streamedRow: InternalRow): Iterator[InternalRow] = candidateFn(streamedRow)
   }
@@ -341,24 +351,32 @@ private[joins] object RangeGroupProbe extends Logging {
     private[this] var buildAttempted: Boolean = false
 
     /**
-     * An active candidate iterator handed out from `currentHandle` that a caller may still be
-     * reading from (see `wrapOutstanding`). While an iterator is in-flight, `currentHandle`'s
-     * relation stays reachable - and thus heap-resident - so `releaseForSpill` declines to free
+     * Whether a caller is still reading a candidate iterator handed out for `currentHandle`
+     * (see `beginProbe`). While a probe is in-flight, `currentHandle`'s relation stays
+     * reachable - and thus heap-resident - so `releaseForSpill` declines to free
      * TaskMemoryManager accounting immediately, setting `pendingSpill` instead to reclaim the
-     * index as soon as the in-flight probe finishes.
+     * index as soon as the in-flight probe finishes. A plain flag set before the caller reads
+     * any candidate row, so a TaskMemoryManager spill callback reading it never triggers a
+     * side effect on the candidate iterator itself.
      */
-    private[this] var activeIterator: Iterator[InternalRow] = _
+    private[this] var probing: Boolean = false
     private[this] var pendingSpill: Boolean = false
 
     taskContext.addTaskCompletionListener[Unit](_ => resetGroup())
 
     /**
-     * Called once per streamed row probing the buffered group, before `candidates`/
-     * `currentRelationOrNull` are consulted. Builds the index once `MIN_PROBES_BEFORE_BUILD` probes
-     * confirm the group is reused enough to amortize the one-time build cost; `buildAttempted`
-     * latches the decision - including an outright-ineligible verdict from the first probe,
-     * since `isEligible` only depends on fixed, per-group state - so later probes never
-     * re-evaluate it.
+     * Called once per streamed row probing the buffered group, before `beginProbe`/
+     * `candidates`/`currentRelationOrNull` are consulted. Builds the index once
+     * `MIN_PROBES_BEFORE_BUILD` probes confirm the group is reused enough to amortize the
+     * one-time build cost; `buildAttempted` latches the decision - including an
+     * outright-ineligible verdict from the first probe, since `isEligible` only depends on
+     * fixed, per-group state - so later probes never re-evaluate it.
+     *
+     * An empty probe (no buffered match at all for this streamed row) carries no information
+     * about the group and must never latch `buildAttempted`: whole-stage codegen calls this
+     * unconditionally for every streamed row, including non-matching ones, so latching here
+     * would poison the next, unrelated group that reuses this same `Session` before a group
+     * boundary resets it.
      *
      * `numIndexedMetric`/`numFallbackMetric` only count groups whose build was actually
      * attempted or declined, not every group above `threshold`, so a group that never
@@ -370,7 +388,7 @@ private[joins] object RangeGroupProbe extends Logging {
      * `probeCount` progression can differ between the two paths for the same query.
      */
     def onProbe(matches: ExternalAppendOnlyUnsafeRowArray): Unit = {
-      if (buildAttempted) {
+      if (buildAttempted || matches.length == 0) {
         return
       }
       if (probeCount == 0 && !spec.isEligible(matches)) {
@@ -405,57 +423,51 @@ private[joins] object RangeGroupProbe extends Logging {
       }
     }
 
+    /** Buffered-side rows matching `streamedRow`, using a per-group range index when built. */
     def candidates(
         matches: ExternalAppendOnlyUnsafeRowArray,
         streamedRow: InternalRow): Iterator[InternalRow] = {
-      onProbe(matches)
-      if (currentHandle != null) {
-        wrapOutstanding(currentHandle.candidates(streamedRow))
+      if (beginProbe(matches) != null) {
+        currentHandle.candidates(streamedRow)
       } else {
         matches.generateIterator()
       }
     }
 
     /**
-     * Wraps a candidate iterator so `releaseForSpill` can tell it is still being read from:
-     * either caller can hold a live reference to the relation's backing arrays across a
-     * nested `consume()` call that triggers a TaskMemoryManager spill elsewhere in the task.
+     * Runs `onProbe`, then returns the current group's materialized index for the caller to
+     * probe directly, or `null` if none is built (below threshold, over budget, spilled, or
+     * evicted under memory pressure), in which case the caller falls back to
+     * `matches.generateIterator()`. Marks the probe in-flight before returning, so a
+     * TaskMemoryManager spill arriving while the caller reads candidates is deferred via
+     * `pendingSpill` until `finishProbe` is called.
+     *
+     * A caller that starts a new probe without ever finishing the previous one (e.g. the
+     * interpreted path reusing the same group across consecutive streamed rows) has that
+     * stale probe finished here first: `finishProbe` may itself execute a spill that was
+     * pending behind it and evict `currentHandle`, so this re-checks for that before
+     * dereferencing it.
      */
-    def wrapOutstanding(it: Iterator[InternalRow]): Iterator[InternalRow] = {
-      if (pendingSpill && currentHandle != null) {
-        pendingSpill = false
-        doReleaseForSpill()
+    def beginProbe(matches: ExternalAppendOnlyUnsafeRowArray): RangeRelation = {
+      onProbe(matches)
+      if (probing) finishProbe()
+      if (currentHandle == null) {
+        null
+      } else {
+        probing = true
+        currentHandle.relation
       }
-      val wrapped = new Iterator[InternalRow] {
-        private[this] var drained = false
-        override def hasNext: Boolean = {
-          val has = it.hasNext
-          if (!has && !drained) {
-            drained = true
-            if (activeIterator eq this) {
-              activeIterator = null
-            }
-            if (pendingSpill && currentHandle != null) {
-              pendingSpill = false
-              doReleaseForSpill()
-            }
-          }
-          has
-        }
-        override def next(): InternalRow = it.next()
-      }
-      activeIterator = wrapped
-      wrapped
     }
 
     /**
      * Marks the completion of a candidate probe for the current streamed row early, e.g. when
      * an operator like `LeftSemi` finds a match and breaks out without draining the iterator,
      * or at the end of a whole-stage-codegen probe loop. Reclaims the index immediately if a
-     * spill request arrived while the probe was in-flight.
+     * spill request arrived while the probe was in-flight. A safe no-op when no probe was
+     * ever started (`probing` already false).
      */
     def finishProbe(): Unit = {
-      activeIterator = null
+      probing = false
       if (pendingSpill && currentHandle != null) {
         pendingSpill = false
         doReleaseForSpill()
@@ -465,13 +477,14 @@ private[joins] object RangeGroupProbe extends Logging {
     /**
      * The current group's materialized index, or `null` before it's built, after it falls
      * back to a linear scan, or once it's evicted under memory pressure. Callers must call
-     * `onProbe` first; this accessor itself has no side effect.
+     * `onProbe` (directly, or via `beginProbe`/`candidates`) first; this accessor itself has
+     * no side effect.
      */
     def currentRelationOrNull: RangeRelation =
       if (currentHandle != null) currentHandle.relation else null
 
     def resetGroup(): Unit = {
-      activeIterator = null
+      probing = false
       pendingSpill = false
       if (currentHandle != null) {
         release(currentHandle, this)
@@ -486,24 +499,21 @@ private[joins] object RangeGroupProbe extends Logging {
      * a linear scan for the rest of the group; counted in `numFallbackMetric` like any other
      * fallback.
      *
-     * Declines (returns 0) while a `wrapOutstanding` iterator is still in-flight, since its
+     * Declines (returns 0) while a probe is still in-flight (`probing`), since the relation's
      * backing arrays stay heap-reachable until then; sets `pendingSpill` instead, to reclaim
      * the index as soon as the in-flight probe completes.
      */
     private def releaseForSpill(): Long = {
-      if (currentHandle != null) {
-        if (activeIterator != null && activeIterator.hasNext) {
-          pendingSpill = true
-          logDebug(log"spill declined for a buffered group's range index: a candidate " +
-            log"iterator is still in-flight; reclaiming once it completes")
-          0L
-        } else {
-          activeIterator = null
-          pendingSpill = false
-          doReleaseForSpill()
-        }
-      } else {
+      if (currentHandle == null) {
         0L
+      } else if (probing) {
+        pendingSpill = true
+        logDebug(log"spill declined for a buffered group's range index: a candidate " +
+          log"iterator is still in-flight; reclaiming once it completes")
+        0L
+      } else {
+        pendingSpill = false
+        doReleaseForSpill()
       }
     }
 

@@ -48,7 +48,7 @@ case class SortMergeJoinExec(
   override lazy val metrics = Map(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
     "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "spill size")
-  )  ++ {
+  ) ++ {
     if (rangeProbeSpec.isDefined) {
       Map(
         "numRangeIndexedGroups" ->
@@ -62,10 +62,11 @@ case class SortMergeJoinExec(
     }
   }
 
-  override def nodeName: String = {
-    val base = super.nodeName
-    if (rangeProbeSpec.isDefined) s"$base(rangeIndex=true)" else base
-  }
+  /** Whether a range-shaped residual condition was recognized at plan time, so a per-equi-key
+   * group range index may be built at runtime. Plan-time recognition alone doesn't guarantee a
+   * group is ever actually indexed (see `RangeGroupProbe.Spec.isEligible`); for tests that need
+   * to assert recognition without depending on `EXPLAIN` text or runtime metrics. */
+  private[joins] def isRangeIndexEnabled: Boolean = rangeProbeSpec.isDefined
 
   override def outputOrdering: Seq[SortOrder] = joinType match {
     // For inner join, orders of both sides keys should be kept.
@@ -281,10 +282,10 @@ case class SortMergeJoinExec(
           val factoryTerm = ctx.addReferenceObj("rangeProbeSessionFactory", factory)
           // Construct the session eagerly (mirroring SortMergeJoinScanner's interpreted-path
           // probeSession) rather than lazily on first group build: createIterator below calls
-          // onProbe()/currentRelationOrNull() unconditionally for every streamed row, including
-          // rows with no buffered match at all (e.g. LeftOuter/LeftAnti/ExistenceJoin's
-          // eager-return-on-no-match path), which would NPE on a still-null session if
-          // construction were deferred until the first non-empty group.
+          // beginProbe() unconditionally for every streamed row, including rows with no
+          // buffered match at all (e.g. LeftOuter/LeftAnti/ExistenceJoin's eager-return-on-
+          // no-match path), which would NPE on a still-null session if construction were
+          // deferred until the first non-empty group.
           val sessionTerm = ctx.addMutableState(sessionCls, "probeSession",
             v => s"$v = $factoryTerm.createSession();",
             forceInline = true)
@@ -643,11 +644,11 @@ case class SortMergeJoinExec(
     // evaluated directly into generated locals (primitive `long` or boxed `Object`, matching
     // the index's key family) and a direct call to the concrete index class, decided statically
     // here since `rangeProbeSpec`'s index kind and key family are fixed for the life of the
-    // plan. `onProbe` builds the index lazily, deferred until
-    // `RangeGroupProbe.MIN_PROBES_BEFORE_BUILD` probes of the same group confirm it is reused;
-    // `currentRelationOrNull` is null until then, or when a group fell back to a linear scan
-    // (below threshold, over budget, spilled, or evicted under memory pressure); that case
-    // keeps today's behavior unchanged.
+    // plan. `beginProbe` builds the index lazily, deferred until
+    // `RangeGroupProbe.MIN_PROBES_BEFORE_BUILD` probes of the same group confirm it is reused,
+    // and returns null until then, or when a group fell back to a linear scan (below
+    // threshold, over budget, spilled, or evicted under memory pressure); that case keeps
+    // today's behavior unchanged.
     val createIterator = probeSessionTerm match {
       case Some(sessionTerm) =>
         val spec = rangeProbeSpec.get
@@ -655,16 +656,16 @@ case class SortMergeJoinExec(
         val keys = RangeIndexProbeCodegen.genProbeKeys(
           ctx, streamedVars, spec.boundStreamKeys, spec.usesLongKeys)
         val candidateExpr = RangeIndexProbeCodegen.genCandidateExpr(
-          ctx, relVar, spec.probeKind, spec.usesLongKeys, keys)
+          relVar, spec.probeKind, spec.usesLongKeys, keys)
         s"""
-           |$sessionTerm.onProbe($matches);
-           |${classOf[RangeRelation].getName} $relVar = $sessionTerm.currentRelationOrNull();
+           |// beginProbe marks $relVar's probe as in-flight before this row reads any
+           |// candidate, so a TaskMemoryManager spill triggered across the inner while loop's
+           |// nested consume() calls below defers release until finishProbe() is called.
+           |${classOf[RangeRelation].getName} $relVar = $sessionTerm.beginProbe($matches);
            |scala.collection.Iterator $iterator;
            |if ($relVar != null) {
            |  ${keys.code}
-           |  // wrapOutstanding protects $relVar from being released by a TaskMemoryManager
-           |  // spill triggered across the inner while loop's nested consume() calls below.
-           |  $iterator = $sessionTerm.wrapOutstanding($candidateExpr);
+           |  $iterator = $candidateExpr;
            |} else {
            |  $iterator = $matches.generateIterator();
            |}
@@ -673,13 +674,12 @@ case class SortMergeJoinExec(
         s"scala.collection.Iterator<UnsafeRow> $iterator = $matches.generateIterator();"
     }
 
-    val beforeLoopWithoutGuard =
+    val beforeLoopPrefix =
       s"""
          |${streamedVarDecl.mkString("\n")}
          |${streamedBeforeLoop.trim}
          |$streamedOnlyPre
          |$existsVarDecl
-         |$createIterator
        """.stripMargin
     val outputRow =
       s"""
@@ -702,27 +702,37 @@ case class SortMergeJoinExec(
     }
     val findNextJoinRows = s"$findNextJoinRowsFuncName($streamedInput, $bufferedInput)"
     val thisPlan = ctx.addReferenceObj("plan", this)
-    val eagerCleanup = s"$thisPlan.cleanupResources();"
+    val eagerCleanup = probeSessionTerm match {
+      case Some(sessionTerm) =>
+        // Releases the last group's index as soon as the streamed side is exhausted, instead
+        // of waiting for the task-completion listener, matching the interpreted path's
+        // SortMergeJoinScanner.findNextInnerJoinRows (resetBufferedGroup on stream exhaustion).
+        s"""
+           |$sessionTerm.resetGroup();
+           |$thisPlan.cleanupResources();
+         """.stripMargin
+      case None => s"$thisPlan.cleanupResources();"
+    }
 
-    // For join types with a streamed-only guard, prepend the guard to beforeLoop
-    // so the row is emitted before the inner loop.
+    // For join types with a streamed-only guard, check it before $createIterator runs, so a
+    // row the guard discards never probes or builds the range index at all.
     val beforeLoop = streamedOnlyGuard match {
       case Some(guard) =>
         s"""
-           |$beforeLoopWithoutGuard
+           |$beforeLoopPrefix
            |if (!($guard)) {
            |  InternalRow $bufferedRow = null;
            |  $loadStreamed
            |  $guardOutputRow
-           |  // This bypasses the inner candidate loop -- and the finishProbe call that normally
-           |  // follows it -- entirely, so wrapOutstanding's in-flight marker must be cleared
-           |  // here too, or a real TaskMemoryManager spill request would be declined for the
-           |  // rest of this group even though nothing is reading the index anymore.
-           |  ${finishProbeCode(probeSessionTerm)}
            |  continue;
            |}
+           |$createIterator
          """.stripMargin
-      case None => beforeLoopWithoutGuard
+      case None =>
+        s"""
+           |$beforeLoopPrefix
+           |$createIterator
+         """.stripMargin
     }
 
     val scan = JoinScanCode(findNextJoinRows, beforeLoop, iterator, bufferedRow, condCheck,
@@ -1542,6 +1552,10 @@ private abstract class OneSideOuterIterator(
    * @return whether there are more rows in the stream to consume.
    */
   private def advanceStream(): Boolean = {
+    // The previous streamed row's candidate iterator (if any) is now done being read, whether
+    // it was drained to exhaustion or abandoned early by advanceBufferUntilRestConditionSatisfied
+    // finding a match; either way, mark its probe finished before moving to the next row.
+    smjScanner.finishProbe()
     rightMatchesIterator = null
     if (smjScanner.findNextOuterJoinRows()) {
       setStreamSideOutput(smjScanner.getStreamedRow)
