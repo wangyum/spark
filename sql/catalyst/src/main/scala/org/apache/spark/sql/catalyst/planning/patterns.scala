@@ -491,17 +491,7 @@ object ExtractRangeJoinKeys extends PredicateHelper {
 
   def unapply(plan: LogicalPlan): Option[ReturnType] = plan match {
     case Join(left, right, _, Some(condition), _) =>
-      val predicates = splitConjunctivePredicates(condition)
-      val rangePreds = predicates.collect {
-        case RangePredicate(dt, low, high, strict) if supportedType(dt) => (dt, low, high, strict)
-      }
-      if (rangePreds.isEmpty) {
-        None
-      } else {
-        pointInRange(rangePreds, left, right)
-          .orElse(intervalOverlap(rangePreds, left, right))
-          .orElse(partialRange(rangePreds, left, right))
-      }
+      extractRangeJoinKeys(condition, left.outputSet, right.outputSet)
     case _ => None
   }
 
@@ -511,15 +501,25 @@ object ExtractRangeJoinKeys extends PredicateHelper {
    */
   def fromJoinCondition(
       condition: Expression,
-      leftOutput: Seq[Attribute],
-      rightOutput: Seq[Attribute]): Option[ReturnType] = {
-    val synthetic = Join(
-      LocalRelation(leftOutput),
-      LocalRelation(rightOutput),
-      Inner,
-      Some(condition),
-      JoinHint.NONE)
-    unapply(synthetic)
+      leftOutput: AttributeSet,
+      rightOutput: AttributeSet): Option[ReturnType] =
+    extractRangeJoinKeys(condition, leftOutput, rightOutput)
+
+  private def extractRangeJoinKeys(
+      condition: Expression,
+      leftOutput: AttributeSet,
+      rightOutput: AttributeSet): Option[ReturnType] = {
+    val predicates = splitConjunctivePredicates(condition)
+    val rangePreds = predicates.collect {
+      case RangePredicate(dt, low, high, strict) if supportedType(dt) => (dt, low, high, strict)
+    }
+    if (rangePreds.isEmpty) {
+      None
+    } else {
+      pointInRange(rangePreds, leftOutput, rightOutput)
+        .orElse(intervalOverlap(rangePreds, leftOutput, rightOutput))
+        .orElse(partialRange(rangePreds, leftOutput, rightOutput))
+    }
   }
 
   /**
@@ -539,17 +539,20 @@ object ExtractRangeJoinKeys extends PredicateHelper {
    * whose keys evaluate one side each. `place` settles the orientation,
    * `supportedKeys` the eligibility; a rejected pair stays on the condition.
    */
+  private def canEvaluate(expr: Expression, attrs: AttributeSet): Boolean =
+    expr.references.subsetOf(attrs)
+
   private def pairJoin(
       rangePreds: Seq[(DataType, Expression, Expression, Boolean)],
-      left: LogicalPlan,
-      right: LogicalPlan,
+      leftOutput: AttributeSet,
+      rightOutput: AttributeSet,
       rangeJoinKind: RangeJoinKind)(
       shape: PartialFunction[(Expression, Expression, Expression, Expression),
         (Seq[Expression], Seq[Expression])]): Option[ReturnType] = {
     rangePreds.combinations(2).collectFirst(Function.unlift {
       case Seq((d1, l1, h1, _), (d2, l2, h2, _)) if d1 == d2 =>
         shape.lift((l1, h1, l2, h2)).flatMap { case (keysA, keysB) =>
-          place(keysA, keysB, left, right).filter { case (l, r) =>
+          place(keysA, keysB, leftOutput, rightOutput).filter { case (l, r) =>
             supportedKeys(l, r)
           }.map { case (leftKeys, rightKeys) =>
             (leftKeys, rightKeys, rangeJoinKind)
@@ -561,9 +564,9 @@ object ExtractRangeJoinKeys extends PredicateHelper {
 
   private def pointInRange(
       rangePreds: Seq[(DataType, Expression, Expression, Boolean)],
-      left: LogicalPlan,
-      right: LogicalPlan): Option[ReturnType] = {
-    pairJoin(rangePreds, left, right, PointInRangeJoin)({
+      leftOutput: AttributeSet,
+      rightOutput: AttributeSet): Option[ReturnType] = {
+    pairJoin(rangePreds, leftOutput, rightOutput, PointInRangeJoin)({
       case (l1, h1, l2, h2)
           if h1.semanticEquals(l2) && !l1.semanticEquals(h2) && l1.dataType == h2.dataType =>
         (Seq(l2), Seq(l1, h2))
@@ -582,12 +585,13 @@ object ExtractRangeJoinKeys extends PredicateHelper {
   private def place(
       leftExprs: Seq[Expression],
       rightExprs: Seq[Expression],
-      left: LogicalPlan,
-      right: LogicalPlan): Option[(Seq[Expression], Seq[Expression])] = {
-    if (leftExprs.forall(canEvaluate(_, left)) && rightExprs.forall(canEvaluate(_, right))) {
+      leftOutput: AttributeSet,
+      rightOutput: AttributeSet): Option[(Seq[Expression], Seq[Expression])] = {
+    if (leftExprs.forall(canEvaluate(_, leftOutput)) &&
+        rightExprs.forall(canEvaluate(_, rightOutput))) {
       Some((leftExprs, rightExprs))
-    } else if (leftExprs.forall(canEvaluate(_, right)) &&
-        rightExprs.forall(canEvaluate(_, left))) {
+    } else if (leftExprs.forall(canEvaluate(_, rightOutput)) &&
+        rightExprs.forall(canEvaluate(_, leftOutput))) {
       Some((rightExprs, leftExprs))
     } else {
       None
@@ -596,9 +600,9 @@ object ExtractRangeJoinKeys extends PredicateHelper {
 
   private def intervalOverlap(
       rangePreds: Seq[(DataType, Expression, Expression, Boolean)],
-      left: LogicalPlan,
-      right: LogicalPlan): Option[ReturnType] = {
-    pairJoin(rangePreds, left, right, IntervalOverlapJoin)({
+      leftOutput: AttributeSet,
+      rightOutput: AttributeSet): Option[ReturnType] = {
+    pairJoin(rangePreds, leftOutput, rightOutput, IntervalOverlapJoin)({
       case (l1, h1, l2, h2)
           if !l1.semanticEquals(h2) && !l2.semanticEquals(h1) &&
             l1.dataType == h2.dataType && l2.dataType == h1.dataType =>
@@ -615,16 +619,16 @@ object ExtractRangeJoinKeys extends PredicateHelper {
 
   private def partialRange(
       rangePreds: Seq[(DataType, Expression, Expression, Boolean)],
-      left: LogicalPlan,
-      right: LogicalPlan): Option[ReturnType] = {
+      leftOutput: AttributeSet,
+      rightOutput: AttributeSet): Option[ReturnType] = {
     rangePreds.iterator.flatMap { case (_, low, high, strict) =>
       if (low.semanticEquals(high) || low.dataType != high.dataType ||
           !supportedKeys(Seq(low, high))) {
         None
       } else {
         // Unswapped, the left child holds `low`. Swapped, it holds `high`.
-        place(Seq(low), Seq(high), left, right).map { case (leftKeys, rightKeys) =>
-          val rangeJoinKind = if (canEvaluate(low, left)) {
+        place(Seq(low), Seq(high), leftOutput, rightOutput).map { case (leftKeys, rightKeys) =>
+          val rangeJoinKind = if (canEvaluate(low, leftOutput)) {
             LessPartialRangeJoin(strict)
           } else {
             GreaterPartialRangeJoin(strict)

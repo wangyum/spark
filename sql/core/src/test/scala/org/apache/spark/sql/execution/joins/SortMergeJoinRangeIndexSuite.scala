@@ -20,18 +20,21 @@ package org.apache.spark.sql.execution.joins
 import org.apache.spark.sql.{DataFrame, QueryTest}
 import org.apache.spark.sql.catalyst.plans.ExistenceJoin
 import org.apache.spark.sql.execution.{SparkPlan, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
-class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
+class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession
+    with AdaptiveSparkPlanHelper {
 
-  // Exceeds the default SORT_MERGE_JOIN_RANGE_INDEX_THRESHOLD (16), so a single equi-key
-  // group of this size actually builds and probes a range index instead of falling back to
-  // the n <= threshold linear-scan path exercised by the first (small) test below.
+  // Exceeds the threshold smjConfigs pins below (16, the feature's own former shipped
+  // default -- see smjConfigs), so a single equi-key group of this size actually builds and
+  // probes a range index instead of falling back to the n <= threshold linear-scan path
+  // exercised by the first (small) test below.
   private val largeGroupSize = 20
   // Streamed rows per equi key in the engaged tests: above RangeGroupProbe.MIN_PROBES_BEFORE_BUILD
-  // (128), so every group they probe crosses the shipped amortization gate and the tests
-  // exercise the real admission policy rather than a lowered one.
+  // (128), so every group they probe crosses the amortization gate and the tests exercise the
+  // real admission policy rather than a lowered one.
   private val probesPerGroup = 134
   // Distinct equi keys so the optimizer keeps a real equi join (constant keys become cartesian).
   private val equiKeyBuckets = 20
@@ -42,10 +45,17 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
     SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "false",
     SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
     SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-    SQLConf.SHUFFLE_PARTITIONS.key -> "4")
+    SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+    // The config ships disabled (-1) by default; pin the feature's own former default here
+    // so every "engages the index" test below keeps exercising the real admission policy
+    // regardless of what's currently shipped.
+    SQLConf.SORT_MERGE_JOIN_RANGE_INDEX_THRESHOLD.key -> "16")
 
+  // Uses AdaptiveSparkPlanHelper's collect, not SparkPlan.collect, so a plan still wrapped in
+  // AdaptiveSparkPlanExec (e.g. the one AQE test below, before its query ever executes) is
+  // traversed into as well; behaves identically to plan.collect for a non-adaptive plan.
   private def collectSortMergeJoin(plan: SparkPlan): Seq[SortMergeJoinExec] =
-    plan.collect { case j: SortMergeJoinExec => j }
+    collect(plan) { case j: SortMergeJoinExec => j }
 
   /** The generated Java source for every whole-stage codegen stage in `df`'s plan. */
   private def generatedCode(df: DataFrame): String = {
@@ -720,6 +730,171 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession {
       assert(smj.nonEmpty)
       assert(smj.forall(!_.metrics.contains("numRangeIndexedGroups")))
       assert(smj.forall(!_.metrics.contains("numRangeIndexFallbackGroups")))
+    }
+  }
+
+  test("sort merge point-in-range inner join: some streamed rows miss within an " +
+    "indexed group") {
+    // P0 regression test: before SortMergeJoinEvaluatorFactory's InnerLike advanceNext
+    // if -> while fix, a streamed row whose equi key matches an indexed group but whose
+    // range key overlaps nothing in it crashed with NoSuchElementException on the
+    // interpreted path (codegen off) -- an equi-key match guarantees a non-empty buffer,
+    // but once that group is range-indexed, candidatesFor can still legitimately return an
+    // empty iterator for a miss, which the old code's innermost `if` (instead of `while`)
+    // fell through into .next() on. Unions matches (largeGroupEvents) and misses
+    // (largeGroupMisses) into one streamed side so the same indexed group gets genuine hits
+    // and misses, with codegen toggled off and on by checkAgainstBaseline.
+    val events = largeGroupEvents().unionByName(largeGroupMisses())
+    val spans = largeGroupSpans()
+    val cond = pointCond(events, spans)
+    checkAgainstBaseline(
+      events.hint("merge").join(spans.hint("merge"), cond), smjConfigs, expectIndexed = true)
+  }
+
+  test("sort merge point-in-range left outer join: NULL range key within an indexed group") {
+    // Left outer, not inner: for an inner join, the optimizer infers an IsNotNull filter on
+    // event_pt from the join condition and pushes it below the join, so a NULL-range row
+    // never actually reaches the physical join operator to begin with. An outer join's
+    // null-supplying (streamed) side gets no such inferred filter, so this is the shape that
+    // actually exercises RangeIndexProbe/candidatesFor with a genuinely NULL probe key.
+    val nullEvents = spark.range(equiKeyBuckets.toLong).selectExpr(
+      "id as e_id", "CAST(NULL AS BIGINT) as event_pt")
+    val events = largeGroupEvents().unionByName(nullEvents)
+    val spans = largeGroupSpans()
+    val cond = pointCond(events, spans)
+    checkAgainstBaseline(
+      events.hint("merge").join(spans.hint("merge"), cond, "left"),
+      smjConfigs,
+      expectIndexed = true)
+  }
+
+  test("sort merge point-in-range left outer join: an unmatched streamed row immediately " +
+    "before a large indexed group does not poison it") {
+    // Regression test for b860ee39c35's RangeGroupProbe.Session.onProbe empty-probe guard:
+    // before it, a streamed row whose equi key has no buffered match at all
+    // (bufferedMatches.length == 0) still called onProbe via codegen's unconditional
+    // beginProbe call, which could latch buildAttempted = true and make the very next,
+    // unrelated group never get indexed. e_id = -1 never matches any spans row
+    // (equiKeyBuckets' real keys are 0 until equiKeyBuckets), sorts before every real
+    // group, and is immediately followed (in sort order) by e_id = 0's large indexed group.
+    import testImplicits._
+    val unmatchedRow = Seq((-1L, 0L)).toDF("e_id", "event_pt")
+    val events = unmatchedRow.unionByName(largeGroupEvents())
+    val spans = largeGroupSpans()
+    val cond = pointCond(events, spans)
+    def joined: DataFrame = events.hint("merge").join(spans.hint("merge"), cond, "left")
+    checkAgainstBaseline(joined, smjConfigs, expectIndexed = true)
+  }
+
+  test("sort merge point-in-range inner join engages the index for Double range keys, " +
+    "including NaN/-0.0/+0.0/Infinity") {
+    import testImplicits._
+    val spans = spark.range(equiKeyBuckets.toLong * probesPerGroup).selectExpr(
+      s"id % $equiKeyBuckets as s_id",
+      s"cast((id div $equiKeyBuckets) * $rangeSpanWidth as double) as lo",
+      s"cast((id div $equiKeyBuckets) * $rangeSpanWidth + ${rangeSpanWidth - 1} as double) as hi")
+    val edgeRows = Seq(
+      (0L, Double.NaN), (0L, -0.0d), (0L, 0.0d),
+      (0L, Double.PositiveInfinity), (0L, Double.NegativeInfinity)).toDF("e_id", "event_pt")
+    val events = largeGroupEvents()
+      .selectExpr("e_id", "cast(event_pt as double) as event_pt")
+      .unionByName(edgeRows)
+    val cond = pointCond(events, spans)
+    checkAgainstBaseline(
+      events.hint("merge").join(spans.hint("merge"), cond), smjConfigs, expectIndexed = true)
+  }
+
+  test("sort merge point-in-range inner join engages the index for a UTF8_LCASE string " +
+    "range key") {
+    val spans = spark.range(equiKeyBuckets.toLong * probesPerGroup).selectExpr(
+      s"id % $equiKeyBuckets as s_id",
+      s"lpad(cast((id div $equiKeyBuckets) * $rangeSpanWidth as string), 6, '0') " +
+        "collate UTF8_LCASE as lo",
+      s"lpad(cast((id div $equiKeyBuckets) * $rangeSpanWidth + ${rangeSpanWidth - 1} " +
+        "as string), 6, '0') collate UTF8_LCASE as hi")
+    val events = spark.range(equiKeyBuckets.toLong * probesPerGroup).selectExpr(
+      s"id % $equiKeyBuckets as e_id",
+      s"lpad(cast(((id div $equiKeyBuckets) % $probesPerGroup) * $rangeSpanWidth + " +
+        s"${rangeSpanWidth / 2} as string), 6, '0') collate UTF8_LCASE as event_pt")
+    val cond = pointCond(events, spans)
+    checkAgainstBaseline(
+      events.hint("merge").join(spans.hint("merge"), cond), smjConfigs, expectIndexed = true)
+  }
+
+  test("sort merge point-in-range inner join engages the index for mixed-precision " +
+    "Decimal range keys") {
+    val spans = spark.range(equiKeyBuckets.toLong * probesPerGroup).selectExpr(
+      s"id % $equiKeyBuckets as s_id",
+      s"cast((id div $equiKeyBuckets) * $rangeSpanWidth as decimal(10,2)) as lo",
+      s"cast((id div $equiKeyBuckets) * $rangeSpanWidth + ${rangeSpanWidth - 1} " +
+        "as decimal(10,2)) as hi")
+    val events = largeGroupEvents().selectExpr(
+      "e_id", "cast(event_pt as decimal(30,2)) as event_pt")
+    val cond = pointCond(events, spans)
+    checkAgainstBaseline(
+      events.hint("merge").join(spans.hint("merge"), cond), smjConfigs, expectIndexed = true)
+  }
+
+  test("sort merge point-in-range inner join normalizes a reversed buffered interval " +
+    "(lo > hi)") {
+    val spans = largeGroupSpans().selectExpr(
+      "s_id", "if(s_id % 2 = 0, hi, lo) as lo", "if(s_id % 2 = 0, lo, hi) as hi")
+    val events = largeGroupEvents()
+    val cond = pointCond(events, spans)
+    checkAgainstBaseline(
+      events.hint("merge").join(spans.hint("merge"), cond), smjConfigs, expectIndexed = true)
+  }
+
+  test("sort merge point-in-range inner join: NULL buffered range bounds mixed into an " +
+    "otherwise-valid indexed group") {
+    val nullSpans = spark.range(equiKeyBuckets.toLong).selectExpr(
+      "id as s_id", "CAST(NULL AS BIGINT) as lo", "CAST(NULL AS BIGINT) as hi")
+    val spans = largeGroupSpans().unionByName(nullSpans)
+    val events = largeGroupEvents()
+    val cond = pointCond(events, spans)
+    checkAgainstBaseline(
+      events.hint("merge").join(spans.hint("merge"), cond), smjConfigs, expectIndexed = true)
+  }
+
+  test("sort merge point-in-range inner join completes under LIMIT while an index is " +
+    "in use") {
+    val events = largeGroupEvents()
+    val spans = largeGroupSpans()
+    val cond = pointCond(events, spans)
+    withSQLConf(smjConfigs: _*) {
+      val limited = events.hint("merge").join(spans.hint("merge"), cond).limit(5)
+      val plan = limited.queryExecution.executedPlan
+      assert(collectSortMergeJoin(plan).nonEmpty, plan)
+      assert(limited.collect().length == 5)
+    }
+  }
+
+  test("sort merge point-in-range inner join engages the index under AQE with skew-join " +
+    "handling enabled") {
+    // Not routed through checkAgainstBaseline: that helper reads smj's metrics from a
+    // SortMergeJoinExec reference captured from executedPlan *before* triggering execution,
+    // which is fine for a non-adaptive plan (a fixed object throughout), but under AQE the
+    // pre-execution snapshot's join node is not guaranteed to be the same object instance
+    // that actually executes and accumulates metrics once adaptive re-planning finalizes the
+    // plan. Capture plan/smj after checkAnswer has forced execution instead.
+    val events = largeGroupEvents()
+    val spans = largeGroupSpans()
+    val cond = pointCond(events, spans)
+    val aqeConfigs = smjConfigs.filterNot(_._1 == SQLConf.ADAPTIVE_EXECUTION_ENABLED.key) :+
+      (SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")
+    def joined: DataFrame = events.hint("merge").join(spans.hint("merge"), cond)
+    val baseline = withSQLConf(
+      aqeConfigs :+ SQLConf.SORT_MERGE_JOIN_RANGE_INDEX_THRESHOLD.key -> "-1": _*) {
+      joined.collect()
+    }
+    withSQLConf(aqeConfigs: _*) {
+      val df = joined
+      checkAnswer(df, baseline)
+      val plan = df.queryExecution.executedPlan
+      val smj = collectSortMergeJoin(plan)
+      assert(smj.nonEmpty, plan)
+      assert(smj.map(_.metrics("numRangeIndexedGroups").value).sum > 0,
+        s"expected the range index to engage under AQE (numRangeIndexedGroups was 0):\n$plan")
     }
   }
 }

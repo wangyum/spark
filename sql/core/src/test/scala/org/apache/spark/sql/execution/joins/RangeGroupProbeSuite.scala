@@ -775,6 +775,42 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
     }
   }
 
+  test("beginProbe returns null for an empty buffer instead of a stale handle left over " +
+    "from a different, still in-flight probe") {
+    withRowArray(inMemoryRows = 1000, totalRows = 10) { (array, taskContext) =>
+      val session = RangeGroupProbe.Session(pointInRangeSpec(threshold = 2))
+      probeThroughGate(session, array)
+      assert(session.currentRelationOrNull != null, "the group must be indexed by now")
+
+      val relation = session.beginProbe(array)
+      assert(relation != null, "the non-empty probe above must still be marked in-flight")
+
+      // A second, genuinely empty buffer, probed without first calling finishProbe() on the
+      // probe above: onProbe alone would no-op on this empty buffer without touching
+      // currentHandle, so beginProbe must check matches.isEmpty itself before ever
+      // dereferencing a handle left over from the unrelated, still in-flight probe.
+      val empty = new ExternalAppendOnlyUnsafeRowArray(
+        taskContext.taskMemoryManager(),
+        SparkEnv.get.blockManager,
+        SparkEnv.get.serializerManager,
+        taskContext,
+        1024,
+        SparkEnv.get.memoryManager.pageSizeBytes,
+        1000,
+        Long.MaxValue,
+        1,
+        Long.MaxValue)
+      try {
+        assert(empty.isEmpty, "test setup needs a genuinely empty buffer")
+        assert(session.beginProbe(empty) == null,
+          "an empty probe must never return a stale handle left over from a prior, " +
+            "different probe, even if that probe was still marked in-flight")
+      } finally {
+        empty.clear()
+      }
+    }
+  }
+
   test("SortMergeJoinScanner.finishProbe forwards to the underlying Session") {
     // Unit-level on SortMergeJoinScanner, not just RangeGroupProbe.Session directly: the
     // Session-level mechanism is covered above, but nothing exercises that the Scanner the

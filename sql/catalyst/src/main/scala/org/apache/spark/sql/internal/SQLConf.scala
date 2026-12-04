@@ -1327,16 +1327,17 @@ object SQLConf {
         "condition's own short-circuit evaluation. Supported on both interpreted and " +
         "whole-stage codegen paths. Unlike the broadcast range join " +
         "(spark.sql.join.broadcastRangeJoin.enabled), this does not change the chosen join " +
-        "strategy or its planning-time cost estimate. The index is only ever consulted to " +
-        "narrow candidates, which the original join condition re-filters, so a defect in " +
-        "the index's implementation can at most return extra candidates to filter, not " +
-        "silently drop a real match; it is therefore enabled by default. Set to -1 to " +
-        "disable range indexing entirely.")
+        "strategy or its planning-time cost estimate. The index only narrows which buffered " +
+        "rows reach the original join condition, which still re-filters every candidate it " +
+        "returns; a correct index implementation can therefore only ever cost extra " +
+        "filtering, never drop a real match, but that guarantee rests on the index " +
+        "implementation being correct, not on anything architectural. This is disabled by " +
+        "default. Set to a non-negative value to enable range indexing.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf
       .checkValue(_ >= -1, "value should be -1 (disabled) or non-negative")
-      .createWithDefault(16)
+      .createWithDefault(-1)
 
   val SORT_MERGE_JOIN_RANGE_INDEX_MAX_BYTES =
     buildConf("spark.sql.join.sortMergeJoin.rangeIndex.maxBytes")

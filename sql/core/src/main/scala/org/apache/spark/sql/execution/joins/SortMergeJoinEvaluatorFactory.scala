@@ -140,7 +140,11 @@ class SortMergeJoinEvaluatorFactory(
 
             override def advanceNext(): Boolean = {
               while (rightMatchesIterator != null) {
-                if (!rightMatchesIterator.hasNext) {
+                // A while, not an if: an equi-key match guarantees a non-empty buffer, but
+                // a range-indexed group's candidates can still come back empty for a
+                // streamed row whose range key overlaps nothing in it, so the freshly
+                // reassigned iterator below may itself need skipping again.
+                while (!rightMatchesIterator.hasNext) {
                   // The current streamed row's candidates are exhausted; mark its probe
                   // finished before moving on, whether that means a new row's candidates or
                   // the end of the stream.

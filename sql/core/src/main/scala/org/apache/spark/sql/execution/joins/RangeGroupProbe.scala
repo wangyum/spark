@@ -63,7 +63,8 @@ private[joins] object RangeGroupProbe extends Logging {
       case FullOuter => None
       case _ =>
         condition.flatMap { cond =>
-          ExtractRangeJoinKeys.fromJoinCondition(cond, leftOutput, rightOutput).flatMap {
+          ExtractRangeJoinKeys.fromJoinCondition(
+              cond, AttributeSet(leftOutput), AttributeSet(rightOutput)).flatMap {
             case (leftRange, rightRange, kind) =>
               val equiRefs = AttributeSet(equiLeftKeys ++ equiRightKeys)
               val rangeAttrs = leftRange ++ rightRange
@@ -104,9 +105,10 @@ private[joins] object RangeGroupProbe extends Logging {
       return null
     }
 
-    // Reserved ahead of transform() to cover the structural index arrays and transient staging
-    // allocated during sorting (see `Spec.peakBuildBytes`). Row payloads already buffered in
-    // `matches` are referenced zero-copy, so wide rows with 100+ columns add no extra allocation.
+    // Reserved ahead of RangeRelation(...) below to cover the structural index arrays and
+    // transient staging allocated during sorting (see `Spec.peakBuildBytes`). Row payloads
+    // already buffered in `matches` are referenced zero-copy, so wide rows with 100+ columns
+    // add no extra allocation.
     val peakBytes = spec.peakBuildBytes(matches)
     val acquired = consumer.acquireMemory(peakBytes)
     if (acquired < peakBytes) {
@@ -115,19 +117,20 @@ private[joins] object RangeGroupProbe extends Logging {
     }
 
     // This code was previously only reachable through the opt-in BroadcastRangeJoinExec path;
-    // it is now unconditionally on sort-merge join's default-on hot path, so an exception here
-    // (e.g. from one of RangeRelation's invariant checks) must not fail the query. Tracks bytes
-    // acquired so far in a var, rather than relying on a fixed quantity, so the catch block
-    // below releases exactly what this attempt is holding at the point it failed.
+    // it is now reachable from sort-merge join's hot path whenever the (opt-in)
+    // SORT_MERGE_JOIN_RANGE_INDEX_THRESHOLD is enabled, so an exception here (e.g. from one
+    // of RangeRelation's invariant checks) must not fail the query. Tracks bytes acquired so
+    // far in a var, rather than relying on a fixed quantity, so the catch block below releases
+    // exactly what this attempt is holding at the point it failed.
     var heldBytes = acquired
     try {
       val relation = RangeRelation(
         matches.generateIterator(), spec.boundBufferKeys, spec.probeKind.indexKind,
         Some(n), copyRows = false)
       // peakBuildBytes above is based on the group's real row bytes, not a schema guess, but
-      // remains an approximation of transform()'s actual staging cost; check it against the
-      // real, SizeEstimator-based footprint so TaskMemoryManager's accounting never under- (or
-      // permanently over-) counts this consumer's usage.
+      // remains an approximation of the index build's actual staging cost; check it against
+      // indexEstimatedSize's real, structural footprint measurement so TaskMemoryManager's
+      // accounting never under- (or permanently over-) counts this consumer's usage.
       val actualBytes = relation.indexEstimatedSize
 
       if (actualBytes > spec.maxBytes) {
@@ -211,9 +214,9 @@ private[joins] object RangeGroupProbe extends Logging {
      * the group's real, already-measured buffered-row byte count rather than a schema guess, and
      * from the `Array[InternalRow]` reference slot, which those two methods add separately. For
      * `usesLongKeys`, where every bound is a primitive long, this matches
-     * `LongIntervalIndex`/`LongPointIndex`'s zero-copy `estimatedSize` up to a small, size-
-     * independent constant from the backing arrays' own object headers (which `SizeEstimator`
-     * counts and this fixed constant does not) - negligible next to the per-row term; see
+     * `LongIntervalIndex`/`LongPointIndex`'s zero-copy `indexEstimatedSize` (itself fixed O(1)
+     * arithmetic, not `SizeEstimator`-based) up to a small, size-independent constant from the
+     * backing arrays' own object headers - negligible next to the per-row term; see
      * `perRowKeyBytes` for the boxed-key case.
      */
     private val keyOverhead: Long = probeKind.indexKind match {
@@ -384,8 +387,9 @@ private[joins] object RangeGroupProbe extends Logging {
      *
      * Whole-stage codegen calls this unconditionally for every streamed row, including ones
      * that probe no group at all; the interpreted path short-circuits on an empty buffered
-     * group instead (see `OneSideOuterIterator`/`SortMergeJoinEvaluatorFactory`), so
-     * `probeCount` progression can differ between the two paths for the same query.
+     * group instead (see `OneSideOuterIterator`/`SortMergeJoinEvaluatorFactory`). Since an
+     * empty probe is a no-op here regardless, `probeCount` progression stays identical between
+     * the two paths for the same query.
      */
     def onProbe(matches: ExternalAppendOnlyUnsafeRowArray): Unit = {
       if (buildAttempted || matches.length == 0) {
@@ -445,17 +449,23 @@ private[joins] object RangeGroupProbe extends Logging {
      * A caller that starts a new probe without ever finishing the previous one (e.g. the
      * interpreted path reusing the same group across consecutive streamed rows) has that
      * stale probe finished here first: `finishProbe` may itself execute a spill that was
-     * pending behind it and evict `currentHandle`, so this re-checks for that before
-     * dereferencing it.
+     * pending behind it and evict `currentHandle`. An empty probe is always inert and
+     * returns `null` immediately, before `onProbe` is even consulted, so it can never return
+     * a stale handle left over from a prior, different probe that happened to still be
+     * marked in-flight.
      */
     def beginProbe(matches: ExternalAppendOnlyUnsafeRowArray): RangeRelation = {
-      onProbe(matches)
       if (probing) finishProbe()
-      if (currentHandle == null) {
+      if (matches.isEmpty) {
         null
       } else {
-        probing = true
-        currentHandle.relation
+        onProbe(matches)
+        if (currentHandle == null) {
+          null
+        } else {
+          probing = true
+          currentHandle.relation
+        }
       }
     }
 

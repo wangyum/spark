@@ -69,17 +69,18 @@ import org.apache.spark.unsafe.types.UTF8String
  * The `maxBytes` sweep answers a different question than every case above: not whether a
  * group should be indexed, but how large `spark.sql.join.sortMergeJoin.rangeIndex.maxBytes`
  * needs to be to actually admit realistic groups. `RangeGroupProbe.build()` trues its
- * admission decision up against `RangeRelation.estimatedSize`'s real, `SizeEstimator`-based
- * measurement, which recurses into every retained row regardless of whether `transform()`
- * copied it or (as of the `copyRows = false` optimization) merely referenced the row
- * `ExternalAppendOnlyUnsafeRowArray` already owns -- so `maxBytes` scales with the buffered
- * side's actual row *width*, not just its row count, independent of that optimization. Two
- * schemas at the large-group steady-state size/reuse above isolate that effect: "narrow"
- * (the same 3-long-column shape as every other case here) stays far under every maxBytes
- * candidate swept below, including the config's own 32MB default; "wide" adds one 500-byte
- * STRING column unrelated to the join condition, pushing the same group's real footprint
- * past some of those candidates, so the sweep shows where (if anywhere) the default actually
- * costs realistic, wide-schema workloads the win every narrow-row case above already gets.
+ * admission decision up against `RangeRelation.indexEstimatedSize`'s real, zero-copy
+ * structural measurement. For a long-keyed index (every case below, since the join key is
+ * `lo`/`hi`/`e_p`, all longs) that measurement is fixed O(1)-per-row arithmetic over the
+ * index's own bookkeeping arrays -- it never looks at row payload bytes at all, so it is
+ * independent of any column unrelated to the range key, whether a single wide one or many
+ * moderate ones. The "wide row"/"wide schema" variants below (adding such columns) are kept
+ * to make that independence explicit in the results -- their maxBytes sweep tracks the
+ * "narrow" case exactly -- not because they can push the real footprint past a candidate
+ * the narrow case wouldn't also hit. A range key that does not map to a long (e.g. a string
+ * or wide decimal column used as the range predicate itself, not just present in the schema)
+ * would instead scale with that key's own width, via the boxed `IntervalIndex`/`PointIndex`
+ * family's `SizeEstimator`-based `indexEstimatedSize`.
  *
  * To run this benchmark:
  * {{{
@@ -286,10 +287,14 @@ object SortMergeJoinRangeIndexBenchmark extends SqlBasedBenchmark {
   }
 
   // The range index has no separate on/off switch: -1 disables it, and any non-negative
-  // threshold (the config's own default when enabled) turns it on.
+  // threshold turns it on. The config itself ships disabled by default, so the "enabled"
+  // cases below pin an explicit threshold rather than reading the config's own default,
+  // keeping this benchmark's admission policy stable regardless of the shipped default.
+  private val enabledThreshold = "16"
+
   private def rangeIndexThresholdConf(indexEnabled: Boolean): (String, String) =
     SQLConf.SORT_MERGE_JOIN_RANGE_INDEX_THRESHOLD.key -> (
-      if (indexEnabled) SQLConf.SORT_MERGE_JOIN_RANGE_INDEX_THRESHOLD.defaultValueString else "-1")
+      if (indexEnabled) enabledThreshold else "-1")
 
   private def rangeIndexMaxBytesConf(maxBytes: String): (String, String) =
     SQLConf.SORT_MERGE_JOIN_RANGE_INDEX_MAX_BYTES.key -> maxBytes
@@ -407,9 +412,10 @@ object SortMergeJoinRangeIndexBenchmark extends SqlBasedBenchmark {
       f"${groupMb(narrowRowBytes)}%.1f MB.")
     logLine(s"[maxBytes calibration] wide row (3 longs + $wideColumnBytes-char " +
       s"string): $wideRowBytes raw UnsafeRow bytes/row; a $largeGroupSize-row group's raw " +
-      f"content alone is about ${groupMb(wideRowBytes)}%.1f MB -- RangeRelation." +
-      "estimatedSize (what maxBytes is actually checked against) adds JVM object/array " +
-      "overhead and the index's own per-row bookkeeping on top of this.")
+      f"content alone is about ${groupMb(wideRowBytes)}%.1f MB -- shown for scale only. " +
+      "RangeRelation.indexEstimatedSize (what maxBytes is actually checked against) never " +
+      "looks at this long-keyed index's row payload at all, so this wide, join-key-unrelated " +
+      "column does not count toward it.")
     manyFieldsCounts.foreach { n =>
       val types = Array[DataType](LongType, LongType, LongType) ++
         Array.fill[DataType](n)(StringType)

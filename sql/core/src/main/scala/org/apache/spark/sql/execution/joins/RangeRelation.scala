@@ -1372,17 +1372,12 @@ private[execution] case class RangeRelationBroadcastMode private (
   extends BroadcastMode with Serializable {
 
   override def transform(rows: Array[InternalRow]): RangeRelation =
-    transform(rows.iterator, Some(rows.length), copyRows = true)
+    RangeRelation(rows.iterator, buildKeys, indexKind, Some(rows.length), copyRows = true)
 
   override def transform(
       rows: Iterator[InternalRow],
-      sizeHint: Option[Long]): RangeRelation = transform(rows, sizeHint, copyRows = true)
-
-  def transform(
-      rows: Iterator[InternalRow],
-      sizeHint: Option[Long],
-      copyRows: Boolean): RangeRelation =
-    RangeRelation(rows, buildKeys, indexKind, sizeHint, copyRows)
+      sizeHint: Option[Long]): RangeRelation =
+    RangeRelation(rows, buildKeys, indexKind, sizeHint, copyRows = true)
 
   override lazy val canonicalized: RangeRelationBroadcastMode =
     RangeRelationBroadcastMode(buildKeys.map(_.canonicalized), indexKind)
