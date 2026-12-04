@@ -774,16 +774,51 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession
     // before it, a streamed row whose equi key has no buffered match at all
     // (bufferedMatches.length == 0) still called onProbe via codegen's unconditional
     // beginProbe call, which could latch buildAttempted = true and make the very next,
-    // unrelated group never get indexed. e_id = -1 never matches any spans row
-    // (equiKeyBuckets' real keys are 0 until equiKeyBuckets), sorts before every real
-    // group, and is immediately followed (in sort order) by e_id = 0's large indexed group.
-    import testImplicits._
-    val unmatchedRow = Seq((-1L, 0L)).toDF("e_id", "event_pt")
-    val events = unmatchedRow.unionByName(largeGroupEvents())
-    val spans = largeGroupSpans()
+    // unrelated group never get indexed. Uses a single equi key (0) and a single shuffle
+    // partition -- not the suite's usual equiKeyBuckets = 20 groups -- and asserts
+    // numRangeIndexedGroups == 1 exactly: with 20 groups and only one of them adjacent to the
+    // poisoning row, the other 19 would still get indexed even with the bug reintroduced, so
+    // a loose sum > 0 check (as this test originally had) would never actually fail. Covers
+    // both an unmatched key (-1) and a NULL key immediately preceding the real group, each
+    // sorting before it (NULLS FIRST, then ascending).
+    // id % 1, not a literal: a hardcoded constant key is foldable, and FoldablePropagation
+    // substitutes it for every reference to the column, collapsing the equi-join condition
+    // down to a one-sided filter with no attribute from the other side -- no longer
+    // recognizable as an equi-join key at all, so the planner falls back to a
+    // BroadcastNestedLoopJoin instead of SortMergeJoinExec. id % 1 always evaluates to 0 too,
+    // but depends on a column reference, so it is never classified as foldable.
+    val spans = spark.range(largeGroupSize.toLong).selectExpr(
+      "id % 1 as s_id",
+      s"id * $rangeSpanWidth as lo",
+      s"id * $rangeSpanWidth + ${rangeSpanWidth - 1} as hi")
+    val matchedEvents = spark.range(probesPerGroup.toLong).selectExpr(
+      "id % 1 as e_id",
+      s"(id % $largeGroupSize) * $rangeSpanWidth + ${rangeSpanWidth / 2} as event_pt")
+    val precedingRows = spark.sql(
+      "select * from values (cast(-1 as bigint), cast(0 as bigint)), " +
+        "(cast(null as bigint), cast(0 as bigint)) as t(e_id, event_pt)")
+    val events = precedingRows.unionByName(matchedEvents)
     val cond = pointCond(events, spans)
+    val configs = smjConfigs.filterNot(_._1 == SQLConf.SHUFFLE_PARTITIONS.key) :+
+      (SQLConf.SHUFFLE_PARTITIONS.key -> "1")
+    // joined is a def, not a val: a val would memoize its first-accessed executedPlan (built
+    // under the -1 baseline config below) and keep returning that same disabled-index plan
+    // once the config flips back to enabled -- see assertDirectIndexProbe's own doc above.
     def joined: DataFrame = events.hint("merge").join(spans.hint("merge"), cond, "left")
-    checkAgainstBaseline(joined, smjConfigs, expectIndexed = true)
+    val baseline = withSQLConf(
+      configs :+ SQLConf.SORT_MERGE_JOIN_RANGE_INDEX_THRESHOLD.key -> "-1": _*) {
+      joined.collect()
+    }
+    withSQLConf(configs: _*) {
+      val df = joined
+      val plan = df.queryExecution.executedPlan
+      val smj = collectSortMergeJoin(plan)
+      assert(smj.nonEmpty, plan)
+      checkAnswer(df, baseline)
+      assert(smj.map(_.metrics("numRangeIndexedGroups").value).sum == 1,
+        s"expected exactly the one real group to be indexed, not poisoned by the " +
+          s"preceding unmatched/NULL-key rows:\n$plan")
+    }
   }
 
   test("sort merge point-in-range inner join engages the index for Double range keys, " +
@@ -806,16 +841,24 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession
 
   test("sort merge point-in-range inner join engages the index for a UTF8_LCASE string " +
     "range key") {
+    // Spans use an 'A' prefix, events a lowercase 'a' prefix on the same digit suffix: under
+    // UTF8_BINARY ordering 'a' (0x61) sorts strictly after 'A' (0x41), so every probe would
+    // compare >= every span's lo but never <= any span's hi, producing zero matches; only
+    // under genuine UTF8_LCASE case-insensitive comparison do these actually overlap. A test
+    // using the same case on both sides (as this one originally did) can't tell a correctly
+    // collation-aware index from one that silently fell back to binary ordering internally,
+    // since plain digits have no case to get wrong.
     val spans = spark.range(equiKeyBuckets.toLong * probesPerGroup).selectExpr(
       s"id % $equiKeyBuckets as s_id",
-      s"lpad(cast((id div $equiKeyBuckets) * $rangeSpanWidth as string), 6, '0') " +
+      s"concat('A', lpad(cast((id div $equiKeyBuckets) * $rangeSpanWidth as string), 6, '0')) " +
         "collate UTF8_LCASE as lo",
-      s"lpad(cast((id div $equiKeyBuckets) * $rangeSpanWidth + ${rangeSpanWidth - 1} " +
-        "as string), 6, '0') collate UTF8_LCASE as hi")
+      s"concat('A', lpad(cast((id div $equiKeyBuckets) * $rangeSpanWidth + " +
+        s"${rangeSpanWidth - 1} as string), 6, '0')) collate UTF8_LCASE as hi")
     val events = spark.range(equiKeyBuckets.toLong * probesPerGroup).selectExpr(
       s"id % $equiKeyBuckets as e_id",
-      s"lpad(cast(((id div $equiKeyBuckets) % $probesPerGroup) * $rangeSpanWidth + " +
-        s"${rangeSpanWidth / 2} as string), 6, '0') collate UTF8_LCASE as event_pt")
+      s"concat('a', lpad(cast(((id div $equiKeyBuckets) % $probesPerGroup) * " +
+        s"$rangeSpanWidth + ${rangeSpanWidth / 2} as string), 6, '0')) " +
+        "collate UTF8_LCASE as event_pt")
     val cond = pointCond(events, spans)
     checkAgainstBaseline(
       events.hint("merge").join(spans.hint("merge"), cond), smjConfigs, expectIndexed = true)
@@ -847,25 +890,56 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession
 
   test("sort merge point-in-range inner join: NULL buffered range bounds mixed into an " +
     "otherwise-valid indexed group") {
+    // Disables constraint propagation: otherwise InferFiltersFromConstraints infers
+    // IsNotNull(lo)/IsNotNull(hi) from this inner join's own condition and pushes them below
+    // spans, filtering nullSpans out before it ever reaches SMJ's bufferedMatches (the same
+    // reason the NULL-range-key test above uses an outer join instead). Disabling the rule
+    // here, rather than switching join types, is what actually lets a NULL buffered bound
+    // reach RangeGroupProbe.build/RangeRelation's index-building path.
     val nullSpans = spark.range(equiKeyBuckets.toLong).selectExpr(
       "id as s_id", "CAST(NULL AS BIGINT) as lo", "CAST(NULL AS BIGINT) as hi")
     val spans = largeGroupSpans().unionByName(nullSpans)
     val events = largeGroupEvents()
     val cond = pointCond(events, spans)
     checkAgainstBaseline(
-      events.hint("merge").join(spans.hint("merge"), cond), smjConfigs, expectIndexed = true)
+      events.hint("merge").join(spans.hint("merge"), cond),
+      smjConfigs :+ (SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false"),
+      expectIndexed = true)
   }
 
   test("sort merge point-in-range inner join completes under LIMIT while an index is " +
     "in use") {
-    val events = largeGroupEvents()
-    val spans = largeGroupSpans()
+    // largeGroupEvents()/largeGroupSpans() would not actually exercise this: every streamed
+    // row there hits its span, so LIMIT(5) stops after only 5 probes -- far below
+    // MIN_PROBES_BEFORE_BUILD (128) -- leaving numRangeIndexedGroups at 0 and never building
+    // an index to begin with. Uses a single equi key and a single shuffle partition instead,
+    // with more rows available (300) than the limit (200) asks for, so the limit actually
+    // cuts the stream short after the probe gate has already been crossed, exercising
+    // TaskCompletionListener/shouldStop() cleanup while a group's index is still held.
+    val groupSize = 30
+    val reuse = 300
+    val limit = 200
+    // id % 1, not a literal constant -- see the poisoning test above for why a hardcoded
+    // constant key gets folded away, losing the equi-join entirely.
+    val spans = spark.range(groupSize.toLong).selectExpr(
+      "id % 1 as s_id",
+      s"id * $rangeSpanWidth as lo",
+      s"id * $rangeSpanWidth + ${rangeSpanWidth - 1} as hi")
+    val events = spark.range(reuse.toLong).selectExpr(
+      "id % 1 as e_id",
+      s"(id % $groupSize) * $rangeSpanWidth + ${rangeSpanWidth / 2} as event_pt")
     val cond = pointCond(events, spans)
-    withSQLConf(smjConfigs: _*) {
-      val limited = events.hint("merge").join(spans.hint("merge"), cond).limit(5)
+    val configs = smjConfigs.filterNot(_._1 == SQLConf.SHUFFLE_PARTITIONS.key) :+
+      (SQLConf.SHUFFLE_PARTITIONS.key -> "1")
+    withSQLConf(configs: _*) {
+      val limited = events.hint("merge").join(spans.hint("merge"), cond).limit(limit)
       val plan = limited.queryExecution.executedPlan
-      assert(collectSortMergeJoin(plan).nonEmpty, plan)
-      assert(limited.collect().length == 5)
+      val smj = collectSortMergeJoin(plan)
+      assert(smj.nonEmpty, plan)
+      assert(limited.collect().length == limit)
+      assert(smj.map(_.metrics("numRangeIndexedGroups").value).sum > 0,
+        s"expected the range index to actually be in use before LIMIT cuts the stream " +
+          s"short (numRangeIndexedGroups was 0):\n$plan")
     }
   }
 
