@@ -209,11 +209,11 @@ private[joins] object RangeGroupProbe extends Logging {
 
     /**
      * Fixed per-row overhead of the index's own bookkeeping arrays once built - `lows`/`highs`/
-     * `maxHighs` for an interval index, or just the key array for a point index - separate
-     * from the row data itself, which `estimatedRetainedBytes`/`peakBuildBytes` account for via
-     * the group's real, already-measured buffered-row byte count rather than a schema guess, and
-     * from the `Array[InternalRow]` reference slot, which those two methods add separately. For
-     * `usesLongKeys`, where every bound is a primitive long, this matches
+     * `maxHighs` for an interval index, or just the key array for a point index. Under
+     * zero-copy indexing the row's own payload is never counted here at all - only the index's
+     * key storage and, separately, the `Array[InternalRow]` reference slot that
+     * `estimatedRetainedBytes`/`peakBuildBytes` add on top of this. For `usesLongKeys`, where
+     * every bound is a primitive long, this matches
      * `LongIntervalIndex`/`LongPointIndex`'s zero-copy `indexEstimatedSize` (itself fixed O(1)
      * arithmetic, not `SizeEstimator`-based) up to a small, size-independent constant from the
      * backing arrays' own object headers - negligible next to the per-row term; see
@@ -238,8 +238,8 @@ private[joins] object RangeGroupProbe extends Logging {
      * the raw key value via `InternalRow.copyValue` - a cost that scales with the key's width
      * (e.g. a `StringType` range bound) - which `keyOverhead` alone does not capture. Since the
      * key is a subset of the row, the group's own already-measured average buffered-row size
-     * (`bufferSize / length`) is a conservative, pre-`transform()` proxy for it that
-     * never under-counts.
+     * (`bufferSize / length`) is a conservative, pre-build proxy for it that never
+     * under-counts.
      */
     private def perRowKeyBytes(matches: ExternalAppendOnlyUnsafeRowArray): Long = {
       if (usesLongKeys) {

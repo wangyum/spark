@@ -1327,12 +1327,10 @@ object SQLConf {
         "condition's own short-circuit evaluation. Supported on both interpreted and " +
         "whole-stage codegen paths. Unlike the broadcast range join " +
         "(spark.sql.join.broadcastRangeJoin.enabled), this does not change the chosen join " +
-        "strategy or its planning-time cost estimate. The index only narrows which buffered " +
-        "rows reach the original join condition, which still re-filters every candidate it " +
-        "returns; a correct index implementation can therefore only ever cost extra " +
-        "filtering, never drop a real match, but that guarantee rests on the index " +
-        "implementation being correct, not on anything architectural. This is disabled by " +
-        "default. Set to a non-negative value to enable range indexing.")
+        "strategy or its planning-time cost estimate. The index returns a superset of " +
+        "candidate buffered rows, and the original join condition is still re-evaluated on " +
+        "every candidate to enforce exact predicate semantics. This is disabled by default. " +
+        "Set to a non-negative value to enable range indexing.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf
