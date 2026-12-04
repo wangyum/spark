@@ -538,10 +538,8 @@ object ExtractRangeJoinKeys extends PredicateHelper {
    * The first pair of range predicates whose `shape` regrouping holds and
    * whose keys evaluate one side each. `place` settles the orientation,
    * `supportedKeys` the eligibility; a rejected pair stays on the condition.
+   * `canEvaluate(expr, attrs: AttributeSet)` below is inherited from `PredicateHelper`.
    */
-  private def canEvaluate(expr: Expression, attrs: AttributeSet): Boolean =
-    expr.references.subsetOf(attrs)
-
   private def pairJoin(
       rangePreds: Seq[(DataType, Expression, Expression, Boolean)],
       leftOutput: AttributeSet,

@@ -56,7 +56,13 @@ case class SortMergeJoinExec(
         // Not exclusive of numRangeIndexedGroups: a group already indexed can later revert to
         // a linear scan (RangeGroupProbe.Session.releaseForSpill) and increment both.
         "numRangeIndexFallbackGroups" ->
-          SQLMetrics.createMetric(sparkContext, "number of range-index fallback groups"))
+          SQLMetrics.createMetric(sparkContext, "number of range-index fallback groups"),
+        // A subset of numRangeIndexFallbackGroups: counts only the groups that fell back
+        // because the index build itself threw, distinguishing a real bug from the ordinary,
+        // expected declines (below threshold, over the memory budget, spill-backed group) that
+        // also increment numRangeIndexFallbackGroups.
+        "numRangeIndexBuildErrors" ->
+          SQLMetrics.createMetric(sparkContext, "number of range-index build errors"))
     } else {
       Map.empty[String, SQLMetric]
     }
@@ -216,7 +222,8 @@ case class SortMergeJoinExec(
       RangeGroupProbe.SessionFactory(
         spec,
         longMetric("numRangeIndexedGroups"),
-        longMetric("numRangeIndexFallbackGroups"))
+        longMetric("numRangeIndexFallbackGroups"),
+        longMetric("numRangeIndexBuildErrors"))
     }
 
   override def supportCodegen: Boolean = joinType match {

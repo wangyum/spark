@@ -191,12 +191,14 @@ private[joins] object RangeIndex {
    * stay exact; tiny dimension tables otherwise spend more on walk setup
    * than a nested loop pass over the same handful of rows.
    *
-   * Independent of `RangeGroupProbe.Spec.threshold` (also 16 by default): that one gates
-   * whether `RangeGroupProbe` builds a per-equi-key-group index for sort-merge join at all,
-   * while this one is an internal fast path inside an already-built `overlapping()` call, used
-   * by both that path and `BroadcastRangeJoinExec` (whose build side has no row-count gate of
-   * its own, so a tiny broadcast table routinely lands here). The two share a default value by
-   * coincidence, not because they are the same knob.
+   * Independent of `RangeGroupProbe.Spec.threshold` (disabled by default, and only ever
+   * reaching 16 if an operator opts in by setting
+   * `spark.sql.join.sortMergeJoin.rangeIndex.threshold` to that value): that one gates whether
+   * `RangeGroupProbe` builds a per-equi-key-group index for sort-merge join at all, while this
+   * one is an internal fast path inside an already-built `overlapping()` call, used by both
+   * that path and `BroadcastRangeJoinExec` (whose build side has no row-count gate of its own,
+   * so a tiny broadcast table routinely lands here). The two are unrelated knobs that happen
+   * to use the same constant.
    */
   val SMALL_BUILD_OVERLAP_ROWS: Int = 16
 

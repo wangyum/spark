@@ -182,8 +182,11 @@ class ExternalAppendOnlyUnsafeRowArraySuite extends SparkFunSuite with LocalSpar
     // SortMergeJoinExec.resetBufferedGroup between equi-key groups sharing one buffered array)
     // has reset this to exactly the new group's own bytes, with no carryover from a prior,
     // differently-sized group. Exercise that exact clear()-then-reuse pattern with rows of two
-    // different widths, so a regression in either reset site (clear() or add()'s spill-switch
-    // branch) would surface as a wrong total here instead of silently matching by coincidence.
+    // different widths, so a regression in clear()'s reset would surface as a wrong total here
+    // instead of silently matching by coincidence. add()'s own, separate spill-switch reset is
+    // covered by the next test below, not this one: this array's inMemoryThreshold (10) is
+    // never crossed by the 5-then-3 rows added here, so it never switches to spill-backed
+    // storage at all.
     withExternalArray(inMemoryThreshold = 10, spillThreshold = 100) { array =>
       assert(array.bufferSize == 0, "a fresh array must report zero buffered bytes")
 
@@ -209,6 +212,24 @@ class ExternalAppendOnlyUnsafeRowArraySuite extends SparkFunSuite with LocalSpar
       assert(array.bufferSize == wideRows * wideRowBytes.toLong,
         "bufferSize after clear()-and-reuse must reflect only the new batch's rows, with no " +
           "carryover from the earlier, differently-sized batch")
+    }
+  }
+
+  test("bufferSize resets to zero when add() switches the array to spill-backed storage") {
+    // add()'s own separate reset site (as opposed to clear()'s, covered above): once a row
+    // pushes numRows to or past inMemoryThreshold, add() copies the in-memory rows into a new
+    // UnsafeExternalSorter and must zero inMemoryBufferSizeInBytes at that same moment, or
+    // bufferSize would keep double-reporting bytes that are no longer tracked in
+    // inMemoryBuffer. add()'s switch condition (`numRows < numRowsInMemoryBufferThreshold`) is
+    // checked before numRows is incremented, so with inMemoryThreshold = 5, rows 1-5 all still
+    // land in memory and only the 6th forces the switch -- 5 rows alone would not trigger it.
+    withExternalArray(inMemoryThreshold = 5, spillThreshold = 100) { array =>
+      populateRows(array, 6)
+      assert(array.isSpillBacked,
+        "test setup must actually force the in-memory-to-spill-backed switch")
+      assert(array.bufferSize == 0,
+        "bufferSize must reset to zero once add() switches the array to spill-backed storage, " +
+          "not keep reporting the now-migrated in-memory rows' stale byte count")
     }
   }
 

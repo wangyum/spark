@@ -203,7 +203,12 @@ trait PredicateHelper extends AliasHelper with Logging {
    * - `canEvaluate(Literal(1), R)` returns `true` as literals CAN be evaluated on any plan
    */
   protected def canEvaluate(expr: Expression, plan: LogicalPlan): Boolean =
-    expr.references.subsetOf(plan.outputSet)
+    canEvaluate(expr, plan.outputSet)
+
+  /** Same check as above, for a caller that already has an `AttributeSet` (e.g. a physical
+   * operator, which rarely carries a `LogicalPlan`) rather than a `LogicalPlan`. */
+  protected def canEvaluate(expr: Expression, outputSet: AttributeSet): Boolean =
+    expr.references.subsetOf(outputSet)
 
   /**
    * Returns true iff `expr` could be evaluated as a condition within join.

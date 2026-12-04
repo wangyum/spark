@@ -99,7 +99,8 @@ private[joins] object RangeGroupProbe extends Logging {
   def build(
       matches: ExternalAppendOnlyUnsafeRowArray,
       spec: Spec,
-      consumer: MemoryConsumer): Handle = {
+      consumer: MemoryConsumer,
+      onBuildError: Throwable => Unit = null): Handle = {
     val n = matches.length
     if (!spec.isEligible(matches)) {
       return null
@@ -165,8 +166,12 @@ private[joins] object RangeGroupProbe extends Logging {
     } catch {
       case NonFatal(e) =>
         if (heldBytes > 0) consumer.freeMemory(heldBytes)
-        logWarning(log"range index build failed for a buffered group of " +
-          log"${MDC(NUM_ROWS, n)} rows; falling back to a linear scan", e)
+        if (onBuildError != null) {
+          onBuildError(e)
+        } else {
+          logWarning(log"range index build failed for a buffered group of " +
+            log"${MDC(NUM_ROWS, n)} rows; falling back to a linear scan", e)
+        }
         null
     }
   }
@@ -304,8 +309,10 @@ private[joins] object RangeGroupProbe extends Logging {
   final case class SessionFactory(
       spec: Spec,
       numIndexedMetric: SQLMetric = null,
-      numFallbackMetric: SQLMetric = null) extends Serializable {
-    def createSession(): Session = Session(spec, numIndexedMetric, numFallbackMetric)
+      numFallbackMetric: SQLMetric = null,
+      numErrorMetric: SQLMetric = null) extends Serializable {
+    def createSession(): Session =
+      Session(spec, numIndexedMetric, numFallbackMetric, numErrorMetric)
   }
 
   final class Handle private[RangeGroupProbe] (
@@ -336,7 +343,8 @@ private[joins] object RangeGroupProbe extends Logging {
       taskContext: TaskContext,
       val spec: Spec,
       numIndexedMetric: SQLMetric = null,
-      numFallbackMetric: SQLMetric = null)
+      numFallbackMetric: SQLMetric = null,
+      numErrorMetric: SQLMetric = null)
     extends MemoryConsumer(taskContext.taskMemoryManager(), MemoryMode.ON_HEAP) with Logging {
 
     /**
@@ -365,7 +373,27 @@ private[joins] object RangeGroupProbe extends Logging {
     private[this] var probing: Boolean = false
     private[this] var pendingSpill: Boolean = false
 
+    /** Whether a build-failure stack trace has already been logged at WARN for this task;
+     * past the first one, further failures in the same task log at DEBUG instead, so a
+     * recurring build-time bug across many groups in a skewed job doesn't flood the log with
+     * duplicate stack traces. `numErrorMetric` still counts every occurrence either way. */
+    private[this] var loggedBuildFailure: Boolean = false
+
     taskContext.addTaskCompletionListener[Unit](_ => resetGroup())
+
+    private def onBuildError(matches: ExternalAppendOnlyUnsafeRowArray): Throwable => Unit = {
+      e =>
+        if (numErrorMetric != null) numErrorMetric += 1
+        if (!loggedBuildFailure) {
+          loggedBuildFailure = true
+          logWarning(log"range index build failed for a buffered group of " +
+            log"${MDC(NUM_ROWS, matches.length)} rows; falling back to a linear scan " +
+            log"(further build failures in this task are logged at DEBUG)", e)
+        } else {
+          logDebug(s"range index build failed for a buffered group of ${matches.length} " +
+            "rows; falling back to a linear scan (already logged once at WARN for this task)")
+        }
+    }
 
     /**
      * Called once per streamed row probing the buffered group, before `beginProbe`/
@@ -401,7 +429,7 @@ private[joins] object RangeGroupProbe extends Logging {
       }
       probeCount += 1
       if (probeCount >= MIN_PROBES_BEFORE_BUILD) {
-        currentHandle = build(matches, spec, this)
+        currentHandle = build(matches, spec, this, onBuildError(matches))
         if (currentHandle != null) {
           buildAttempted = true
           if (numIndexedMetric != null) numIndexedMetric += 1
@@ -558,11 +586,12 @@ private[joins] object RangeGroupProbe extends Logging {
     def apply(
         spec: Spec,
         numIndexedMetric: SQLMetric = null,
-        numFallbackMetric: SQLMetric = null): Session = {
+        numFallbackMetric: SQLMetric = null,
+        numErrorMetric: SQLMetric = null): Session = {
       val taskContext = TaskContext.get()
       require(taskContext != null,
         "RangeGroupProbe.Session must be constructed within an active Spark task")
-      new Session(taskContext, spec, numIndexedMetric, numFallbackMetric)
+      new Session(taskContext, spec, numIndexedMetric, numFallbackMetric, numErrorMetric)
     }
   }
 }

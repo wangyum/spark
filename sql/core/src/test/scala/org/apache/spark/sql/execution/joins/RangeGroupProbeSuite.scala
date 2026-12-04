@@ -19,12 +19,16 @@ package org.apache.spark.sql.execution.joins
 
 import java.util.Properties
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark._
 import org.apache.spark.memory.{MemoryConsumer, MemoryMode, MemoryTestingUtils, TaskMemoryManager,
   TestMemoryManager}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, RowOrdering, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, LeafExpression,
+  RowOrdering, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray, RowIterator}
@@ -66,6 +70,28 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
       threshold: Int,
       maxBytes: Option[Long] = None): RangeGroupProbe.Spec =
     pointInRangeSpecWithBufferOutput(threshold, Seq(bufferId, bufferP), maxBytes)
+
+  /** A build key that always throws on evaluation, for exercising `RangeGroupProbe.build`'s
+   * own exception handling without needing a genuinely pathological real range key. */
+  private case object ThrowingBuildKey extends LeafExpression {
+    override def dataType: DataType = LongType
+    override def nullable: Boolean = false
+    override def eval(input: InternalRow): Any =
+      throw new RuntimeException("injected range index build failure")
+    override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+      throw new UnsupportedOperationException("not exercised by this suite's interpreted-only " +
+        "build() calls")
+  }
+
+  /** A point-index `Spec` whose single build key always throws when evaluated during index
+   * construction, forcing `RangeGroupProbe.build` into its `NonFatal` catch block. */
+  private def throwingPointSpec(threshold: Int): RangeGroupProbe.Spec =
+    new RangeGroupProbe.Spec(
+      Seq(ThrowingBuildKey),
+      Seq(streamId),
+      RangeProbeKind.Point(isUpTo = true, strict = false),
+      threshold,
+      Long.MaxValue)
 
   /** Probes `array` `MIN_PROBES_BEFORE_BUILD` times, leaving `session` with an indexed group. */
   private def probeThroughGate(
@@ -574,15 +600,63 @@ class RangeGroupProbeSuite extends SparkFunSuite with LocalSparkContext {
     // `matches.length >= spec.threshold` directly -- which at the legal threshold=0
     // configuration evaluates `0 >= 0`, wrongly counting and logging a fallback for a group
     // that was never a real candidate. Both now share `rowCountRulesOut`, so this must hold.
+    //
+    // Asserted directly against Spec's own methods below, not only via Session.onProbe: a
+    // later, unrelated fix (onProbe's own `matches.length == 0` short-circuit, added to stop
+    // an empty probe from poisoning the next group's buildAttempted state) now intercepts
+    // onProbe before it ever reaches declineBuild for an empty array, so an onProbe-only
+    // assertion here would keep passing even if rowCountRulesOut/declineBuild's own
+    // threshold=0 sync regressed back to the old bare `matches.length >= spec.threshold`
+    // check. The onProbe assertion is kept too, but only for what it actually covers: that an
+    // empty probe is inert.
     withRowArray(inMemoryRows = 1000, totalRows = 0) { (array, _) =>
       assert(array.length == 0, "test setup needs a permanently empty group")
+      val spec = pointInRangeSpec(threshold = 0)
+      assert(spec.rowCountRulesOut(array),
+        "a permanently empty group must be ruled out regardless of threshold")
+      assert(!spec.isEligible(array),
+        "a permanently empty group must never be eligible, even at threshold=0")
+
       val fallbackMetric = SQLMetrics.createMetric(sc, "fallback")
-      val session = RangeGroupProbe.Session(
-        pointInRangeSpec(threshold = 0), numFallbackMetric = fallbackMetric)
+      val session = RangeGroupProbe.Session(spec, numFallbackMetric = fallbackMetric)
       session.onProbe(array)
       assert(fallbackMetric.value == 0,
-        "a permanently empty group must never be counted as a declined build, even at " +
-          "threshold=0")
+        "an empty probe must be inert and never touch the fallback metric")
+    }
+  }
+
+  test("a build-time exception counts a dedicated error metric and logs a full stack trace " +
+    "only once per task, DEBUG afterward, across multiple failing groups") {
+    withRowArray(inMemoryRows = 1000, totalRows = 10) { (array, _) =>
+      val spec = throwingPointSpec(threshold = 2)
+      val errorMetric = SQLMetrics.createMetric(sc, "errors")
+      val fallbackMetric = SQLMetrics.createMetric(sc, "fallback")
+      val session = RangeGroupProbe.Session(
+        spec, numFallbackMetric = fallbackMetric, numErrorMetric = errorMetric)
+
+      val logAppender = new LogAppender("range index build failure")
+      logAppender.setThreshold(Level.DEBUG)
+      withLogAppender(logAppender, level = Some(Level.DEBUG)) {
+        // First group: the one build attempt this group ever gets throws.
+        probeThroughGate(session, array)
+        // A real group boundary, exactly like SortMergeJoinScanner.resetBufferedGroup -- the
+        // second group below is a fresh build attempt, not a retry of the first's.
+        session.resetGroup()
+        probeThroughGate(session, array)
+      }
+
+      assert(errorMetric.value == 2,
+        "both groups' build failures must be counted, not just the first")
+      assert(fallbackMetric.value == 2,
+        "a build failure is still an ordinary fallback from the caller's point of view")
+      val buildFailureEvents = logAppender.loggingEvents.filter(
+        _.getMessage.getFormattedMessage.contains("range index build failed"))
+      assert(buildFailureEvents.count(_.getLevel == Level.WARN) == 1,
+        s"expected exactly one WARN-level build-failure log for this task, got: " +
+          buildFailureEvents.map(e => (e.getLevel, e.getMessage.getFormattedMessage)))
+      assert(buildFailureEvents.count(_.getLevel == Level.DEBUG) == 1,
+        s"expected the second group's build failure to log at DEBUG instead, got: " +
+          buildFailureEvents.map(e => (e.getLevel, e.getMessage.getFormattedMessage)))
     }
   }
 
