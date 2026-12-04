@@ -823,11 +823,17 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession
 
   test("sort merge point-in-range inner join engages the index for Double range keys, " +
     "including NaN/-0.0/+0.0/Infinity") {
+    // Edge values on both sides: events (probe) alone would only exercise NaN/-0.0/Infinity
+    // as probe keys, not as build-side bounds, leaving LongIntervalIndex.apply's handling of
+    // them as lo/hi untested.
     import testImplicits._
+    val spansEdgeRows =
+      Seq((0L, Double.NaN, Double.NaN), (0L, -0.0d, 0.0d)).toDF("s_id", "lo", "hi")
     val spans = spark.range(equiKeyBuckets.toLong * probesPerGroup).selectExpr(
       s"id % $equiKeyBuckets as s_id",
       s"cast((id div $equiKeyBuckets) * $rangeSpanWidth as double) as lo",
       s"cast((id div $equiKeyBuckets) * $rangeSpanWidth + ${rangeSpanWidth - 1} as double) as hi")
+      .unionByName(spansEdgeRows)
     val edgeRows = Seq(
       (0L, Double.NaN), (0L, -0.0d), (0L, 0.0d),
       (0L, Double.PositiveInfinity), (0L, Double.NegativeInfinity)).toDF("e_id", "event_pt")
@@ -943,8 +949,12 @@ class SortMergeJoinRangeIndexSuite extends QueryTest with SharedSparkSession
     }
   }
 
-  test("sort merge point-in-range inner join engages the index under AQE with skew-join " +
-    "handling enabled") {
+  test("sort merge point-in-range inner join engages the index under AQE") {
+    // equiKeyBuckets' 20 evenly-sized groups never actually cross OptimizeSkewedJoin's
+    // threshold, so this does not exercise a real skew split (and SKEW_JOIN_ENABLED stays at
+    // its own AQE-on default of true regardless, requiring no explicit config here) -- just
+    // that indexing still engages once AQE is responsible for planning/finalizing the stage.
+    //
     // Not routed through checkAgainstBaseline: that helper reads smj's metrics from a
     // SortMergeJoinExec reference captured from executedPlan *before* triggering execution,
     // which is fine for a non-adaptive plan (a fixed object throughout), but under AQE the
