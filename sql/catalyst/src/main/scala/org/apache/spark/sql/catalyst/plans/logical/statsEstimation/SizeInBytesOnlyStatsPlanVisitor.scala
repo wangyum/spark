@@ -68,6 +68,12 @@ object SizeInBytesOnlyStatsPlanVisitor extends LogicalPlanVisitor[Statistics] {
     }
   }
 
+  override def visitPartialAggregate(p: PartialAggregate): Statistics = {
+    val childSize = p.child.stats.sizeInBytes
+    val scaled = visitUnaryNode(p)
+    scaled.copy(sizeInBytes = scaled.sizeInBytes.min(childSize))
+  }
+
   override def visitDistinct(p: Distinct): Statistics = visitUnaryNode(p)
 
   override def visitExcept(p: Except): Statistics = p.left.stats.copy()

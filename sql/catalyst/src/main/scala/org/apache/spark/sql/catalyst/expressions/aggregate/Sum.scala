@@ -21,7 +21,7 @@ import org.apache.spark.QueryContext
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{EvalMode, _}
-import org.apache.spark.sql.catalyst.trees.{UnaryLike}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{SUM, TreePattern}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -52,7 +52,8 @@ case class Sum(
   extends DeclarativeAggregate
   with ImplicitCastInputTypes
   with UnaryLike[Expression]
-  with SupportQueryContext {
+  with SupportQueryContext
+  with SplittableAggregate {
 
   def this(child: Expression) = this(child, NumericEvalContext.fromSQLConf(SQLConf.get))
 
@@ -186,6 +187,78 @@ case class Sum(
       case _ if shouldTrackIsEmpty =>
         If(isEmpty, Literal.create(null, resultType), sum)
       case _ => sum
+    }
+  }
+
+  override def isSplittable: Boolean = child.dataType.isInstanceOf[NumericType]
+
+  override def needsMultiplicity: Boolean = true
+
+  override lazy val partialAggregateFunction: SplittableAggregate =
+    if ((evalContext.evalMode == EvalMode.ANSI || evalContext.evalMode == EvalMode.TRY) &&
+        resultType.isInstanceOf[IntegralType]) {
+      val deferred = CurrentOrigin.withOrigin(origin)(DeferredIntegralSum(child, evalContext))
+      deferred.copyTagsFrom(this)
+      deferred
+    } else {
+      this
+    }
+
+  override def rewriteMerged(
+      ae: AggregateExpression,
+      bufferAttrsOpt: Option[Seq[Attribute]],
+      mults: Seq[Expression]): Expression = {
+    if (resultType == DoubleType ||
+        (resultType == LongType && evalContext.evalMode == EvalMode.LEGACY)) {
+      if (bufferAttrsOpt.isEmpty && mults.isEmpty) {
+        return ae
+      }
+      val baseExpr: Expression = bufferAttrsOpt match {
+        case Some(Seq(sumBuf)) => sumBuf
+        case _ => if (child.dataType == resultType) child else child.cast(resultType)
+      }
+      val scaled = mults.foldLeft(baseExpr) { (s, m) =>
+        if (resultType == DoubleType) {
+          SplittableAggregate.scaleDouble(s, m)
+        } else {
+          Multiply(s, m, SplittableAggregate.legacyEvalContext)
+        }
+      }
+      val newSum = CurrentOrigin.withOrigin(origin)(Sum(scaled, evalContext))
+      newSum.copyTagsFrom(this)
+      SplittableAggregate.wrapComplete(ae, newSum)
+    } else {
+      super.rewriteMerged(ae, bufferAttrsOpt, mults)
+    }
+  }
+
+  override def supportsMergeBuffer: Boolean = resultType.isInstanceOf[DecimalType]
+
+  override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] = {
+    require(supportsMergeBuffer,
+      s"Sum.scaleBuffer only supports Decimal Sum (got ${child.dataType}, " +
+        s"evalMode=${evalContext.evalMode}); use rewriteMerged.")
+    require(bufferExprs.length == aggBufferAttributes.length,
+      s"Sum.scaleBuffer expects ${aggBufferAttributes.length} buffer expressions, " +
+        s"got ${bufferExprs.length}.")
+    val dt = resultType.asInstanceOf[DecimalType]
+    val Seq(sumBuf, isEmptyBuf) = bufferExprs
+    val scaled = SplittableAggregate.scaleDecimal(sumBuf, mult, dt)
+    Seq(If(isEmptyBuf, Literal.default(dt), scaled), isEmptyBuf)
+  }
+
+  override def liftSingleRow: Seq[Expression] = {
+    require(supportsMergeBuffer,
+      s"Sum.liftSingleRow only supports Decimal Sum (got ${child.dataType}, " +
+        s"evalMode=${evalContext.evalMode}); use rewriteMerged.")
+    if (child.nullable) {
+      val nonNull = KnownNotNull(child)
+      val nonNullCasted =
+        if (nonNull.dataType == resultType) nonNull else nonNull.cast(resultType)
+      Seq(If(child.isNull, zero, nonNullCasted), child.isNull)
+    } else {
+      val casted = if (child.dataType == resultType) child else child.cast(resultType)
+      Seq(casted, Literal(false, BooleanType))
     }
   }
 

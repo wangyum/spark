@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.optimizer._
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.CatalogManager
+import org.apache.spark.sql.execution.aggregate.PushPartialAggregationThroughJoin
 import org.apache.spark.sql.execution.datasources.{MarkSingleTaskExecution, PrepareHiveScanRead, PruneFileSourcePartitions, PullOutVariantExtractions, PushVariantIntoScan, SchemaPruning, V1Writes}
 import org.apache.spark.sql.execution.datasources.v2.{GroupBasedRowLevelOperationScanPlanning, OptimizeMetadataOnlyDeleteFromTable, PrepareExternalLookupJoin, PrepareV2ScanRead, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown, V2Writes}
 import org.apache.spark.sql.execution.dynamicpruning.{CleanupDynamicPruningFilters, PartitionPruning, RowLevelOperationRuntimeGroupFiltering}
@@ -154,6 +155,8 @@ class SparkOptimizer(
         ConstantFolding,
         EliminateLimits),
       Batch("User Provided Optimizers", fixedPoint, experimentalMethods.extraOptimizations: _*),
+      Batch("Partial Aggregation Optimization", Once,
+        PushPartialAggregationThroughJoin),
       Batch("Replace CTE with Repartition", Once, ReplaceCTERefWithRepartition),
       Batch("Replace Repartition with CTE Reuse", Once, ReplaceRepartitionWithCTEReuse),
       // Must run last: it inspects the final plan shape to mark scans that can run in a single

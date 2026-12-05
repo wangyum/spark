@@ -4279,6 +4279,27 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO =
+    buildConf("spark.sql.optimizer.pushPartialAggregationThroughJoin.maxReductionRatio")
+      .internal()
+      .doc("Controls map-side partial aggregation pushdown below equi-joins (logical algebraic " +
+        "pushdown) and map-side partial deduplication before shuffle exchanges inside " +
+        "duplicate-agnostic join subtrees (LeftSemi/LeftAnti right sides, DISTINCT, and " +
+        "idempotent aggregates). Values <= 0.0 disable this optimization (default: 0.0). Values " +
+        "in (0.0, 1.0] enable it and set the maximum estimated per-partition group reduction " +
+        "ratio (estimated per-partition output groups / input rows) required for CBO to push; " +
+        "values strictly below 1.0 also require the estimated ratio to stay below the unique-key " +
+        "error band (1 - spark.sql.statistics.ndv.maxError) and the UnsafeRow byte-width " +
+        "break-even. Enabling 'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled' " +
+        "alongside this setting is strongly recommended (especially when CBO is off or column " +
+        "statistics are unavailable) so non-reducing partitions pass rows through at runtime.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doubleConf
+      .checkValue(v => v.isFinite && v <= 1.0,
+        "The max reduction ratio must be finite and at most 1.0 (<= 0.0 disables).")
+      .createWithDefault(0.0)
+
   val REMOVE_REDUNDANT_PROJECTS_ENABLED = buildConf("spark.sql.execution.removeRedundantProjects")
     .internal()
     .doc("Whether to remove redundant project exec node based on children's output and " +
@@ -12326,6 +12347,12 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def starSchemaDetection: Boolean = getConf(STARSCHEMA_DETECTION)
 
   def starSchemaFTRatio: Double = getConf(STARSCHEMA_FACT_TABLE_RATIO)
+
+  def pushPartialAggregationThroughJoinMaxReductionRatio: Double =
+    getConf(PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO)
+
+  def pushPartialAggregationThroughJoinEnabled: Boolean =
+    pushPartialAggregationThroughJoinMaxReductionRatio > 0.0
 
   def supportQuotedRegexColumnName: Boolean = getConf(SUPPORT_QUOTED_REGEX_COLUMN_NAME)
 
