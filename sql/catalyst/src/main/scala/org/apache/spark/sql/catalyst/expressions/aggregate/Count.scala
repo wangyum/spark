@@ -52,7 +52,7 @@ import org.apache.spark.sql.types._
   since = "1.0.0")
 // scalastyle:on line.size.limit
 case class Count(children: Seq[Expression]) extends DeclarativeAggregate
-  with QueryErrorsBase {
+  with QueryErrorsBase with SplittableAggregate {
 
   override def nullable: Boolean = false
 
@@ -101,6 +101,31 @@ case class Count(children: Seq[Expression]) extends DeclarativeAggregate
       Seq(
         /* count = */ If(nullableChildren.map(IsNull).reduce(Or), count, count + 1L)
       )
+    }
+  }
+
+  override def needsMultiplicity: Boolean = true
+
+  override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] =
+    Seq(SplittableAggregate.scaleCount(this, bufferExprs.head, mult))
+
+  override def liftSingleRow: Seq[Expression] = {
+    val nullableChildren = children.filter(_.nullable)
+    if (nullableChildren.isEmpty) {
+      Seq(Literal(1L))
+    } else {
+      Seq(If(nullableChildren.map(IsNull).reduce(Or), Literal(0L), Literal(1L)))
+    }
+  }
+
+  override def mergeScaled(
+      bufferAttrsOpt: Option[Seq[Attribute]],
+      mults: Seq[Expression]): AggregateFunction = {
+    if (bufferAttrsOpt.isEmpty && mults.nonEmpty && children.forall(!_.nullable)) {
+      // Every emitted multiplicity `partial_count(1)` is already a valid Count partial buffer.
+      MergeBuffer.of(this, Seq(mults.head), mults.tail, fromSingleRow = false)
+    } else {
+      super.mergeScaled(bufferAttrsOpt, mults)
     }
   }
 

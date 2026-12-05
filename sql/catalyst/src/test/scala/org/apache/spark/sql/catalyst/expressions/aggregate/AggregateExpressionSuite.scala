@@ -17,13 +17,15 @@
 
 package org.apache.spark.sql.catalyst.expressions.aggregate
 
-import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedAttribute}
+import org.apache.spark.{SparkArithmeticException, SparkFunSuite}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TypeCheckResult, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeSet, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, AttributeSet, BindReferences, Cast, EvalMode, ExpressionEvalHelper, Literal, NumericEvalContext}
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
+import org.apache.spark.sql.types.{DayTimeIntervalType, IntegerType, LongType, YearMonthIntervalType}
 
-class AggregateExpressionSuite extends SparkFunSuite {
+class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   test("test references from unresolved aggregate functions") {
     val x = UnresolvedAttribute("x")
@@ -145,5 +147,236 @@ class AggregateExpressionSuite extends SparkFunSuite {
     )
     assert(RegrIntercept(Literal(3.0D), Literal(1D)).checkInputDataTypes() ===
       TypeCheckResult.TypeCheckSuccess)
+  }
+
+  test("SPARK-38506: DeferredIntegralSum add128, scale128, signedMultiplyHigh boundaries") {
+    def unsignedLong(x: Long): BigInt = if (x >= 0) BigInt(x) else (BigInt(1) << 64) + BigInt(x)
+    def signed128(lo: Long, hi: Long): BigInt = (BigInt(hi) << 64) + unsignedLong(lo)
+    val min128 = -(BigInt(1) << 127)
+    val max128 = (BigInt(1) << 127) - 1
+
+    // 1. DeferredIntegralSum.scale128 on boundary, overflow, and null inputs (eval and codegen).
+    val scaleCases = Seq(
+      (0L, 0L, 1L),
+      (-1L, 0L, 2L),
+      (-1L, -1L, 2L),
+      (-1L, -1L, Long.MaxValue),
+      (0L, -1L, Long.MaxValue),
+      (0L, 1L, Long.MaxValue),
+      (Long.MinValue, 0L, 2L),
+      (Long.MinValue, -1L, 2L),
+      (Long.MaxValue, 0L, Long.MaxValue),
+      (0x123456789ABCDEF0L, 0L, 0x0FEDCBA987654321L),
+      (0L, Long.MinValue / 2, 2L),
+      (1L, Long.MinValue / 2, 2L),
+      (0L, Long.MinValue, 1L),
+      (-1L, -2L, (1L << 62) + 1L)
+    )
+    scaleCases.foreach { case (lo, hi, m) =>
+      val expected = signed128(lo, hi) * BigInt(m)
+      assert(expected >= min128 && expected <= max128)
+      val Seq(prodLo, prodHi) =
+        DeferredIntegralSum.scale128(Literal(lo), Literal(hi), Literal(m))
+      checkEvaluation(prodLo, expected.toLong)
+      checkEvaluation(prodHi, (expected >> 64).toLong)
+    }
+    Seq(
+      (0L, Long.MaxValue, 2L),
+      (0L, Long.MinValue, 2L),
+      (-1L, 1L, Long.MaxValue),
+      (-1L, Long.MinValue / 2 - 1L, 2L)
+    ).foreach { case (lo, hi, m) =>
+      val Seq(_, prodHi) =
+        DeferredIntegralSum.scale128(Literal(lo), Literal(hi), Literal(m))
+      checkEvaluation(prodHi, null)
+    }
+    // Empty group `(null, 0L) * m` must stay `(null, 0L)` (not `(null, null)`).
+    val Seq(emptyScaleLo, emptyScaleHi) = DeferredIntegralSum.scale128(
+      Literal.create(null, LongType), Literal(0L), Literal(5L))
+    checkEvaluation(emptyScaleLo, null)
+    checkEvaluation(emptyScaleHi, 0L)
+    // Overflowed group `(1L, null) * m` stays overflowed (`hi = null`).
+    val Seq(_, nullScaleHi) = DeferredIntegralSum.scale128(
+      Literal(1L), Literal.create(null, LongType), Literal(2L))
+    checkEvaluation(nullScaleHi, null)
+
+    // 2. DeferredIntegralSum.add128 on boundary, carry, overflow, and null inputs.
+    val addCases = Seq(
+      (1L, Long.MinValue, -1L, -1L),
+      (-2L, Long.MaxValue, 1L, 0L),
+      (1L, 0L, -1L, Long.MinValue),
+      (-1L, Long.MaxValue, 1L, Long.MinValue),
+      (-1L, -1L, 1L, -1L)
+    )
+    addCases.foreach { case (l1, h1, l2, h2) =>
+      val expected = signed128(l1, h1) + signed128(l2, h2)
+      assert(expected >= min128 && expected <= max128)
+      val (sumLo, sumHi) =
+        DeferredIntegralSum.add128(Literal(l1), Literal(h1), Literal(l2), Literal(h2))
+      checkEvaluation(sumLo, expected.toLong)
+      checkEvaluation(sumHi, (expected >> 64).toLong)
+    }
+    Seq(
+      (-1L, Long.MaxValue, 1L, 0L),
+      (0L, Long.MaxValue, 0L, Long.MaxValue),
+      (0L, Long.MinValue, -1L, -1L),
+      (0L, Long.MinValue, 0L, Long.MinValue)
+    ).foreach { case (l1, h1, l2, h2) =>
+      val (_, sumHi) =
+        DeferredIntegralSum.add128(Literal(l1), Literal(h1), Literal(l2), Literal(h2))
+      checkEvaluation(sumHi, null)
+    }
+    checkEvaluation(
+      DeferredIntegralSum.add128(
+        Literal(1L), Literal.create(null, LongType), Literal(1L), Literal(0L))._2, null)
+    checkEvaluation(
+      DeferredIntegralSum.add128(
+        Literal(1L), Literal(0L), Literal(1L), Literal.create(null, LongType))._2, null)
+
+    // 3. Identity: scale128HighExact(v, v >> 63, m) equals Math.multiplyHigh(v, m) on boundaries.
+    Seq(
+      (0L, 1L),
+      (-1L, 2L),
+      (Long.MinValue, 2L),
+      (Long.MinValue, Long.MaxValue),
+      (Long.MaxValue, Long.MaxValue)
+    ).foreach { case (v, m) =>
+      val expected = BigInt(v) * BigInt(m)
+      assert(DeferredIntegralSum.scale128HighExact(v, v >> 63, m) === (expected >> 64).toLong)
+      assert(DeferredIntegralSum.scale128HighExact(v, v >> 63, m) === Math.multiplyHigh(v, m))
+    }
+  }
+
+  test("SPARK-38506: DeferredIntegralSum 128-bit overflow latching and LEGACY guard") {
+    intercept[IllegalArgumentException] {
+      DeferredIntegralSum(Literal(1L), NumericEvalContext(EvalMode.LEGACY))
+    }
+
+    val loIn = AttributeReference("lo", LongType, nullable = true)()
+    val hiIn = AttributeReference("hi", LongType, nullable = true)()
+
+    Seq(EvalMode.ANSI, EvalMode.TRY).foreach { mode =>
+      val dis = DeferredIntegralSum(
+        Literal.create(null, LongType), NumericEvalContext(mode))
+      val mb = MergeBuffer.of(dis, Seq(loIn, hiIn))
+      val mergeBound = mb.mergeExpressions.map(
+        BindReferences.bindReference(_, mb.aggBufferAttributes ++ mb.inputAggBufferAttributes))
+      val evalBound = BindReferences.bindReference(mb.evaluateExpression, mb.aggBufferAttributes)
+
+      // 1. add128 128-bit positive overflow: (hi=Long.MaxValue, lo=-1) + (hi=0, lo=1) -> hi=null,
+      //    and hi=null must stay latched even after merging a cancelling negative value.
+      val ovfAdd = mergeBound.map(_.eval(InternalRow(-1L, Long.MaxValue, 1L, 0L)))
+      assert(ovfAdd(0) != null && ovfAdd(1) == null)
+      val afterCancel = mergeBound.map(_.eval(
+        InternalRow(ovfAdd(0), ovfAdd(1), 0L, Long.MinValue)))
+      assert(afterCancel(0) != null && afterCancel(1) == null)
+
+      // 2. Empty group `(null, 0L)` merges cleanly as identity with empty, normal, and overflow.
+      assert(mergeBound.map(_.eval(InternalRow(null, 0L, null, 0L))) === Seq(null, 0L))
+      assert(evalBound.eval(InternalRow(null, 0L)) === null)
+      assert(mergeBound.map(_.eval(InternalRow(null, 0L, 42L, 0L))) === Seq(42L, 0L))
+      assert(mergeBound.map(_.eval(InternalRow(42L, 0L, null, 0L))) === Seq(42L, 0L))
+      assert(mergeBound.map(_.eval(InternalRow(null, 0L, 1L, null))) === Seq(1L, null))
+
+      // 3. Signed high-word boundary: (hi1 = Long.MinValue, lo1 = 1) + (hi2 = -1, lo2 = -1)
+      //    equals -2^127.
+      assert(mergeBound.map(_.eval(InternalRow(1L, Long.MinValue, -1L, -1L))) ===
+        Seq(0L, Long.MinValue))
+
+      if (mode == EvalMode.ANSI) {
+        val err = intercept[SparkArithmeticException] {
+          evalBound.eval(InternalRow.fromSeq(afterCancel))
+        }
+        assert(err.getCondition === "ARITHMETIC_OVERFLOW")
+      } else {
+        assert(evalBound.eval(InternalRow.fromSeq(afterCancel)) === null)
+      }
+    }
+  }
+
+  test("SPARK-38506: pure monoid MergeBuffer type checks, resolved, canonicalized & formatting") {
+    // 1. checkInputDataTypes failures: wrong type, wrong arity, non-Long mult, non-partial/interval
+    //    splittable mult, and fromSingleRow on idempotent aggregates.
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1))).checkInputDataTypes().isFailure)
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L), Literal(2L)))
+      .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L)), Seq(Literal(1)))
+      .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(Min(Literal(1L)), Seq(Literal(1L)), fromSingleRow = true)
+      .checkInputDataTypes().isFailure)
+    // Sum(Long, ANSI/TRY) delegates partial execution to DeferredIntegralSum, and Interval
+    // Sum/Average are not splittable; direct MergeBuffer with mults/fromSingleRow must reject them.
+    val sumTryLong = Sum(Literal(1L), NumericEvalContext(EvalMode.TRY))
+    val sumAnsiLong = Sum(Literal(1L), NumericEvalContext(EvalMode.ANSI))
+    val sumYm = Sum(Literal.create(1, YearMonthIntervalType()))
+    val avgDt = Average(Literal.create(1L, DayTimeIntervalType()))
+    assert(MergeBuffer(sumTryLong, Seq(Literal(1L), Literal(false)), Seq(Literal(2L)))
+      .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(sumAnsiLong, Seq(Literal(1L)), Seq(Literal(2L)))
+      .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(sumAnsiLong, Seq(Literal(1L)), fromSingleRow = true)
+      .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(sumYm, Seq(Literal.create(1, YearMonthIntervalType())), Seq(Literal(2L)))
+      .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(avgDt, Seq(Literal.create(1L, DayTimeIntervalType()), Literal(1L)),
+      Seq(Literal(2L))).checkInputDataTypes().isFailure)
+    // Nullable LongType multiplicities must be rejected.
+    val nullableMult = AttributeReference("m_null", LongType, nullable = true)()
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L)), Seq(nullableMult))
+      .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L)), Seq(Literal.create(null, LongType)))
+      .checkInputDataTypes().isFailure)
+    // Sum.scaleBuffer and Sum.liftSingleRow must reject non-partial or non-splittable Sum directly.
+    Seq(sumTryLong, sumAnsiLong, sumYm).foreach { badSum =>
+      intercept[IllegalArgumentException](badSum.scaleBuffer(Seq(Literal(1L)), Literal(2L)))
+      intercept[IllegalArgumentException](badSum.liftSingleRow)
+    }
+    // DeferredIntegralSum.scale128HighExact rejects non-positive multiplicities (m <= 0), latching
+    // 128-bit overflow (hi = null) under TryEval.
+    Seq(0L, -1L, Long.MinValue).foreach { badM =>
+      intercept[ArithmeticException](DeferredIntegralSum.scale128HighExact(1L, 0L, badM))
+      val Seq(_, prodHi) = DeferredIntegralSum.scale128(Literal(1L), Literal(0L), Literal(badM))
+      checkEvaluation(prodHi, null)
+    }
+    // Pure monoid merge (no mults, fromSingleRow = false) still works for any SplittableAggregate.
+    assert(MergeBuffer(sumAnsiLong, Seq(Literal(1L))).checkInputDataTypes().isSuccess)
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L))).checkInputDataTypes().isSuccess)
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L)), Seq(Literal(2L)))
+      .checkInputDataTypes().isSuccess)
+
+    // 2. resolved, canonicalized, prettyName, and toString contracts.
+    val unresolvedMb = MergeBuffer(Sum(UnresolvedAttribute("x")), Seq(Literal(1L)))
+    assert(!unresolvedMb.resolved)
+
+    val a1 = AttributeReference("a", IntegerType)()
+    val b2 = AttributeReference("b", IntegerType)()
+    val bufRef = AttributeReference("buf", LongType)()
+    val multRef = AttributeReference("m", LongType, nullable = false)()
+    val mb1 = MergeBuffer(
+      Sum(a1, NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)),
+      Seq(bufRef), Seq(multRef))
+    val mb2 = MergeBuffer(
+      Sum(b2, NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)),
+      Seq(bufRef), Seq(multRef))
+    assert(mb1.semanticEquals(mb2))
+    assert(mb1.toString.contains("mult=[m#"))
+
+    // DeferredIntegralSum preserves FUNC_ALIAS (e.g. "try_sum"), and MergeBuffer.of strips
+    // original children so references contain only bufferInputs ++ mults.
+    val disDefault = DeferredIntegralSum(Literal(1L), NumericEvalContext(EvalMode.TRY))
+    assert(disDefault.prettyName === "sum")
+    val disTry = DeferredIntegralSum(a1, NumericEvalContext(EvalMode.TRY))
+    disTry.setTagValue(FunctionRegistry.FUNC_ALIAS, "try_sum")
+    assert(disTry.prettyName === "try_sum")
+    val loRef = AttributeReference("lo", LongType, nullable = true)()
+    val hiRef = AttributeReference("hi", LongType, nullable = true)()
+    val mbTry = MergeBuffer.of(disTry, Seq(loRef, hiRef))
+    assert(mbTry.toString.startsWith("merge_try_sum("))
+    assert(mbTry.references === AttributeSet(Seq(loRef, hiRef)))
+
+    // No redundant Long -> Long Cast in DeferredIntegralSum.updateExpressions.
+    val longCol = AttributeReference("lv", LongType, nullable = true)()
+    val disLong = DeferredIntegralSum(longCol, NumericEvalContext(EvalMode.ANSI))
+    assert(!disLong.updateExpressions.exists(_.exists(_.isInstanceOf[Cast])))
   }
 }

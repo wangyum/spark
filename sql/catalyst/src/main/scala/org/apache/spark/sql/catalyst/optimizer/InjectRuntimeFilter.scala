@@ -627,12 +627,6 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     }
   }
 
-  // The plans whose broadcast a DPP filter may reuse: its build plan, and for an `onlyInBroadcast`
-  // filter, the source plan of its broadcast value projection.
-  private def reusablePlans(dpp: DynamicPruningSubquery): Seq[LogicalPlan] =
-    dpp.buildQuery +: dpp.usableBroadcastValueProjection.filter(_ => dpp.onlyInBroadcast)
-      .map(_.sourcePlan).toSeq
-
   // The DPP filters on `key` on top of `side`, where they sit when this rule runs, just after DPP.
   private def dynamicPruningSubqueries(
       side: LogicalPlan,
@@ -707,7 +701,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         case Filter(condition, _) =>
           splitConjunctivePredicates(condition).collect { case dpp: DynamicPruningSubquery => dpp }
         case _ => Nil
-      }.flatMap(reusablePlans)
+      }.flatMap(_.reusablePlans)
       broadcastablePlans(plan).filter(b => dppPlans.exists(_.sameResult(b)))
     } else {
       Nil
@@ -715,7 +709,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     val inSubquery = plan.isInstanceOf[Subquery]
     def isKept(dpp: DynamicPruningSubquery): Boolean =
       !dpp.onlyInBroadcast || inSubquery ||
-        reusablePlans(dpp).exists(p => reused.exists(_.sameResult(p)))
+        dpp.reusablePlans.exists(p => reused.exists(_.sameResult(p)))
     // Pushdown rewrites the key of the bloom filter through the aliases on its way down. Where the
     // key cannot be followed, pushdown can still move a copy of the bloom filter, so the check
     // fails there.

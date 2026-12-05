@@ -522,9 +522,16 @@ trait JoinSelectionHelper extends Logging {
     }
   }
 
+  protected def canUseHashJoin(
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression]): Boolean = {
+    leftKeys.forall(e => UnsafeRowUtils.isBinaryStable(e.dataType)) &&
+      rightKeys.forall(e => UnsafeRowUtils.isBinaryStable(e.dataType))
+  }
+
   protected def hashJoinSupported
       (leftKeys: Seq[Expression], rightKeys: Seq[Expression]): Boolean = {
-    val result = leftKeys.concat(rightKeys).forall(e => UnsafeRowUtils.isBinaryStable(e.dataType))
+    val result = canUseHashJoin(leftKeys, rightKeys)
     if (!result) {
       val keysNotSupportingHashJoin = leftKeys.concat(rightKeys).filterNot(
         e => UnsafeRowUtils.isBinaryStable(e.dataType))
@@ -536,6 +543,59 @@ trait JoinSelectionHelper extends Logging {
         }")
     }
     result
+  }
+
+  /**
+   * Whether `buildSide` of a non-equi `join` is qualified for broadcasting by an explicit
+   * broadcast hint or by size (without a conflicting `NO_BROADCAST_AND_REPLICATION` hint).
+   * Distinguishes qualified non-equi broadcast joins from last-resort nested-loop broadcasts.
+   */
+  def isSideBroadcastQualified(
+      join: Join,
+      buildSide: BuildSide,
+      conf: SQLConf): Boolean = buildSide match {
+    case BuildLeft =>
+      hintToBroadcastLeft(join.hint) ||
+        (canBroadcastBySize(join.left, conf) && !hintToNotBroadcastAndReplicateLeft(join.hint))
+    case BuildRight =>
+      hintToBroadcastRight(join.hint) ||
+        (canBroadcastBySize(join.right, conf) && !hintToNotBroadcastAndReplicateRight(join.hint))
+  }
+
+  /**
+   * The build side `JoinSelection` will use for a qualified broadcast join (equi BHJ,
+   * single-column NAAJ, or hint/size-qualified non-equi broadcast range/nested-loop join), or
+   * `None` when the join is not a qualified broadcast join (e.g., SMJ/SHJ, Cartesian product, or
+   * last-resort BNLJ over an unbroadcastable side). Shared with logical rules so they stay
+   * consistent with `JoinSelection`'s hint precedence and size checks.
+   */
+  def getQualifiedBroadcastBuildSide(join: Join, conf: SQLConf): Option[BuildSide] = join match {
+    case j @ ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, _, _, _, _, hint) =>
+      if (!canUseHashJoin(leftKeys, rightKeys)) {
+        None
+      } else {
+        getBroadcastBuildSide(j, hintOnly = true, conf).orElse {
+          val mergeHintOverrides =
+            hintToSortMergeJoin(hint) &&
+              joinType != LeftSingle &&
+              RowOrdering.isOrderable(leftKeys)
+          val shuffleHashHintOverrides =
+            getShuffleHashJoinBuildSide(j, hintOnly = true, conf).isDefined
+          val nlHintOverrides =
+            hintToShuffleReplicateNL(hint) &&
+              joinType.isInstanceOf[InnerLike] &&
+              !hintToNotBroadcastAndReplicate(hint)
+          if (mergeHintOverrides || shuffleHashHintOverrides || nlHintOverrides) {
+            None
+          } else {
+            getBroadcastBuildSide(j, hintOnly = false, conf)
+          }
+        }
+      }
+    case j @ ExtractSingleColumnNullAwareAntiJoin(_, _) =>
+      getBroadcastHashJoinBuildSide(j, conf)
+    case j: Join =>
+      getNonEquiJoinBuildSide(j, conf).filter(isSideBroadcastQualified(j, _, conf))
   }
 
   /**

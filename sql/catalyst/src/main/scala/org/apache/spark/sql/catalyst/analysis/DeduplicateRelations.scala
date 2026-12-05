@@ -141,6 +141,13 @@ object DeduplicateRelations extends Rule[LogicalPlan] {
         newAggregate => newAggregate.copy(aggregateExpressions =
           newAliases(newAggregate.aggregateExpressions)))
 
+    case pa: PartialAggregate =>
+      deduplicateAndRenew[PartialAggregate](
+        existingRelations,
+        pa,
+        _.bufferAttributes.map(_.exprId.id),
+        newPa => newPa.copy(bufferAttributes = newPa.bufferAttributes.map(_.newInstance())))
+
     case s: SerializeFromObject =>
       deduplicateAndRenew[SerializeFromObject](
         existingRelations,
@@ -498,6 +505,13 @@ object DeduplicateRelations extends Rule[LogicalPlan] {
         newVersion.copyTagsFrom(oldVersion)
         Seq((oldVersion, newVersion))
 
+      case oldVersion: PartialAggregate
+          if oldVersion.producedAttributes.intersect(conflictingAttributes).nonEmpty =>
+        val newVersion = oldVersion.copy(
+          bufferAttributes = oldVersion.bufferAttributes.map(_.newInstance()))
+        newVersion.copyTagsFrom(oldVersion)
+        Seq((oldVersion, newVersion)) ++ collectConflictPlans(oldVersion.child)
+
       case oldVersion @ Window(windowExpressions, _, _, child, _)
           if AttributeSet(windowExpressions.map(_.toAttribute)).intersect(conflictingAttributes)
           .nonEmpty =>
@@ -528,7 +542,20 @@ object DeduplicateRelations extends Rule[LogicalPlan] {
       val planMapping = conflictPlans.toMap
       right.transformUpWithNewOutput {
         case oldPlan =>
-          val newPlanOpt = planMapping.get(oldPlan)
+          val newPlanOpt = planMapping.get(oldPlan).orElse {
+            // When `PartialAggregate`'s child was also rewritten in this pass, `oldPlan` is a
+            // fresh copy not present in `planMapping`; renew its conflicting buffer attributes
+            // here so both child and buffer conflicts are resolved in a single pass.
+            oldPlan match {
+              case pa: PartialAggregate
+                  if pa.producedAttributes.intersect(conflictingAttributes).nonEmpty =>
+                val newPa = pa.copy(
+                  bufferAttributes = pa.bufferAttributes.map(_.newInstance()))
+                newPa.copyTagsFrom(pa)
+                Some(newPa)
+              case _ => None
+            }
+          }
           newPlanOpt.map { newPlan =>
             newPlan -> oldPlan.output.zip(newPlan.output)
           }.getOrElse(oldPlan -> Nil)

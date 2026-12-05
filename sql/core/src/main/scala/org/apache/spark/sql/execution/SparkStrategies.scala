@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, NamedRelation}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, JoinSelectionHelper, NormalizeFloatingNumbers}
+import org.apache.spark.sql.catalyst.optimizer.{BuildRight, BuildSide, JoinSelectionHelper, NormalizeFloatingNumbers}
 import org.apache.spark.sql.catalyst.planning._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -384,19 +384,11 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         // getNonEquiJoinBuildSide's last resort still returns a build side for
         // non-inner-like joins when nothing qualifies; BroadcastRangeJoinExec.supports
         // is only structural, so upgrading that side would plan an unbounded range join.
-        def sideBroadcastQualified(buildSide: BuildSide): Boolean = buildSide match {
-          case BuildLeft =>
-            hintToBroadcastLeft(hint) ||
-              (canBroadcastBySize(left, conf) && !hintToNotBroadcastAndReplicateLeft(hint))
-          case BuildRight =>
-            hintToBroadcastRight(hint) ||
-              (canBroadcastBySize(right, conf) && !hintToNotBroadcastAndReplicateRight(hint))
-        }
         getNonEquiJoinBuildSide(j, conf) match {
           case Some(buildSide) =>
             val rangeJoinExec = if (conf.broadcastRangeJoinEnabled &&
               BroadcastRangeJoinExec.supports(joinType, buildSide) &&
-              sideBroadcastQualified(buildSide)) {
+              isSideBroadcastQualified(j, buildSide, conf)) {
               ExtractRangeJoinKeys.unapply(plan).map { case (leftKeys, rightKeys, rangeJoinKind) =>
                 joins.BroadcastRangeJoinExec(planLater(left), planLater(right),
                   buildSide, joinType, leftKeys, rightKeys, condition, rangeJoinKind)
@@ -619,7 +611,27 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    * Used to plan the aggregate operator for expressions based on the AggregateFunction2 interface.
    */
   object Aggregation extends Strategy {
+    private def normalizeGroupingExpressions(
+        groupingExpressions: Seq[NamedExpression]): Seq[NamedExpression] = {
+      // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here because
+      // `groupingExpressions` is not extracted during logical phase.
+      groupingExpressions.map { e =>
+        NormalizeFloatingNumbers.normalize(e) match {
+          case n: NamedExpression => n
+          // Keep the name of the original expression.
+          case other => Alias(other, e.name)(exprId = e.exprId)
+        }
+      }
+    }
+
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+      case pa: PartialAggregate =>
+        AggUtils.planPartialAggregate(
+          normalizeGroupingExpressions(pa.groupingExpressions),
+          pa.aggregateExpressions,
+          pa.bufferAttributes,
+          planLater(pa.child))
+
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
         if !aggExpressions.exists(ae => ae.aggregateFunction.isInstanceOf[PythonUDAF] ||
           ae.aggregateFunction.isInstanceOf[PythonAggregate]) =>
@@ -641,15 +653,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
             "You hit a query analyzer bug. Please report your query to Spark user mailing list.")
         }
 
-        // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here because
-        // `groupingExpressions` is not extracted during logical phase.
-        val normalizedGroupingExpressions = groupingExpressions.map { e =>
-          NormalizeFloatingNumbers.normalize(e) match {
-            case n: NamedExpression => n
-            // Keep the name of the original expression.
-            case other => Alias(other, e.name)(exprId = e.exprId)
-          }
-        }
+        val normalizedGroupingExpressions = normalizeGroupingExpressions(groupingExpressions)
 
         val aggregateOperator =
           if (functionsWithDistinct.isEmpty) {
@@ -703,16 +707,9 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
 
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
           if aggExpressions.forall(_.aggregateFunction.isInstanceOf[PythonAggregate]) =>
-        // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here because
-        // `groupingExpressions` is not extracted during logical phase. Without this, 0.0/-0.0 (and
-        // distinct NaN bit patterns) would split one logical group across output rows.
-        val normalizedGroupingExpressions = groupingExpressions.map { e =>
-          NormalizeFloatingNumbers.normalize(e) match {
-            case n: NamedExpression => n
-            // Keep the name of the original expression.
-            case other => Alias(other, e.name)(exprId = e.exprId)
-          }
-        }
+        // Without this, 0.0/-0.0 (and distinct NaN bit patterns) would split one logical group
+        // across output rows.
+        val normalizedGroupingExpressions = normalizeGroupingExpressions(groupingExpressions)
         Seq(execution.python.PythonIncrementalAggregateExec.plan(
           normalizedGroupingExpressions,
           aggExpressions,

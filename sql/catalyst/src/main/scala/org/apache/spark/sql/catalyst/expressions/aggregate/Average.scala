@@ -50,7 +50,8 @@ case class Average(
   extends DeclarativeAggregate
   with ImplicitCastInputTypes
   with SupportQueryContext
-  with UnaryLike[Expression] {
+  with UnaryLike[Expression]
+  with SplittableAggregate {
 
   def this(child: Expression) = this(child, EvalMode.fromSQLConf(SQLConf.get))
 
@@ -133,6 +134,32 @@ case class Average(
       coalesce(child.cast(sumDataType), Literal.default(sumDataType))),
     /* count = */ If(child.isNull, count, count + 1L)
   )
+
+  override def isSplittable: Boolean = child.dataType.isInstanceOf[NumericType]
+
+  override def needsMultiplicity: Boolean = true
+
+  override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] = {
+    val Seq(sumBuf, countBuf) = bufferExprs
+    val scaledSum = sumDataType match {
+      case dt: DecimalType => SplittableAggregate.scaleDecimal(sumBuf, mult, dt)
+      case _ => SplittableAggregate.scaleDouble(sumBuf, mult)
+    }
+    Seq(scaledSum, SplittableAggregate.scaleCount(this, countBuf, mult))
+  }
+
+  override def liftSingleRow: Seq[Expression] = {
+    val zero = Literal.default(sumDataType)
+    if (child.nullable) {
+      val nonNull = KnownNotNull(child)
+      val nonNullCasted =
+        if (nonNull.dataType == sumDataType) nonNull else nonNull.cast(sumDataType)
+      Seq(If(child.isNull, zero, nonNullCasted), If(child.isNull, Literal(0L), Literal(1L)))
+    } else {
+      val casted = if (child.dataType == sumDataType) child else child.cast(sumDataType)
+      Seq(casted, Literal(1L))
+    }
+  }
 
   // The flag `useAnsiAdd` won't be shown in the `toString` or `toAggString` methods
   override def flatArguments: Iterator[Any] = Iterator(child)

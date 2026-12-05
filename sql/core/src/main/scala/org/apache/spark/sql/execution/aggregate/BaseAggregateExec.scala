@@ -18,9 +18,10 @@
 package org.apache.spark.sql.execution.aggregate
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Expression, NamedExpression}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Final, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, UnspecifiedDistribution}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.{ExplainUtils, PartitioningPreservingUnaryExecNode, UnaryExecNode}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorPartitioning
 
@@ -79,6 +80,37 @@ trait BaseAggregateExec extends UnaryExecNode with PartitioningPreservingUnaryEx
   protected val aggregateBufferAttributes: Seq[AttributeReference] = {
     aggregateExpressions.flatMap(_.aggregateFunction.aggBufferAttributes)
   }
+
+  /**
+   * Buffer attributes positioned at the `inputAggBufferAttributes` slot in `allAttributes`. For a
+   * standalone `Partial` aggregation planned from `PartialAggregate`, `resultExpressions` carries
+   * stable `bufferAttributes` instead of `inputAggBufferAttributes`; using those attributes here
+   * ensures its canonical form matches an otherwise identical paired `Partial` aggregation so
+   * `ReuseExchange` can share the stage.
+   */
+  protected def partialResultBufferAttributes: Seq[Attribute] = {
+    val inputBufs = aggregateExpressions.flatMap(_.aggregateFunction.inputAggBufferAttributes)
+    if (aggregateExpressions.nonEmpty && aggregateExpressions.forall(_.mode == Partial)) {
+      val tail = resultExpressions.drop(groupingExpressions.length)
+      if (tail.length == inputBufs.length &&
+          tail.iterator.zip(inputBufs.iterator).forall {
+            case (a: Attribute, b) =>
+              DataTypeUtils.equalsIgnoreNullability(a.dataType, b.dataType) &&
+                !child.outputSet.contains(a)
+            case _ => false
+          }) {
+        tail.map(_.asInstanceOf[Attribute])
+      } else {
+        inputBufs
+      }
+    } else {
+      inputBufs
+    }
+  }
+
+  override def allAttributes: AttributeSeq =
+    child.output ++ aggregateBufferAttributes ++ aggregateAttributes ++
+      partialResultBufferAttributes
 
   override def producedAttributes: AttributeSet =
     AttributeSet(aggregateAttributes) ++

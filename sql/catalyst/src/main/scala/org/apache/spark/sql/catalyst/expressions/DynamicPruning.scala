@@ -92,6 +92,14 @@ case class DynamicPruningSubquery(
     }
   }
 
+  /**
+   * The plans whose broadcast this DPP filter may reuse: its `buildQuery`, and for an
+   * `onlyInBroadcast` filter, the `sourcePlan` of its [[usableBroadcastValueProjection]].
+   */
+  private[sql] def reusablePlans: Seq[LogicalPlan] =
+    buildQuery +: usableBroadcastValueProjection
+      .filter(_ => onlyInBroadcast).map(_.sourcePlan).toSeq
+
   override lazy val resolved: Boolean = {
     pruningKey.resolved &&
       buildQuery.resolved &&

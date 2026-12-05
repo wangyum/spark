@@ -19,10 +19,12 @@ package org.apache.spark.sql.catalyst.expressions.aggregate
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE_EXPRESSION, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -445,6 +447,95 @@ abstract class DeclarativeAggregate
 
   final override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
     throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
+}
+
+/**
+ * A [[DeclarativeAggregate]] forming an N-semimodule over its aggregation buffer state:
+ *  - zero = `initialValues`
+ *  - combine = `mergeExpressions`
+ *  - single-row lift = `updateExpressions` evaluated from `initialValues`
+ *  - scalar multiplication = [[scaleBuffer]] (multiplying a buffer state by multiplicity `m >= 1`)
+ *
+ * This single algebraic contract supports splitting aggregates across inner equi-joins,
+ * materialized view rollup/rewriting, and weighted partial merges via [[MergeBuffer]].
+ * Idempotent aggregates (`Min`, `Max`, `First`, `Last`, `BitAndAgg`, `BitOrAgg`) inherit all
+ * default behavior by simply mixing in this trait.
+ */
+private[sql] trait SplittableAggregate extends DeclarativeAggregate {
+
+  /** Whether this instance (given its input types and eval mode) can be split. */
+  def isSplittable: Boolean = true
+
+  /**
+   * The [[SplittableAggregate]] executed in the partial phase and merged via [[MergeBuffer]]
+   * (e.g. [[DeferredIntegralSum]] for ANSI/TRY integral [[Sum]]).
+   */
+  def partialAggregateFunction: SplittableAggregate = this
+
+  /** Whether row multiplicity `m >= 1` affects the merged result. */
+  def needsMultiplicity: Boolean = false
+
+  /** Scales a buffer state of this aggregate by `m >= 1`. */
+  def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] = bufferExprs
+
+  /**
+   * Lifts a single unaggregated row into a 1-row partial buffer. Implemented by multiplicity-
+   * sensitive aggregates (`needsMultiplicity == true`) when merging an unpushed input row.
+   */
+  def liftSingleRow: Seq[Expression] = throw SparkException.internalError(
+    s"${getClass.getSimpleName} does not support single-row lifting.")
+
+  /**
+   * Builds the merge `AggregateFunction` consuming either pre-aggregated `bufferAttrs` (`Some`)
+   * or raw child expressions lifted from an unaggregated single row (`None`), scaled by zero or
+   * more positive `Long` multiplicities `mults`.
+   */
+  def mergeScaled(
+      bufferAttrsOpt: Option[Seq[Attribute]],
+      mults: Seq[Expression]): AggregateFunction = {
+    val target = partialAggregateFunction
+    val effectiveMults = if (target.needsMultiplicity) mults else Nil
+    bufferAttrsOpt match {
+      case None if effectiveMults.isEmpty => this
+      case None => MergeBuffer.of(target, target.children, effectiveMults, fromSingleRow = true)
+      case Some(bufs) => MergeBuffer.of(target, bufs, effectiveMults, fromSingleRow = false)
+    }
+  }
+}
+
+private[sql] object SplittableAggregate {
+
+  val legacyEvalContext: NumericEvalContext =
+    NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)
+
+  def unapply(ae: AggregateExpression): Option[SplittableAggregate] = ae match {
+    case AggregateExpression(fn: SplittableAggregate, Complete, false, None, _)
+        if fn.isSplittable =>
+      Some(fn)
+    case _ => None
+  }
+
+  def scaleDouble(value: Expression, m: Expression): Expression =
+    Multiply(value, Cast(m, DoubleType), legacyEvalContext)
+
+  // Multiply a DecimalType(p, s) sum buffer by a non-null Long multiplicity m >= 1 without
+  // truncating scale (allowDecimalPrecisionLoss = false) and without throwing on overflow
+  // (nullOnOverflow = true -> deferred to CheckOverflowInSum / DecimalDivideWithOverflowCheck).
+  def scaleDecimal(sumExpr: Expression, m: Expression, targetType: DecimalType): Expression = {
+    val mul = Multiply(
+      sumExpr,
+      Cast(m, DecimalType.LongDecimal),
+      NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = false))
+    if (mul.dataType == targetType) mul else CheckOverflow(mul, targetType, nullOnOverflow = true)
+  }
+
+  // Match Count.mergeExpressions / Average.mergeExpressions: follow session ANSI/LEGACY overflow
+  // mode (never TRY) so count never becomes null (which NPEs DecimalDivideWithOverflowCheck).
+  def scaleCount(fn: AggregateFunction, countExpr: Expression, m: Expression): Expression = {
+    val scaled = CurrentOrigin.withOrigin(fn.origin)(Multiply(countExpr, m))
+    scaled.copyTagsFrom(fn)
+    scaled
+  }
 }
 
 
