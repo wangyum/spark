@@ -44,6 +44,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec._
+import org.apache.spark.sql.execution.aggregate.InsertPartialDeduplication
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanLike
 import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters}
@@ -190,6 +191,7 @@ case class AdaptiveSparkPlanExec(
       // of adjacent partial and final aggregate into a single `Complete` mode aggregate, which
       // `ReplaceHashWithSortAgg` can then replace with a sort aggregate when the ordering allows.
       CombineAdjacentAggregation,
+      InsertPartialDeduplication,
       ReplaceHashWithSortAgg,
       RemoveRedundantWindowGroupLimits,
       DisableUnnecessaryBucketedScan,

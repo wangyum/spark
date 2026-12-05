@@ -45,6 +45,30 @@ object BasicStatsPlanVisitor extends LogicalPlanVisitor[Statistics] {
     AggregateEstimation.estimate(p).getOrElse(fallback(p))
   }
 
+  override def visitPartialAggregate(p: PartialAggregate): Statistics = {
+    // A map-side partial aggregate only reduces rows within each partition and may bypass via
+    // adaptive partial aggregation, so keep the child's row count as a conservative upper bound
+    // while filtering attributeStats to columns present in the output. Cap sizeInBytes at
+    // childStats.sizeInBytes so added buffer columns (e.g. DeferredIntegralSum / count(1)) do not
+    // artificially inflate enclosing Join size estimates or demote broadcast joins, while dropping
+    // unused wide columns still shrinks sizeInBytes proportionally.
+    val childStats = p.child.stats
+    val outputAttrStats = EstimationUtils.getOutputMap(childStats.attributeStats, p.output)
+    val sizeInBytes = if (p.bufferAttributes.isEmpty && p.output == p.child.output) {
+      childStats.sizeInBytes
+    } else {
+      val scaledSize = fallback(p).sizeInBytes
+      childStats.rowCount
+        .map(EstimationUtils.getOutputSize(p.output, _, outputAttrStats).min(scaledSize))
+        .getOrElse(scaledSize)
+        .min(childStats.sizeInBytes)
+    }
+    Statistics(
+      sizeInBytes = sizeInBytes,
+      rowCount = childStats.rowCount,
+      attributeStats = outputAttrStats)
+  }
+
   override def visitDistinct(p: Distinct): Statistics = {
     val child = p.child
     visitAggregate(Aggregate(child.output, child.output, child))

@@ -21,7 +21,7 @@ import org.apache.spark.QueryContext
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, FunctionRegistry, TypeCheckResult}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.trees.{UnaryLike}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AVERAGE, TreePattern}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -50,7 +50,8 @@ case class Average(
   extends DeclarativeAggregate
   with ImplicitCastInputTypes
   with SupportQueryContext
-  with UnaryLike[Expression] {
+  with UnaryLike[Expression]
+  with SplittableAggregate {
 
   def this(child: Expression) = this(child, EvalMode.fromSQLConf(SQLConf.get))
 
@@ -133,6 +134,72 @@ case class Average(
       coalesce(child.cast(sumDataType), Literal.default(sumDataType))),
     /* count = */ If(child.isNull, count, count + 1L)
   )
+
+  override def isSplittable: Boolean = child.dataType.isInstanceOf[NumericType]
+
+  override def needsMultiplicity: Boolean = true
+
+  override def rewriteMerged(
+      ae: AggregateExpression,
+      bufferAttrsOpt: Option[Seq[Attribute]],
+      mults: Seq[Expression]): Expression = {
+    if (child.dataType.isInstanceOf[DecimalType]) {
+      super.rewriteMerged(ae, bufferAttrsOpt, mults)
+    } else if (bufferAttrsOpt.isEmpty && mults.isEmpty) {
+      ae
+    } else {
+      val (scaledSum, scaledCnt): (Expression, Expression) = bufferAttrsOpt match {
+        case Some(Seq(sumBuf, cntBuf)) =>
+          (mults.foldLeft[Expression](sumBuf)(SplittableAggregate.scaleDouble),
+            mults.foldLeft[Expression](cntBuf)(SplittableAggregate.scaleCount(this, _, _)))
+        case _ =>
+          val casted = if (child.dataType == DoubleType) child else child.cast(DoubleType)
+          val sSum = mults.foldLeft[Expression](casted)(SplittableAggregate.scaleDouble)
+          val multProd =
+            mults.tail.foldLeft[Expression](mults.head)(SplittableAggregate.scaleCount(this, _, _))
+          val sCnt = if (child.nullable) If(child.isNull, Literal(0L), multProd) else multProd
+          (sSum, sCnt)
+      }
+      val sumFn = CurrentOrigin.withOrigin(origin) {
+        Sum(scaledSum, SplittableAggregate.legacyEvalContext)
+      }
+      val cntFn = CurrentOrigin.withOrigin(origin) {
+        Sum(scaledCnt, SplittableAggregate.countSumEvalContext)
+      }
+      val sumAe = SplittableAggregate.completeExpr(ae, sumFn)
+      val cntAe = SplittableAggregate.completeExpr(ae, cntFn)
+      Divide(sumAe, Cast(cntAe, DoubleType), EvalMode.LEGACY)
+    }
+  }
+
+  override def supportsMergeBuffer: Boolean = sumDataType.isInstanceOf[DecimalType]
+
+  override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] = {
+    require(supportsMergeBuffer,
+      s"Average.scaleBuffer only supports Decimal Average (got ${child.dataType}); " +
+        s"use rewriteMerged.")
+    val dt = sumDataType.asInstanceOf[DecimalType]
+    val Seq(sumBuf, countBuf) = bufferExprs
+    Seq(
+      SplittableAggregate.scaleDecimal(sumBuf, mult, dt),
+      SplittableAggregate.scaleCount(this, countBuf, mult))
+  }
+
+  override def liftSingleRow: Seq[Expression] = {
+    require(supportsMergeBuffer,
+      s"Average.liftSingleRow only supports Decimal Average (got ${child.dataType}); " +
+        s"use rewriteMerged.")
+    val zero = Literal.default(sumDataType)
+    if (child.nullable) {
+      val nonNull = KnownNotNull(child)
+      val nonNullCasted =
+        if (nonNull.dataType == sumDataType) nonNull else nonNull.cast(sumDataType)
+      Seq(If(child.isNull, zero, nonNullCasted), If(child.isNull, Literal(0L), Literal(1L)))
+    } else {
+      val casted = if (child.dataType == sumDataType) child else child.cast(sumDataType)
+      Seq(casted, Literal(1L))
+    }
+  }
 
   // The flag `useAnsiAdd` won't be shown in the `toString` or `toAggString` methods
   override def flatArguments: Iterator[Any] = Iterator(child)

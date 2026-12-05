@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.expressions.aggregate
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COUNT, TreePattern}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
@@ -52,7 +53,7 @@ import org.apache.spark.sql.types._
   since = "1.0.0")
 // scalastyle:on line.size.limit
 case class Count(children: Seq[Expression]) extends DeclarativeAggregate
-  with QueryErrorsBase {
+  with QueryErrorsBase with SplittableAggregate {
 
   override def nullable: Boolean = false
 
@@ -102,6 +103,35 @@ case class Count(children: Seq[Expression]) extends DeclarativeAggregate
         /* count = */ If(nullableChildren.map(IsNull).reduce(Or), count, count + 1L)
       )
     }
+  }
+
+  override def needsMultiplicity: Boolean = true
+
+  override def rewriteMerged(
+      ae: AggregateExpression,
+      bufferAttrsOpt: Option[Seq[Attribute]],
+      mults: Seq[Expression]): Expression = {
+    if (bufferAttrsOpt.isEmpty && mults.isEmpty) {
+      return ae
+    }
+    val scaled: Expression = bufferAttrsOpt match {
+      case Some(Seq(cntBuf)) =>
+        mults.foldLeft[Expression](cntBuf)(SplittableAggregate.scaleCount(this, _, _))
+      case _ =>
+        val multProd =
+          mults.tail.foldLeft[Expression](mults.head)(SplittableAggregate.scaleCount(this, _, _))
+        val nullableChildren = children.filter(_.nullable)
+        if (nullableChildren.isEmpty) {
+          multProd
+        } else {
+          If(nullableChildren.map(IsNull).reduce(Or), Literal(0L), multProd)
+        }
+    }
+    val sumFn = CurrentOrigin.withOrigin(origin) {
+      Sum(scaled, SplittableAggregate.countSumEvalContext)
+    }
+    sumFn.copyTagsFrom(this)
+    Coalesce(Seq(SplittableAggregate.wrapComplete(ae, sumFn), Literal(0L)))
   }
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Count =

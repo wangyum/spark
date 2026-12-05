@@ -4279,6 +4279,38 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED =
+    buildConf("spark.sql.optimizer.pushPartialAggregationThroughJoin.enabled")
+      .internal()
+      .doc("When true, pushes map-side partial aggregations below equi-joins (logical algebraic " +
+        "pushdown) and inserts map-side partial deduplications before shuffle exchanges inside " +
+        "duplicate-agnostic join subtrees (LeftSemi/LeftAnti right sides, DISTINCT, and " +
+        "idempotent aggregates). Enabling " +
+        "'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled' alongside this " +
+        "setting is strongly recommended (especially when CBO is off or column statistics are " +
+        "unavailable) so non-reducing partitions pass rows through at runtime. Disabled by " +
+        "default.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO =
+    buildConf("spark.sql.optimizer.pushPartialAggregationThroughJoin.maxReductionRatio")
+      .internal()
+      .doc("Maximum estimated per-partition group reduction ratio (estimated per-partition " +
+        "output groups / input rows, in (0.0, 1.0]) required for CBO to push a map-side partial " +
+        "aggregation or shuffle deduplication below a join when " +
+        s"'${PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key}' is true. Values below 1.0 also " +
+        "require the estimated ratio to stay below the unique-key error band " +
+        "(1 - spark.sql.statistics.ndv.maxError).")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doubleConf
+      .checkValue(v => v.isFinite && v > 0.0 && v <= 1.0,
+        "The max reduction ratio must be finite and in (0.0, 1.0].")
+      .createWithDefault(0.5)
+
   val REMOVE_REDUNDANT_PROJECTS_ENABLED = buildConf("spark.sql.execution.removeRedundantProjects")
     .internal()
     .doc("Whether to remove redundant project exec node based on children's output and " +
@@ -12326,6 +12358,12 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def starSchemaDetection: Boolean = getConf(STARSCHEMA_DETECTION)
 
   def starSchemaFTRatio: Double = getConf(STARSCHEMA_FACT_TABLE_RATIO)
+
+  def pushPartialAggregationThroughJoinEnabled: Boolean =
+    getConf(PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED)
+
+  def pushPartialAggregationThroughJoinMaxReductionRatio: Double =
+    getConf(PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO)
 
   def supportQuotedRegexColumnName: Boolean = getConf(SUPPORT_QUOTED_REGEX_COLUMN_NAME)
 
