@@ -7,13 +7,13 @@ WholeStageCodegen (14)
             Exchange #11
               WholeStageCodegen (19)
                 HashAggregate [netpaid] [sum,count,sum,count]
-                  HashAggregate [c_last_name,c_first_name,s_store_name,ca_state,s_state,i_color,i_current_price,i_manager_id,i_units,i_size,sumLo,sumHi,isEmpty] [merge_sum(if (isnull(_single_row_inputL)) 0 else knownnotnull(_single_row_inputL), if (isnull(_single_row_inputL)) 0 else shiftright(knownnotnull(_single_row_inputL), 63), isnull(_single_row_inputL), countL),netpaid,sumLo,sumHi,isEmpty]
+                  HashAggregate [c_last_name,c_first_name,s_store_name,ca_state,s_state,i_color,i_current_price,i_manager_id,i_units,i_size,sum] [sum(UnscaledValue(ss_net_paid)),netpaid,sum]
                     InputAdapter
                       Exchange [c_last_name,c_first_name,s_store_name,ca_state,s_state,i_color,i_current_price,i_manager_id,i_units,i_size] #12
                         WholeStageCodegen (18)
-                          HashAggregate [c_last_name,c_first_name,s_store_name,ca_state,s_state,i_color,i_current_price,i_manager_id,i_units,i_size,_single_row_input,count] [sumLo,sumHi,isEmpty,sumLo,sumHi,isEmpty]
-                            Project [s_store_name,s_state,i_current_price,i_size,i_color,i_units,i_manager_id,c_first_name,c_last_name,ca_state,count,ss_net_paid]
-                              SortMergeJoin [c_birth_country,s_zip,_pullout_right,ca_zip]
+                          HashAggregate [c_last_name,c_first_name,s_store_name,ca_state,s_state,i_color,i_current_price,i_manager_id,i_units,i_size,ss_net_paid] [sum,sum]
+                            Project [ss_net_paid,s_store_name,s_state,i_current_price,i_size,i_color,i_units,i_manager_id,c_first_name,c_last_name,ca_state]
+                              SortMergeJoin [c_birth_country,s_zip,ca_country,ca_zip]
                                 InputAdapter
                                   WholeStageCodegen (15)
                                     Sort [c_birth_country,s_zip]
@@ -81,16 +81,14 @@ WholeStageCodegen (14)
                                                         ReusedExchange [sr_item_sk,sr_ticket_number] #8
                                 InputAdapter
                                   WholeStageCodegen (17)
-                                    Sort [_pullout_right,ca_zip]
+                                    Sort [ca_country,ca_zip]
                                       InputAdapter
-                                        Exchange [_pullout_right,ca_zip] #19
+                                        Exchange [ca_country,ca_zip] #19
                                           WholeStageCodegen (16)
-                                            HashAggregate [_pullout_right,ca_zip,ca_state] [count,count]
-                                              Project [ca_zip,ca_state,ca_country]
-                                                Filter [ca_country,ca_zip]
-                                                  ColumnarToRow
-                                                    InputAdapter
-                                                      Scan parquet spark_catalog.default.customer_address [ca_state,ca_zip,ca_country]
+                                            Filter [ca_country,ca_zip]
+                                              ColumnarToRow
+                                                InputAdapter
+                                                  Scan parquet spark_catalog.default.customer_address [ca_state,ca_zip,ca_country]
     HashAggregate [c_last_name,c_first_name,s_store_name,sum,isEmpty] [sum(netpaid),paid,sum,isEmpty]
       InputAdapter
         Exchange [c_last_name,c_first_name,s_store_name] #1

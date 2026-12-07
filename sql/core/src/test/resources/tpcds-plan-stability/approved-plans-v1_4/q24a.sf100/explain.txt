@@ -283,14 +283,14 @@ Condition : (isnotnull(paid#38) AND (cast(paid#38 as decimal(33,8)) > cast(Subqu
 ===== Subqueries =====
 
 Subquery:1 Hosting operator id = 49 Hosting Expression = Subquery scalar-subquery#39, [id=#11]
-* HashAggregate (98)
-+- Exchange (97)
-   +- * HashAggregate (96)
-      +- * HashAggregate (95)
-         +- Exchange (94)
-            +- * HashAggregate (93)
-               +- * Project (92)
-                  +- * SortMergeJoin Inner (91)
+* HashAggregate (96)
++- Exchange (95)
+   +- * HashAggregate (94)
+      +- * HashAggregate (93)
+         +- Exchange (92)
+            +- * HashAggregate (91)
+               +- * Project (90)
+                  +- * SortMergeJoin Inner (89)
                      :- * Sort (83)
                      :  +- Exchange (82)
                      :     +- * Project (81)
@@ -325,13 +325,11 @@ Subquery:1 Hosting operator id = 49 Hosting Expression = Subquery scalar-subquer
                      :           :              +- ReusedExchange (72)
                      :           +- * Sort (79)
                      :              +- ReusedExchange (78)
-                     +- * Sort (90)
-                        +- Exchange (89)
-                           +- * HashAggregate (88)
-                              +- * Project (87)
-                                 +- * Filter (86)
-                                    +- * ColumnarToRow (85)
-                                       +- Scan parquet spark_catalog.default.customer_address (84)
+                     +- * Sort (88)
+                        +- Exchange (87)
+                           +- * Filter (86)
+                              +- * ColumnarToRow (85)
+                                 +- Scan parquet spark_catalog.default.customer_address (84)
 
 
 (50) Scan parquet spark_catalog.default.store_sales
@@ -496,115 +494,104 @@ Input [3]: [ca_state#63, ca_zip#64, ca_country#65]
 Input [3]: [ca_state#63, ca_zip#64, ca_country#65]
 Condition : (isnotnull(ca_country#65) AND isnotnull(ca_zip#64))
 
-(87) Project [codegen id : 16]
-Output [3]: [ca_zip#64, ca_state#63, upper(ca_country#65) AS _pullout_right#66]
+(87) Exchange
 Input [3]: [ca_state#63, ca_zip#64, ca_country#65]
+Arguments: hashpartitioning(upper(ca_country#65), ca_zip#64, 5), ENSURE_REQUIREMENTS, [plan_id=18]
 
-(88) HashAggregate [codegen id : 16]
-Input [3]: [ca_zip#64, ca_state#63, _pullout_right#66]
-Keys [3]: [_pullout_right#66, ca_zip#64, ca_state#63]
-Functions [1]: [partial_count(1)]
-Aggregate Attributes [1]: [count#67]
-Results [4]: [_pullout_right#66, ca_zip#64, ca_state#63, count#68]
+(88) Sort [codegen id : 17]
+Input [3]: [ca_state#63, ca_zip#64, ca_country#65]
+Arguments: [upper(ca_country#65) ASC NULLS FIRST, ca_zip#64 ASC NULLS FIRST], false, 0
 
-(89) Exchange
-Input [4]: [_pullout_right#66, ca_zip#64, ca_state#63, count#68]
-Arguments: hashpartitioning(_pullout_right#66, ca_zip#64, 5), ENSURE_REQUIREMENTS, [plan_id=18]
-
-(90) Sort [codegen id : 17]
-Input [4]: [_pullout_right#66, ca_zip#64, ca_state#63, count#68]
-Arguments: [_pullout_right#66 ASC NULLS FIRST, ca_zip#64 ASC NULLS FIRST], false, 0
-
-(91) SortMergeJoin [codegen id : 18]
+(89) SortMergeJoin [codegen id : 18]
 Left keys [2]: [c_birth_country#60, s_zip#50]
-Right keys [2]: [_pullout_right#66, ca_zip#64]
+Right keys [2]: [upper(ca_country#65), ca_zip#64]
 Join type: Inner
 Join condition: None
 
-(92) Project [codegen id : 18]
-Output [12]: [s_store_name#47, s_state#49, i_current_price#52, i_size#53, i_color#54, i_units#55, i_manager_id#56, c_first_name#58, c_last_name#59, ca_state#63, count#68, UnscaledValue(ss_net_paid#44) AS _single_row_input#69]
-Input [16]: [ss_net_paid#44, s_store_name#47, s_state#49, s_zip#50, i_current_price#52, i_size#53, i_color#54, i_units#55, i_manager_id#56, c_first_name#58, c_last_name#59, c_birth_country#60, _pullout_right#66, ca_zip#64, ca_state#63, count#68]
+(90) Project [codegen id : 18]
+Output [11]: [ss_net_paid#44, s_store_name#47, s_state#49, i_current_price#52, i_size#53, i_color#54, i_units#55, i_manager_id#56, c_first_name#58, c_last_name#59, ca_state#63]
+Input [15]: [ss_net_paid#44, s_store_name#47, s_state#49, s_zip#50, i_current_price#52, i_size#53, i_color#54, i_units#55, i_manager_id#56, c_first_name#58, c_last_name#59, c_birth_country#60, ca_state#63, ca_zip#64, ca_country#65]
 
-(93) HashAggregate [codegen id : 18]
-Input [12]: [s_store_name#47, s_state#49, i_current_price#52, i_size#53, i_color#54, i_units#55, i_manager_id#56, c_first_name#58, c_last_name#59, ca_state#63, count#68, _single_row_input#69]
+(91) HashAggregate [codegen id : 18]
+Input [11]: [ss_net_paid#44, s_store_name#47, s_state#49, i_current_price#52, i_size#53, i_color#54, i_units#55, i_manager_id#56, c_first_name#58, c_last_name#59, ca_state#63]
 Keys [10]: [c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53]
-Functions [1]: [partial_merge_sum(if (isnull(_single_row_input#69)) 0 else knownnotnull(_single_row_input#69), if (isnull(_single_row_input#69)) 0 else shiftright(knownnotnull(_single_row_input#69), 63), isnull(_single_row_input#69); mult=count#68)]
-Aggregate Attributes [3]: [sumLo#70, sumHi#71, isEmpty#72]
-Results [13]: [c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53, sumLo#73, sumHi#74, isEmpty#75]
+Functions [1]: [partial_sum(UnscaledValue(ss_net_paid#44))]
+Aggregate Attributes [1]: [sum#66]
+Results [11]: [c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53, sum#67]
 
-(94) Exchange
-Input [13]: [c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53, sumLo#73, sumHi#74, isEmpty#75]
+(92) Exchange
+Input [11]: [c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53, sum#67]
 Arguments: hashpartitioning(c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53, 5), ENSURE_REQUIREMENTS, [plan_id=19]
 
-(95) HashAggregate [codegen id : 19]
-Input [13]: [c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53, sumLo#73, sumHi#74, isEmpty#75]
+(93) HashAggregate [codegen id : 19]
+Input [11]: [c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53, sum#67]
 Keys [10]: [c_last_name#59, c_first_name#58, s_store_name#47, ca_state#63, s_state#49, i_color#54, i_current_price#52, i_manager_id#56, i_units#55, i_size#53]
-Functions [1]: [merge_sum(if (isnull(_single_row_input#69)) 0 else knownnotnull(_single_row_input#69), if (isnull(_single_row_input#69)) 0 else shiftright(knownnotnull(_single_row_input#69), 63), isnull(_single_row_input#69); mult=count#68)]
-Aggregate Attributes [1]: [merge_sum(if (isnull(_single_row_input#69)) 0 else knownnotnull(_single_row_input#69), if (isnull(_single_row_input#69)) 0 else shiftright(knownnotnull(_single_row_input#69), 63), isnull(_single_row_input#69), count#68)#31]
-Results [1]: [MakeDecimal(merge_sum(if (isnull(_single_row_input#69)) 0 else knownnotnull(_single_row_input#69), if (isnull(_single_row_input#69)) 0 else shiftright(knownnotnull(_single_row_input#69), 63), isnull(_single_row_input#69), count#68)#31,17,2) AS netpaid#76]
+Functions [1]: [sum(UnscaledValue(ss_net_paid#44))]
+Aggregate Attributes [1]: [sum(UnscaledValue(ss_net_paid#44))#31]
+Results [1]: [MakeDecimal(sum(UnscaledValue(ss_net_paid#44))#31,17,2) AS netpaid#68]
 
-(96) HashAggregate [codegen id : 19]
-Input [1]: [netpaid#76]
+(94) HashAggregate [codegen id : 19]
+Input [1]: [netpaid#68]
 Keys: []
-Functions [1]: [partial_avg(netpaid#76)]
-Aggregate Attributes [2]: [sum#77, count#78]
-Results [2]: [sum#79, count#80]
+Functions [1]: [partial_avg(netpaid#68)]
+Aggregate Attributes [2]: [sum#69, count#70]
+Results [2]: [sum#71, count#72]
 
-(97) Exchange
-Input [2]: [sum#79, count#80]
+(95) Exchange
+Input [2]: [sum#71, count#72]
 Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=20]
 
-(98) HashAggregate [codegen id : 20]
-Input [2]: [sum#79, count#80]
+(96) HashAggregate [codegen id : 20]
+Input [2]: [sum#71, count#72]
 Keys: []
-Functions [1]: [avg(netpaid#76)]
-Aggregate Attributes [1]: [avg(netpaid#76)#81]
-Results [1]: [(0.05 * avg(netpaid#76)#81) AS (0.05 * avg(netpaid))#82]
+Functions [1]: [avg(netpaid#68)]
+Aggregate Attributes [1]: [avg(netpaid#68)#73]
+Results [1]: [(0.05 * avg(netpaid#68)#73) AS (0.05 * avg(netpaid))#74]
 
 Subquery:2 Hosting operator id = 3 Hosting Expression = Subquery scalar-subquery#7, [id=#1]
-ObjectHashAggregate (105)
-+- Exchange (104)
-   +- ObjectHashAggregate (103)
-      +- * Project (102)
-         +- * Filter (101)
-            +- * ColumnarToRow (100)
-               +- Scan parquet spark_catalog.default.store (99)
+ObjectHashAggregate (103)
++- Exchange (102)
+   +- ObjectHashAggregate (101)
+      +- * Project (100)
+         +- * Filter (99)
+            +- * ColumnarToRow (98)
+               +- Scan parquet spark_catalog.default.store (97)
 
 
-(99) Scan parquet spark_catalog.default.store
+(97) Scan parquet spark_catalog.default.store
 Output [3]: [s_store_sk#21, s_market_id#23, s_zip#25]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/store]
 PushedFilters: [IsNotNull(s_market_id), EqualTo(s_market_id,8), IsNotNull(s_store_sk), IsNotNull(s_zip)]
 ReadSchema: struct<s_store_sk:bigint,s_market_id:int,s_zip:string>
 
-(100) ColumnarToRow [codegen id : 1]
+(98) ColumnarToRow [codegen id : 1]
 Input [3]: [s_store_sk#21, s_market_id#23, s_zip#25]
 
-(101) Filter [codegen id : 1]
+(99) Filter [codegen id : 1]
 Input [3]: [s_store_sk#21, s_market_id#23, s_zip#25]
 Condition : (((isnotnull(s_market_id#23) AND (s_market_id#23 = 8)) AND isnotnull(s_store_sk#21)) AND isnotnull(s_zip#25))
 
-(102) Project [codegen id : 1]
+(100) Project [codegen id : 1]
 Output [1]: [s_store_sk#21]
 Input [3]: [s_store_sk#21, s_market_id#23, s_zip#25]
 
-(103) ObjectHashAggregate
+(101) ObjectHashAggregate
 Input [1]: [s_store_sk#21]
 Keys: []
 Functions [1]: [partial_bloom_filter_agg(xxhash64(s_store_sk#21, 42), 40, 1250, 0, 0)]
-Aggregate Attributes [1]: [buf#83]
-Results [1]: [buf#84]
+Aggregate Attributes [1]: [buf#75]
+Results [1]: [buf#76]
 
-(104) Exchange
-Input [1]: [buf#84]
+(102) Exchange
+Input [1]: [buf#76]
 Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=21]
 
-(105) ObjectHashAggregate
-Input [1]: [buf#84]
+(103) ObjectHashAggregate
+Input [1]: [buf#76]
 Keys: []
 Functions [1]: [bloom_filter_agg(xxhash64(s_store_sk#21, 42), 40, 1250, 0, 0)]
-Aggregate Attributes [1]: [bloom_filter_agg(xxhash64(s_store_sk#21, 42), 40, 1250, 0, 0)#85]
-Results [1]: [bloom_filter_agg(xxhash64(s_store_sk#21, 42), 40, 1250, 0, 0)#85 AS bloomFilter#86]
+Aggregate Attributes [1]: [bloom_filter_agg(xxhash64(s_store_sk#21, 42), 40, 1250, 0, 0)#77]
+Results [1]: [bloom_filter_agg(xxhash64(s_store_sk#21, 42), 40, 1250, 0, 0)#77 AS bloomFilter#78]
 
 
