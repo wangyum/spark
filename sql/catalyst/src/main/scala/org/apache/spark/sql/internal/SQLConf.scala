@@ -4056,7 +4056,7 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
       .checkValue(v => v.isFinite && v <= 1.0, "The benefit ratio must be finite and at most 1.0.")
-      .createWithDefault(1.0)
+      .createWithDefault(0.6)
 
   val REMOVE_REDUNDANT_PROJECTS_ENABLED = buildConf("spark.sql.execution.removeRedundantProjects")
     .internal()
