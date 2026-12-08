@@ -142,7 +142,12 @@ class SparkOptimizer(
         EliminateLimits),
       Batch("Partial Aggregation Optimization", Once,
         PushPartialAggregationThroughJoin,
-        DeduplicateRightSideOfLeftSemiAntiJoin),
+        DeduplicateRightSideOfLeftSemiAntiJoin,
+        // Applies the two rules above to every remaining non-correlated subquery plan, now that
+        // MergeSubplans (above) has had its one chance to merge identically-shaped subqueries --
+        // see `optimizeSubqueryPlan`, which keeps this batch out of the earlier, independent,
+        // per-subquery optimization that `OptimizeSubqueries` would otherwise also run it through.
+        PushPartialAggregationIntoSubqueries),
       Batch("User Provided Optimizers", fixedPoint, experimentalMethods.extraOptimizations: _*),
       Batch("Replace CTE with Repartition", Once, ReplaceCTERefWithRepartition),
       Batch("Replace Repartition with CTE Reuse", Once, ReplaceRepartitionWithCTEReuse),
@@ -150,6 +155,16 @@ class SparkOptimizer(
       // task, and no subsequent rule should reshape the plan or copy the marked scan nodes.
       Batch("MarkSingleTaskExecution", Once, MarkSingleTaskExecution)))
   }
+
+  // Keeps "Partial Aggregation Optimization" out of the independent, per-subquery optimization
+  // pass that `OptimizeSubqueries` runs early (inside the "Subquery" batch, well before this
+  // optimizer's own "MergeSubplans" batch): otherwise, two subqueries that could share a merged
+  // subplan but compute different aggregates over it would each already be pushed differently
+  // before MergeSubplans ever saw them, and so would no longer be recognized as mergeable.
+  // `PushPartialAggregationIntoSubqueries`, in that same batch, pushes into whatever subquery
+  // plans remain once MergeSubplans has had its chance.
+  override protected def optimizeSubqueryPlan(plan: LogicalPlan): LogicalPlan =
+    execute(plan, batches.filterNot(_.name == "Partial Aggregation Optimization"))
 
   override def nonExcludableRules: Seq[String] = super.nonExcludableRules ++
     Seq(

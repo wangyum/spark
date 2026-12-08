@@ -33,8 +33,11 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
   with AdaptiveSparkPlanHelper {
   import testImplicits._
 
+  // Also looks inside (possibly nested) subquery-expression plans, since `PartialAggregate` can
+  // land there too (see SPARK-38506's `PushPartialAggregationIntoSubqueries`) and `LogicalPlan`'s
+  // standard traversal methods do not descend into a `PlanExpression`'s captured plan.
   private def countPartialAggregates(plan: LogicalPlan): Int =
-    plan.collect { case p: PartialAggregate => p }.size
+    (plan +: plan.subqueriesAll).map(_.collect { case p: PartialAggregate => p }.size).sum
 
   private def countMergeAggregates(plan: LogicalPlan): Int =
     plan.collect {
@@ -318,7 +321,21 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       val dfGroupByKey = sql(groupByKeyQ)
       assert(countPartialAggregates(dfGroupByKey.queryExecution.optimizedPlan) === 2)
       checkAnswer(dfGroupByKey, groupByKeyBase)
-      checkAnswer(sql(scalarQ), scalarBase)
+
+      // SPARK-38506: the two scalar subqueries share the same store_sales/item join and must
+      // still be merged by MergeSubplans into one combined (sum, avg) subplan before being
+      // pushed, rather than each independently pushing its own single aggregate first (which
+      // would stop them canonicalizing alike and lose the merge). The merged subplan is then
+      // assigned to both scalar subqueries, so each carries its own pushed copy -- 4
+      // PartialAggregates total (2 join sides x 2 subqueries), not 2 (which would mean only one
+      // of them got pushed) nor some lower, inconsistent count (which would mean they diverged
+      // and lost the merge).
+      val dfScalar = sql(scalarQ)
+      val scalarSubqueries = dfScalar.queryExecution.optimizedPlan.subqueries
+      assert(scalarSubqueries.size === 2)
+      assert(scalarSubqueries(0).canonicalized == scalarSubqueries(1).canonicalized)
+      assert(countPartialAggregates(dfScalar.queryExecution.optimizedPlan) === 4)
+      checkAnswer(dfScalar, scalarBase)
     }
 
     // Runtime Bloom Filter sits below PartialAggregate so rows are filtered before hashing.
@@ -510,6 +527,35 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           case r: ReusedExchangeExec => r
         }.nonEmpty)
         checkAnswer(reuseDf, reuseBase)
+      }
+
+      // Two copies of the same join under *different* aggregates (SUM vs MAX, both referencing
+      // only ds_left) would push ds_left differently if each copy were decided on its own, which
+      // would stop them canonicalizing alike and lose exchange reuse: ds_left is left unpushed in
+      // both copies instead. ds_right carries no column-referencing aggregate in either copy, so
+      // it is pushed identically (and still shares its exchange) in both.
+      val divergentQ =
+        """
+          |SELECT l.gl, SUM(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY l.gl
+          |UNION ALL
+          |SELECT l.gl, MAX(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY l.gl
+        """.stripMargin
+      val divergentBase = runBaseline(divergentQ,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+      withPushConf(extra = Seq(
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+        val divergentDf = sql(divergentQ)
+        val divergentJoins =
+          divergentDf.queryExecution.optimizedPlan.collect { case j: Join => j }
+        assert(divergentJoins.size === 2)
+        assert(divergentJoins.forall(j => !j.left.isInstanceOf[PartialAggregate]))
+        assert(divergentJoins.forall(j => j.right.isInstanceOf[PartialAggregate]))
+        assert(countPartialAggregates(divergentDf.queryExecution.optimizedPlan) === 2)
+        assert(collect(divergentDf.queryExecution.executedPlan) {
+          case r: ReusedExchangeExec => r
+        }.nonEmpty)
+        checkAnswer(divergentDf, divergentBase)
       }
     }
   }
@@ -784,6 +830,35 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
           checkAnswer(df, Nil)
         }
+      }
+    }
+  }
+
+  test("SPARK-38506: GROUP BY an expression of the pushed side") {
+    withTempView("expr_fact", "expr_dim") {
+      spark.range(0, 20, 1, 2).selectExpr(
+        "cast(id as int) as k",
+        "date_add(DATE'2020-01-01', cast(id as int)) as d",
+        "cast(id as bigint) as v"
+      ).createOrReplaceTempView("expr_fact")
+      // Heavy key duplication so expr_dim (not expr_fact) would normally be the pushed side;
+      // expr_fact is still pushed here because `year(d)` is a many-to-one expression over its
+      // near-unique `k`, so its own (key, year(d)) pair stays as reducible as `k` alone.
+      spark.range(0, 200, 1, 2).selectExpr("cast(id % 20 as int) as k")
+        .createOrReplaceTempView("expr_dim")
+
+      val query =
+        """
+          |SELECT year(expr_fact.d), SUM(expr_fact.v)
+          |FROM expr_fact JOIN expr_dim ON expr_fact.k = expr_dim.k
+          |GROUP BY year(expr_fact.d)
+        """.stripMargin
+      val base = runBaseline(query)
+      withPushConf(ratio = 1.0) {
+        val df = sql(query)
+        val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(joinNode.left.isInstanceOf[PartialAggregate])
+        checkAnswer(df, base)
       }
     }
   }

@@ -211,7 +211,22 @@ abstract class RuleExecutor[TreeType <: TreeNode[_]] extends Logging {
    * Executes the batches of rules defined by the subclass. The batches are executed serially
    * using the defined execution strategy. Within each batch, rules are also executed serially.
    */
-  def execute(plan: TreeType): TreeType = {
+  def execute(plan: TreeType): TreeType = execute(plan, batches)
+
+  /**
+   * Executes `batches` (rather than [[batches]]) on `plan`, otherwise identical to [[execute]]. A
+   * subclass can call this directly with a subset of its own [[batches]] to run only part of its
+   * pipeline on a plan -- e.g. every batch except one that only gives its full benefit once this
+   * plan has had a chance to be compared against another plan optimized the same partial way.
+   *
+   * `protected[sql]` rather than `protected` (or public): the only production call site is a
+   * subclass calling it on its own `this`, and keeping it out of the public API surface of this
+   * widely-extended class avoids committing to an arbitrary-batch-subset execution entry point
+   * before anything outside Spark's own `sql` tree needs one. The qualifier (rather than bare
+   * `protected`) exists only so suites in this tree can drive a known-good instance (e.g. an
+   * `Optimize` test fixture) through a subset of its own batches to inspect an intermediate state.
+   */
+  protected[sql] def execute(plan: TreeType, batches: Seq[Batch]): TreeType = {
     var curPlan = plan
     val queryExecutionMetrics = RuleExecutor.queryExecutionMeter
     val planChangeLogger = new PlanChangeLogger[TreeType]()

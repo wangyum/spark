@@ -389,6 +389,19 @@ abstract class Optimizer(catalogManager: CatalogManager)
   }
 
   /**
+   * Runs the full optimizer on a non-correlated subquery's plan, independently of the main plan.
+   * Defaults to [[execute]], i.e. every batch in [[batches]] also applies, at this earlier point,
+   * to each non-correlated subquery -- the same as if the subquery were optimized on its own.
+   *
+   * A subclass can override this to hold one or more batches back from this independent,
+   * per-subquery pass (e.g. because they only give their full benefit once subqueries have had a
+   * chance to be compared or merged against each other by an unrelated, later batch of the main
+   * plan) and apply them to the main plan -- including whatever is left of its subquery
+   * expressions -- at that later point instead.
+   */
+  protected def optimizeSubqueryPlan(plan: LogicalPlan): LogicalPlan = execute(plan)
+
+  /**
    * Optimize all the subqueries inside expression.
    */
   object OptimizeSubqueries extends Rule[LogicalPlan] {
@@ -404,7 +417,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
     }
 
     private def optimizeSubquery(s: SubqueryExpression): SubqueryExpression = {
-      val Subquery(newPlan, _) = Optimizer.this.execute(Subquery.fromExpression(s))
+      val Subquery(newPlan, _) = optimizeSubqueryPlan(Subquery.fromExpression(s))
       // At this point we have an optimized subquery plan that we are going to attach
       // to this subquery expression. Here we can safely remove any top level sort
       // in the plan as tuples produced by a subquery are un-ordered.

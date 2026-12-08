@@ -52,7 +52,8 @@ import org.apache.spark.sql.types.{DataType, Decimal, DecimalType, DoubleType, I
 object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   with JoinSelectionHelper
   with PredicateHelper
-  with PartialAggregationHelper {
+  with PartialAggregationHelper
+  with DynamicPruningReuseAwareness {
 
   /**
    * Matches a [[Join]], optionally wrapped in a [[Project]], as a single shape so the `apply`
@@ -310,7 +311,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       projectListOpt: Option[Seq[NamedExpression]],
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
-      join: Join): LogicalPlan = {
+      join: Join,
+      blockedSides: Set[LogicalPlan]): LogicalPlan = {
     val projectList = projectListOpt.getOrElse(join.output)
     val joinConditionRefs = join.condition.map(_.references.toSeq).getOrElse(Nil)
     val (leftProjectList, rightProjectList, remainingProjectList) =
@@ -357,6 +359,23 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         sideColAggs: Seq[AggregateExpression]): Option[Double] = {
       if (!sideProjectList.forall(canPushUnconditionally) ||
           !sideColAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
+        return None
+      }
+      // Never push a side that:
+      //  - occurs more than once elsewhere in the plan (e.g. a UNION ALL branch or a self-join
+      //    sharing a scan) under *different* column-referencing aggregates, which would push the
+      //    copies differently and stop them canonicalizing alike, losing their ReuseExchange
+      //    sharing (see `inconsistentlyPushedSides`); or
+      //  - is a broadcast a dynamic partition pruning filter may reuse, which wrapping would
+      //    silently turn into an unpruning `true` filter at planning time (see
+      //    `dppProtectedBroadcastSides`).
+      // A side with only one occurrence, or whose occurrences all push the same aggregates
+      // (including a side no DPP filter reuses), is unaffected. This is checked here, at the
+      // actual point `sidePlan` would be wrapped, because `sidePlan` is consumed directly by the
+      // enclosing match (as `join.left`/`join.right`) rather than independently reached by `apply`'s
+      // own traversal -- see `protectedPlans` there for the complementary case where the *matched*
+      // node itself (not one of its join's children) is what must stay unwrapped.
+      if (blockedSides.contains(sidePlan.canonicalized)) {
         return None
       }
       // Resolve grouping attributes through `sideProjectList` back to underlying expressions of
@@ -547,7 +566,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
 
     val rewrittenByKey = mutable.HashMap.empty[Expression, AggregateExpression]
-    val newAggExprs = agg.aggregateExpressions.map { expr =>
+    // Force eager evaluation: `extractSingleRowChild` below populates `extraPostAliases` as a side
+    // effect of this map, which `mergeChild` reads right after. A lazily-evaluated Seq (e.g. a
+    // LazyList passed through from Dataset.select) would defer that side effect past the read.
+    val newAggExprs = agg.aggregateExpressions.toIndexedSeq.map { expr =>
       expr.transformDown {
         case ae: AggregateExpression =>
           rewrittenByKey.getOrElseUpdate(ae.canonicalized, rewriteAggExpr(ae))
@@ -595,23 +617,112 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       agg: Aggregate,
       aggExprs: Seq[AggregateExpression],
       join: Join,
-      projectListOpt: Option[Seq[NamedExpression]]): Option[LogicalPlan] = {
+      projectListOpt: Option[Seq[NamedExpression]],
+      blockedSides: Set[LogicalPlan]): Option[LogicalPlan] = {
     join match {
       case ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _)
           if join.condition.forall(_.deterministic) &&
             !join.condition.exists(_.containsPattern(PLAN_EXPRESSION)) &&
             agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
             aggExprs.forall(isPushableAggExpr) =>
-        Some(pushAggThroughJoin(agg, aggExprs, projectListOpt, leftKeys, rightKeys, join))
+        Some(pushAggThroughJoin(
+          agg, aggExprs, projectListOpt, leftKeys, rightKeys, join, blockedSides))
       case _ => None
     }
   }
 
-  def apply(plan: LogicalPlan): LogicalPlan = {
+  /**
+   * Canonicalized join children that would be pushed with different column-referencing
+   * aggregates depending on which of their occurrences -- across all of `plans`, not just within
+   * one of them -- is considered. E.g. a join shared by two `UNION ALL` branches of the same plan
+   * that aggregate it with `SUM` and `MAX` respectively; or, when called with the plans of two
+   * sibling, independently-pushed, non-correlated subqueries (see
+   * `PushPartialAggregationIntoSubqueries`), a join shared by both but aggregated differently in
+   * each. Pushed independently and differently per occurrence, such a side's copies would no
+   * longer canonicalize alike, losing their `ReuseExchange` sharing; see `benefitRatioForSide`
+   * (inside `pushAggThroughJoin`), which skips pushing any side in the returned set. A side with
+   * only one occurrence, or whose occurrences all agree, is not included (its push, if any, is
+   * unaffected).
+   */
+  private[optimizer] def inconsistentlyPushedSides(plans: Seq[LogicalPlan]): Set[LogicalPlan] = {
+    val signaturesBySide = mutable.HashMap.empty[LogicalPlan, mutable.Set[LogicalPlan]]
+    plans.foreach(_.foreach {
+      case Aggregate(_, aggExps, JoinWithOptionalProject(projectListOpt, j), _) =>
+        val aggExprs = aggExps.flatMap(_.collect { case ae: AggregateExpression => ae })
+        val colAggs = aggExprs.filter(_.references.nonEmpty)
+        val projectList = projectListOpt.getOrElse(j.output)
+        val joinConditionRefs = j.condition.map(_.references.toSeq).getOrElse(Nil)
+        val (leftProjectList, rightProjectList, _) = splitByChild(
+          deduplicateNamedExpressions(joinConditionRefs ++ projectList), j.left, j.right)
+        val pushedLeftProject = Project(leftProjectList, j.left)
+        val pushedRightProject = Project(rightProjectList, j.right)
+        // Two occurrences of the same side can resolve the "same" aggregate expression to
+        // different ExprIds (e.g. independently-analyzed UNION ALL branches), which plain
+        // `Expression.canonicalized` does not see through. Wrapping the relevant aggregates in a
+        // throwaway `Project` over `evaluableOn` and canonicalizing *that plan* remaps attribute
+        // references relative to position, the same way `ReuseExchange` compares physical plans.
+        def signatureFor(sidePlan: LogicalPlan, evaluableOn: LogicalPlan): Unit = {
+          val relevantAggs = colAggs.filter(canEvaluate(_, evaluableOn))
+          val probe = Project(
+            relevantAggs.zipWithIndex.map { case (ae, i) => Alias(ae, s"_sig_$i")() },
+            evaluableOn)
+          signaturesBySide.getOrElseUpdate(sidePlan.canonicalized, mutable.Set.empty) +=
+            probe.canonicalized
+        }
+        signatureFor(j.left, pushedLeftProject)
+        signatureFor(j.right, pushedRightProject)
+      case _ =>
+    })
+    signaturesBySide.collect { case (side, sigs) if sigs.size > 1 => side }.toSet
+  }
+
+  /**
+   * `blockedSides` plus every one of its descendants, anywhere they occur in `plan` -- so that a
+   * protected side which is itself an `Aggregate(Join(...))` (or such a node wrapped in a
+   * `Project`, etc.) also protects what's nested inside it. `blockedSides` alone only matches a
+   * node whose canonicalized shape is *exactly* a protected plan; `apply`'s own top-level match can
+   * land on a strict descendant of one instead (e.g. the inner `Aggregate(Join(...))` of a
+   * `Project(Aggregate(Join(...)))` dimension subquery used as a DPP-reusable broadcast build
+   * side), which this closes over without needing a bespoke traversal for `apply` itself.
+   */
+  private def blockedDescendants(
+      plan: LogicalPlan, blockedSides: Set[LogicalPlan]): Set[LogicalPlan] = {
+    val covered = mutable.HashSet.empty[LogicalPlan]
+    def mark(p: LogicalPlan, isBlocked: Boolean): Unit = {
+      val nowBlocked = isBlocked || blockedSides.contains(p.canonicalized)
+      if (nowBlocked) covered += p.canonicalized
+      p.children.foreach(mark(_, nowBlocked))
+    }
+    mark(plan, isBlocked = false)
+    covered.toSet
+  }
+
+  /**
+   * Identical to [[apply]], except `blockedSides` (see `inconsistentlyPushedSides`) is seeded with
+   * `extraBlockedSides` in addition to whatever this call's own `plan` would compute alone.
+   *
+   * [[PushPartialAggregationIntoSubqueries]] is the one caller that needs this: it pushes into
+   * each non-correlated subquery's plan with a separate call, so this rule's own, single-`plan`
+   * `inconsistentlyPushedSides` can only ever see one subquery's content -- missing the case where
+   * two *sibling* subqueries (not merged by `MergeSubplans`, e.g. because they are `ListQuery`/
+   * `Exists` rather than scalar) share a join side but aggregate it differently. The caller
+   * computes that cross-subquery signature set once, across every sibling subquery plan together,
+   * and passes it in here so each subquery's own push call also honors it.
+   */
+  private[optimizer] def applyWithExtraBlockedSides(
+      plan: LogicalPlan, extraBlockedSides: Set[LogicalPlan]): LogicalPlan = {
     if (!conf.partialAggregationOptimizationEnabled) {
       return plan
     }
 
+    val blockedSides =
+      inconsistentlyPushedSides(Seq(plan)) ++ dppProtectedBroadcastSides(plan) ++ extraBlockedSides
+    // `benefitRatioForSide` already guards each of a matched join's two children against
+    // `blockedSides` directly (they are consumed at the match site, not independently reached by
+    // this rule's own traversal, so that check has to live there). This additionally covers the
+    // complementary case: the *matched* `agg` node itself (not one of its join's children) being a
+    // protected plan, or a descendant of one -- see `blockedDescendants`.
+    val protectedPlans = blockedDescendants(plan, blockedSides)
     var changed = false
     val result = plan.transformUpWithPruning(_.containsAllPatterns(AGGREGATE, JOIN), ruleId) {
       // Skip a join that already has a PartialAggregate child (from an earlier application of
@@ -624,10 +735,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             isSupportedJoin(j) &&
             groupingExps.forall(_.deterministic) &&
             aggExps.forall(_.deterministic) &&
-            projectListOpt.forall(_.forall(_.deterministic)) =>
+            projectListOpt.forall(_.forall(_.deterministic)) &&
+            !protectedPlans.contains(agg.canonicalized) =>
         val aggExprs = collectAggregates(agg)
         val rewritten = tryPushDistinct(agg, aggExprs, j, projectListOpt)
-          .orElse(tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt))
+          .orElse(tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt, blockedSides))
           .getOrElse(agg)
         if (rewritten ne agg) {
           changed = true
@@ -635,5 +747,68 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         rewritten
     }
     if (changed) CollapseProject(ColumnPruning(result)) else result
+  }
+
+  def apply(plan: LogicalPlan): LogicalPlan = applyWithExtraBlockedSides(plan, Set.empty)
+}
+
+/**
+ * Applies [[PushPartialAggregationThroughJoin]] and [[DeduplicateRightSideOfLeftSemiAntiJoin]] to
+ * the plan of every remaining non-correlated subquery expression, mirroring how
+ * [[Optimizer.OptimizeSubqueries]] itself walks the plan to reach every subquery expression.
+ *
+ * `SparkOptimizer.optimizeSubqueryPlan` keeps the two rules above out of `OptimizeSubqueries`'s
+ * own early, independent, per-subquery optimization pass, so that two subqueries sharing a join
+ * but computing different aggregates over it still reach `MergeSubplans` in their natural,
+ * structurally comparable form and can still be merged there; this rule, placed in the same
+ * "Partial Aggregation Optimization" batch right after those two, then pushes into whatever
+ * subquery plans remain once `MergeSubplans` has had its one chance.
+ *
+ * `MergeSubplans` only merges scalar subqueries (and non-grouping aggregates); two sibling
+ * `ListQuery`/`Exists` subqueries sharing a join but aggregating it differently are never merged
+ * and so reach this rule still separate. Each still gets its own [[PushPartialAggregationThroughJoin]]
+ * call -- its own `apply` only takes one subquery plan at a time -- but `pushIntoSubqueries` first
+ * computes `inconsistentlyPushedSides` across *all* of a plan's direct sibling subqueries together
+ * and feeds that combined set into every one of their push calls, so a side shared differently by
+ * two siblings is blocked in both, exactly as it already is for two `UNION ALL` branches of the
+ * same single subquery.
+ *
+ * A [[DynamicPruningSubquery]] is skipped, exactly as `OptimizeSubqueries` itself skips it: its
+ * build plan must stay whatever `PartitionPruning` captured at insertion time, or
+ * `PlanDynamicPruningFilters`'s broadcast-reuse match silently stops firing (see
+ * [[PushPartialAggregationThroughJoin.dppProtectedBroadcastSides]] for the same hazard on the main
+ * plan's own join sides). It is excluded from the sibling-signature computation for the same
+ * reason: its plan must never be judged "inconsistent" and left unpushed for THAT reason either --
+ * it is already fully protected by `dppProtectedBroadcastSides`, computed independently inside
+ * each subquery's own `PushPartialAggregationThroughJoin` call.
+ */
+object PushPartialAggregationIntoSubqueries extends Rule[LogicalPlan] {
+  private def pushdown(plan: LogicalPlan, extraBlockedSides: Set[LogicalPlan]): LogicalPlan = {
+    val pushed = DeduplicateRightSideOfLeftSemiAntiJoin(
+      PushPartialAggregationThroughJoin.applyWithExtraBlockedSides(plan, extraBlockedSides))
+    // Recurse so a subquery nested inside this one, left unpushed by the same early-pass
+    // exclusion, is reached too.
+    apply(pushed)
+  }
+
+  private def pushIntoSubqueries(plan: LogicalPlan): LogicalPlan = {
+    val siblingPlans = plan.expressions.filter(_.containsPattern(PLAN_EXPRESSION)).flatMap(_.collect {
+      case _: DynamicPruningSubquery => None
+      case s: SubqueryExpression => Some(s.plan)
+    }.flatten)
+    val extraBlockedSides = PushPartialAggregationThroughJoin.inconsistentlyPushedSides(siblingPlans)
+    plan.transformExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION), ruleId) {
+      case d: DynamicPruningSubquery => d
+      case s: SubqueryExpression => s.withNewPlan(pushdown(s.plan, extraBlockedSides))
+    }
+  }
+
+  def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!conf.partialAggregationOptimizationEnabled) {
+      return plan
+    }
+    plan.transformWithPruning(_.containsPattern(PLAN_EXPRESSION), ruleId) {
+      case p => pushIntoSubqueries(p)
+    }
   }
 }

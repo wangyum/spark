@@ -101,6 +101,20 @@ class PushPartialAggregationThroughJoinSuite
   private val testRelationUnique = statsPlan(rowCount, 8,
     uniqueAttrP -> Some(colStat(rowCount)))
 
+  // NOT NULL aggregate-argument columns: every other opposite-side-pushed test in this suite (and
+  // in the sql/core end-to-end suite) uses nullable columns, so SPARK-38506's regression test
+  // below is the only one to exercise singleRowBufferExprs's non-nullable branches and
+  // MergeBuffer.scaleBuffer's DOUBLE-under-multiplicity branch.
+  private val nnV = AttributeReference("nnV", LongType, nullable = false)()
+  private val nnD = AttributeReference("nnD", DecimalType(10, 2), nullable = false)()
+  private val nnDbl = AttributeReference("nnDbl", DoubleType, nullable = false)()
+  // Same (attrA, attrC) column stats as `testRelation1`, so pairing with `testRelation2` below
+  // reproduces the exact opposite-side-only ratios (left 1.0, right 0.316) as the test above.
+  private val testRelation1NotNull = statsPlan(rowCount, 20,
+    attrA -> Some(colStat(10, maxVal = Some(100))),
+    attrC -> Some(colStat(1000)),
+    nnV -> None, nnD -> None, nnDbl -> None)
+
   private def partialAggs(plan: LogicalPlan): Seq[PartialAggregate] =
     plan.collect { case pa: PartialAggregate => pa }
 
@@ -182,6 +196,48 @@ class PushPartialAggregationThroughJoinSuite
           !mb.aggFunc.isInstanceOf[Count] && mb.defaultResult.isEmpty))
         assertValidOptimized(dualQ, optDual)
       }
+    }
+  }
+
+  test("SPARK-38506: opposite-side pushdown scales NOT NULL BIGINT/DECIMAL/DOUBLE buffers") {
+    Seq(true, false).foreach { ansi =>
+      withPushConf(ansi = ansi) {
+        val q = testRelation1NotNull
+          .join(testRelation2, joinType = Inner, condition = Some(attrA === $"x"))
+          .groupBy($"c", $"y")(
+            sum(nnV).as("sv"), avg(nnV).as("av"), count(nnV).as("cv"),
+            sum(nnD).as("sd"), avg(nnD).as("ad"), sum(nnDbl).as("sdbl"), avg(nnDbl).as("adbl"))
+          .analyze
+
+        val opt = Optimize.execute(q)
+        val join = opt.collectFirst { case j: Join => j }.get
+        assert(!join.left.isInstanceOf[PartialAggregate])
+        assert(join.right.isInstanceOf[PartialAggregate])
+        val mergeBuffers = mergeAggs(opt).head.aggregateExpressions.flatMap(_.collect {
+          case mb: MergeBuffer => mb
+        })
+        // COUNT's buffer is the other side's multiplicity itself (no separate `multiplicity` arg).
+        assert(mergeBuffers.size === 7)
+        assert(mergeBuffers.filterNot(_.aggFunc.isInstanceOf[Count]).forall(_.multiplicity.isDefined))
+        assertValidOptimized(q, opt)
+      }
+    }
+  }
+
+  test("SPARK-38506: a LazyList of aggregateExpressions does not leave a dangling alias") {
+    withPushConf() {
+      // Opposite-side-only pushdown with a non-trivial (non-Attribute, non-Literal) aggregate
+      // child forces `extractSingleRowChild` to record a `_single_row_input` alias as a side
+      // effect of the `aggregateExpressions` map in `pushAggThroughJoin`.
+      val q = testRelation1
+        .join(testRelation2, joinType = Inner, condition = Some($"a" === $"x"))
+        .groupBy($"c", $"y")(sum($"b" + 1).as("s"))
+        .analyze
+      val aggWithLazyExprs = q.asInstanceOf[Aggregate].copy(
+        aggregateExpressions = q.asInstanceOf[Aggregate].aggregateExpressions.to(LazyList))
+
+      val opt = Optimize.execute(aggWithLazyExprs)
+      assertValidOptimized(q, opt)
     }
   }
 
@@ -401,6 +457,120 @@ class PushPartialAggregationThroughJoinSuite
       assert(partialAggs(runDim(statsPlan(30, 12, attr("k3") -> Some(colStat(10))), "k3")).nonEmpty)
       // 4. Broadcastable join with missing rowCount stats (LocalRelation): skipped.
       assert(partialAggs(runDim(LocalRelation($"kx".int), "kx")).isEmpty)
+    }
+  }
+
+  test("SPARK-38506: a dimension a DPP filter may reuse as a broadcast is never wrapped") {
+    withPushConf(broadcastThreshold = 10L * 1024 * 1024) {
+      val fact = statsPlan(1000, 12,
+        attr("fa") -> Some(colStat(10)), attr("fc") -> Some(colStat(1000)))
+      // Expanding (30 rows, NDV=10 -> 3000 > 2000) and broadcastable: pushed on its own (as in the
+      // "isSupportedJoin broadcast threshold boundaries" test above).
+      val dimKey = attr("dk")
+      val dim = statsPlan(30, 12, dimKey -> Some(colStat(10)))
+      def buildQuery(probeSide: LogicalPlan): LogicalPlan =
+        probeSide.join(dim, Inner, Some($"fa" === dimKey))
+          .groupBy(dimKey)(sum($"fc").as("s")).analyze
+
+      val analyzedQ = buildQuery(fact)
+      val baseline = Optimize.execute(analyzedQ)
+      assert(partialAggs(baseline).nonEmpty)
+
+      // Splice the DPP filter into the already-resolved query (rather than analyzing a plan that
+      // already embeds `dim` twice, which `DeduplicateRelations` would treat as two separate reads
+      // of the same relation and assign fresh ExprIds to the second one, defeating the test).
+      val resolvedJoin = analyzedQ.collectFirst { case j: Join => j }.get
+      val resolvedFact = resolvedJoin.left
+      val resolvedDim = resolvedJoin.right
+      val faAttr = resolvedFact.output.find(_.name == "fa").get
+      // A dynamic-partition-pruning filter on the probe side whose build plan is this exact `dim`
+      // must keep `dim` unwrapped: PlanDynamicPruningFilters only reuses a broadcast whose build
+      // side has the same result as this stale, captured-at-insertion-time `buildQuery`, so
+      // wrapping `dim` here would silently turn the filter into an unpruning `true` at planning.
+      val dpp = DynamicPruningSubquery(
+        faAttr, resolvedDim, resolvedDim.output, Seq(0), onlyInBroadcast = true)()
+      val newJoin = resolvedJoin.copy(left = Filter(dpp, resolvedFact))
+      val q = analyzedQ.asInstanceOf[Aggregate].copy(child = newJoin)
+      val opt = Optimize.execute(q)
+      val join = opt.collectFirst { case j: Join => j }.get
+      assert(!join.right.isInstanceOf[PartialAggregate])
+      assertValidOptimized(q, opt)
+
+      // SPARK-38506: with exchange reuse off, physical planning can never reuse a broadcast for a
+      // DPP filter regardless of the build side's shape (`PlanDynamicPruningFilters` /
+      // `PlanAdaptiveDynamicPruningFilters` both fall back to an unpruning `true` filter
+      // unconditionally in that case) -- so protecting `dim` here would only forgo a beneficial
+      // push for a hazard that cannot occur under this config.
+      withSQLConf(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false") {
+        val optNoReuse = Optimize.execute(q)
+        val joinNoReuse = optNoReuse.collectFirst { case j: Join => j }.get
+        assert(joinNoReuse.right.isInstanceOf[PartialAggregate])
+        assertValidOptimized(q, optNoReuse)
+      }
+    }
+  }
+
+  test("SPARK-38506: a DPP-reused broadcast side that is itself Aggregate(Join) stays unwrapped") {
+    withPushConf(broadcastThreshold = 10L * 1024 * 1024) {
+      val fact = statsPlan(1000, 12,
+        attr("fa") -> Some(colStat(10)), attr("fc") -> Some(colStat(1000)))
+      // The broadcast side of `fact JOIN L` is itself an Aggregate-over-Join: pushing a partial
+      // aggregate into dim2/dim3 here would change `L`'s canonicalized shape, just like wrapping a
+      // plain relation dimension would in the test above -- except the hazard now sits one level
+      // deeper than the outer join's immediate children.
+      val dim2Key = attr("dk2")
+      val dim3Key = attr("dk3")
+      val dim2 = statsPlan(40, 12, dim2Key -> Some(colStat(10)), attr("dv") -> Some(colStat(1000)))
+      val dim3 = statsPlan(100, 12, dim3Key -> Some(colStat(10)))
+      def buildQuery(probeSide: LogicalPlan): LogicalPlan = {
+        val l = dim2.join(dim3, Inner, Some(dim2Key === dim3Key))
+          .groupBy(dim2Key)(dim2Key, sum($"dv").as("ls"))
+        // `ls` is selected here (not just `dim2Key`) so `ColumnPruning` -- which runs, in this
+        // suite's `Optimize`, in an earlier fixed-point batch than "Partial Aggregation
+        // Optimization" -- has no unused column of `l` to drop; otherwise `L`'s shape by the time
+        // this rule runs would no longer match the `dpp.buildQuery` frozen below (from the
+        // not-yet-pruned `analyzedQ`), and the DPP protection this test exists to check would not
+        // even engage, for a reason unrelated to the fix under test.
+        probeSide.join(l, Inner, Some($"fa" === dim2Key))
+          .groupBy(dim2Key)(sum($"fc").as("s"), max($"ls").as("mx"))
+      }.analyze
+
+      val analyzedQ = buildQuery(fact)
+      val baseline = Optimize.execute(analyzedQ)
+      // Absent the DPP hazard, pushing into dim2/dim3 is beneficial and does happen -- confirming
+      // the new guard below isn't just vacuously true because nothing would be pushed anyway.
+      assert(partialAggs(baseline).nonEmpty)
+
+      // Capture `L`'s shape *after* "Operator Optimization" (which prunes `dim3`'s join key out of
+      // `L`'s output, since nothing above `L` needs it) rather than straight off `analyzedQ`: in
+      // production, `PartitionPruning` -- which plays this same role, capturing a DPP filter's
+      // `buildQuery` -- runs in its own batch, after that same column-pruning fixed point has
+      // already stabilized, so this is the shape it would actually freeze, not `L`'s pre-pruning,
+      // freshly-analyzed one.
+      val preOpt = Optimize.execute(analyzedQ, Optimize.batches.take(3))
+      val resolvedJoin = preOpt.collectFirst { case j: Join => j }.get
+      val resolvedFact = resolvedJoin.left
+      val resolvedL = resolvedJoin.right
+      val faAttr = resolvedFact.output.find(_.name == "fa").get
+      // A dynamic-partition-pruning filter on the probe side whose build plan is this exact `L`
+      // must keep `L` -- and everything nested inside it -- unwrapped: `PlanDynamicPruningFilters`
+      // only reuses a broadcast whose build side has the same result as this stale,
+      // captured-at-insertion-time `buildQuery`.
+      val dpp = DynamicPruningSubquery(
+        faAttr, resolvedL, resolvedL.output, Seq(0), onlyInBroadcast = true)()
+      val newJoin = resolvedJoin.copy(left = Filter(dpp, resolvedFact))
+      // Splice `newJoin` in wherever `resolvedJoin` actually sits -- which, after column pruning,
+      // is no longer necessarily the top `Aggregate`'s immediate child (a pruning `Project` may now
+      // sit in between) -- rather than assuming a fixed shape as the simpler test above (whose
+      // plain-relation `dim` has no column to prune) safely could.
+      val q = preOpt.transform { case j: Join if j eq resolvedJoin => newJoin }
+      val opt = Optimize.execute(q)
+      val join = opt.collectFirst { case j: Join => j }.get
+      // `L` (the outer join's build side) must survive completely unwrapped -- including its own
+      // nested dim2/dim3 join -- or `PlanDynamicPruningFilters`'s `sameResult` match against the
+      // DPP filter's frozen `buildQuery` would silently fail and the filter would degrade to `true`.
+      assert(partialAggs(join.right).isEmpty)
+      assertValidOptimized(q, opt)
     }
   }
 
@@ -648,6 +818,57 @@ class PushPartialAggregationThroughJoinSuite
       intercept[IllegalArgumentException] {
         withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> bad.toString) {}
       }
+    }
+  }
+
+  test("SPARK-38506: sibling non-merged subqueries sharing a join are pushed consistently") {
+    withPushConf() {
+      val sharedLeft = statsPlan(100, 12,
+        attr("lk") -> Some(colStat(10)), attr("lv") -> Some(colStat(1000)))
+      val sharedRight = statsPlan(50, 12, attr("rk") -> Some(colStat(10)))
+      // Two scalar subqueries share the exact same join but aggregate it differently (SUM vs MAX),
+      // as if `MergeSubplans` had declined to merge them (e.g. because they are `ListQuery`/
+      // `Exists`, which it never merges, or for some other structural reason) and so reach
+      // `PushPartialAggregationIntoSubqueries` still separate, each getting its own
+      // `PushPartialAggregationThroughJoin` call.
+      // Each subquery plan is analyzed on its own, not together with its sibling under one shared
+      // `.analyze` call: analyzing both together, while they both embed the same `sharedLeft`/
+      // `sharedRight` objects, would make `DeduplicateRelations` treat the second occurrence as a
+      // separate read and renew its ExprIds -- losing the `attributeStats` lookup (keyed by the
+      // original ExprIds) for that copy and defeating the test for a reason unrelated to the fix.
+      def subqueryPlan(aggExpr: NamedExpression): LogicalPlan =
+        sharedLeft.join(sharedRight, Inner, Some($"lk" === $"rk")).groupBy()(aggExpr).analyze
+      def outerPlan(sub1: LogicalPlan, sub2: LogicalPlan): LogicalPlan = Project(
+        Seq(Alias(ScalarSubquery(sub1), "a")(), Alias(ScalarSubquery(sub2), "b")()),
+        OneRowRelation())
+
+      val divergentPlan =
+        outerPlan(subqueryPlan(sum($"lv").as("s")), subqueryPlan(max($"lv").as("m")))
+      val divergentSubPlans = PushPartialAggregationIntoSubqueries(divergentPlan)
+        .expressions.flatMap(_.collect { case s: ScalarSubquery => s.plan })
+      assert(divergentSubPlans.size === 2)
+      val divergentLeftSides =
+        divergentSubPlans.map(_.collectFirst { case j: Join => j }.get.left)
+      // Without the cross-sibling fix, each subquery's own `inconsistentlyPushedSides` only sees
+      // its own plan, so `sharedLeft` would be pushed independently in both -- with a different
+      // PartialAggregate buffer shape in each (`partial_sum` vs `partial_max`) -- diverging and
+      // losing `ReuseExchange` sharing. With the fix, `sharedLeft` is recognized as inconsistently
+      // used across the siblings and is left unpushed, identically, in both.
+      assert(divergentLeftSides.forall(!_.isInstanceOf[PartialAggregate]))
+      assert(divergentLeftSides(0).canonicalized == divergentLeftSides(1).canonicalized)
+
+      // Control: the same two-sibling-subquery shape, but agreeing on the aggregate function, is
+      // unaffected by the fix -- `sharedLeft` is still beneficial to push and does get pushed,
+      // identically, in both (showing the guard above isn't vacuously true because nothing would
+      // ever get pushed here).
+      val agreeingPlan =
+        outerPlan(subqueryPlan(sum($"lv").as("s")), subqueryPlan(sum($"lv").as("s2")))
+      val agreeingSubPlans = PushPartialAggregationIntoSubqueries(agreeingPlan)
+        .expressions.flatMap(_.collect { case s: ScalarSubquery => s.plan })
+      assert(agreeingSubPlans.size === 2)
+      val agreeingLeftSides = agreeingSubPlans.map(_.collectFirst { case j: Join => j }.get.left)
+      assert(agreeingLeftSides.forall(_.isInstanceOf[PartialAggregate]))
+      assert(agreeingLeftSides(0).canonicalized == agreeingLeftSides(1).canonicalized)
     }
   }
 }

@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
-import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
@@ -35,7 +35,8 @@ import org.apache.spark.sql.internal.SQLConf
  * The runtime filter is logically an IN subquery with the join keys. Currently it's always
  * bloom filter but we may add other physical implementations in the future.
  */
-object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with JoinSelectionHelper {
+object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with JoinSelectionHelper
+  with DynamicPruningReuseAwareness {
 
   private case class FilterCreationSide(
       key: Expression,
@@ -542,24 +543,6 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     }
   }
 
-  // The plans that a broadcast hash join of `plan` could broadcast, as
-  // `getBroadcastHashJoinBuildSide` picks them, but no null-aware anti join under AQE. The list can
-  // hold more plans than physical planning broadcasts, and no fewer that a DPP filter can reuse,
-  // unless the statistics change after this rule. It takes each side without the DPP filters on top
-  // of it, since cleanup can still drop them.
-  private def broadcastablePlans(plan: LogicalPlan): Seq[LogicalPlan] = plan.flatMap {
-    // AQE plans a DPP filter as `true` even if a null-aware anti join broadcasts its build plan.
-    // Without AQE, physical planning keeps such a filter, though the filter builds its own
-    // broadcast.
-    case ExtractSingleColumnNullAwareAntiJoin(_, _) if conf.adaptiveExecutionEnabled => Nil
-    case join: Join =>
-      getBroadcastHashJoinBuildSide(join, conf).map {
-        case BuildLeft => withoutDppFilters(join.left)
-        case BuildRight => withoutDppFilters(join.right)
-      }
-    case _ => Nil
-  }
-
   // `plan` without the placeholders of per-partition bloom filters, which joins below added. A
   // creation side leaves them out. A copy there would count as a second one, and the original would
   // get no storage filter.
@@ -567,16 +550,6 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     plan.transformUpWithPruning(_.containsPattern(PER_PARTITION_RUNTIME_FILTER_SUBQUERY)) {
       case WithPlaceholders(conjuncts, _, child) => withoutPlaceholders(conjuncts, child)
     }
-
-  // `plan` without the DPP filters on top of it that `drop` picks, by default all of them.
-  private def withoutDppFilters(
-      plan: LogicalPlan,
-      drop: DynamicPruningSubquery => Boolean = _ => true): LogicalPlan = plan match {
-    case f @ Filter(dpp: DynamicPruningSubquery, child) =>
-      val newChild = withoutDppFilters(child, drop)
-      if (drop(dpp)) newChild else f.withNewChildren(Seq(newChild))
-    case _ => plan
-  }
 
   // Whether evaluating `e` cannot fail, also on rows that the join does not read. It asks
   // `ExprUtils.canEvaluateUnconditionally`, after it replaces, bottom-up, a wrapper that cannot
@@ -621,12 +594,6 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       case _ => true
     }
   }
-
-  // The plans whose broadcast a DPP filter may reuse: its build plan, and for an `onlyInBroadcast`
-  // filter, the source plan of its broadcast value projection.
-  private def reusablePlans(dpp: DynamicPruningSubquery): Seq[LogicalPlan] =
-    dpp.buildQuery +: dpp.usableBroadcastValueProjection.filter(_ => dpp.onlyInBroadcast)
-      .map(_.sourcePlan).toSeq
 
   // The DPP filters on `key` on top of `side`, where they sit when this rule runs, just after DPP.
   private def dynamicPruningSubqueries(
@@ -702,7 +669,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         case Filter(condition, _) =>
           splitConjunctivePredicates(condition).collect { case dpp: DynamicPruningSubquery => dpp }
         case _ => Nil
-      }.flatMap(reusablePlans)
+      }.flatMap(dppReusablePlans)
       broadcastablePlans(plan).filter(b => dppPlans.exists(_.sameResult(b)))
     } else {
       Nil
@@ -710,7 +677,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     val inSubquery = plan.isInstanceOf[Subquery]
     def isKept(dpp: DynamicPruningSubquery): Boolean =
       !dpp.onlyInBroadcast || inSubquery ||
-        reusablePlans(dpp).exists(p => reused.exists(_.sameResult(p)))
+        dppReusablePlans(dpp).exists(p => reused.exists(_.sameResult(p)))
     // Pushdown rewrites the key of the bloom filter through the aliases on its way down. Where the
     // key cannot be followed, pushdown can still move a copy of the bloom filter, so the check
     // fails there.
