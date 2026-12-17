@@ -117,7 +117,9 @@ case class ProjectExec(projectList: Seq[NamedExpression], child: SparkPlan)
 
   override protected def outputExpressions: Seq[NamedExpression] = projectList
 
-  override protected def orderingExpressions: Seq[SortOrder] = child.outputOrdering
+  override protected def orderingExpressions: Seq[SortOrder] =
+    OutputAliasEquivalence.expandOrdering(
+      child.outputOrdering, OutputAliasEquivalence.of(child), aliasCandidateLimit)
 
   override def verboseStringWithOperatorId(): String = {
     s"""

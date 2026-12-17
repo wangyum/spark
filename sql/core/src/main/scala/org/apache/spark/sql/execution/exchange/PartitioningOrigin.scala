@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.sql.catalyst.plans.physical.{CoalescedHashPartitioning, HashPartitioning, Partitioning, PartitioningCollection}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{OutputAliasEquivalence, SparkPlan}
 
 /**
  * Records the hash layout and shuffle origin of a user repartition removed by EnsureRequirements.
@@ -77,7 +77,7 @@ private[execution] object PartitioningOrigin {
    */
   def validateNode(plan: SparkPlan): Boolean = {
     plan.getTagValue(ORIGIN).forall { origin =>
-      PartitioningCollection.flatten(plan.outputPartitioning).exists {
+      PartitioningCollection.flatten(OutputAliasEquivalence.effectivePartitioning(plan)).exists {
         case hash: HashPartitioning => matchesHashLayout(hash, origin.partitioning)
         case hash: CoalescedHashPartitioning =>
           hash.expressions.length == origin.partitioning.expressions.length &&

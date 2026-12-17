@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.catalyst.util.truncatedString
-import org.apache.spark.sql.execution.{CodegenSupport, OrderPreservingUnaryExecNode, SparkPlan}
+import org.apache.spark.sql.execution.{CodegenSupport, OrderPreservingUnaryExecNode, OutputAliasEquivalence, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.SQLConf
 
@@ -58,7 +58,8 @@ case class SortAggregateExec(
   }
 
   override protected def orderingExpressions: Seq[SortOrder] = {
-    groupingExpressions.map(SortOrder(_, Ascending))
+    val base = groupingExpressions.map(SortOrder(_, Ascending))
+    OutputAliasEquivalence.expandOrdering(base, childOutputEquivalences, aliasCandidateLimit)
   }
 
   protected override def doExecute(): RDD[InternalRow] = {

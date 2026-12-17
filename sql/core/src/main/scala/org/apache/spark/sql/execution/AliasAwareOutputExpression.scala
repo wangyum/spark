@@ -16,7 +16,9 @@
  */
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.catalyst.expressions.{AttributeSet, Expression, ExpressionSet}
+import scala.collection.mutable
+
+import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeSet, Expression, ExpressionSet}
 import org.apache.spark.sql.catalyst.plans.{AliasAwareOutputExpression, AliasAwareQueryOutputOrdering}
 import org.apache.spark.sql.catalyst.plans.physical.{KeyedPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.trees.MultiTransform
@@ -27,6 +29,9 @@ import org.apache.spark.sql.catalyst.trees.MultiTransform
  */
 trait PartitioningPreservingUnaryExecNode extends UnaryExecNode
   with AliasAwareOutputExpression {
+  protected def childOutputEquivalences: AttributeMap[Seq[Expression]] =
+    OutputAliasEquivalence.of(child)
+
   // A `lazy val` because the planner asks a node for its partitioning many times, and this body
   // projects every partitioning expression through the output aliases, and for a
   // `KeyedPartitioning` child also builds an `ExpressionSet` per key position and cross-products
@@ -40,6 +45,7 @@ trait PartitioningPreservingUnaryExecNode extends UnaryExecNode
     val (aliasKPs, constantKPs) =
       projectKeyedPartitionings(keyedPartitionings.map(_.asInstanceOf[KeyedPartitioning]))
     val (aliasOthers, constantOthers) = projectOtherPartitionings(otherPartitionings)
+    val equivOthers = projectEquivPartitionings(otherPartitionings)
 
     // Materialize into a strict collection. The projected partitionings are lazy `LazyList`s
     // (needed so `take` can short-circuit); storing an unforced `LazyList` in the returned
@@ -47,11 +53,34 @@ trait PartitioningPreservingUnaryExecNode extends UnaryExecNode
     // deep projection chain that nesting overflows the stack when the partitioning is later
     // serialized or deeply traversed. Emit all alias spellings across both keyed and non-keyed
     // partitionings before any constant spelling so later members are not crowded out.
-    (aliasKPs #::: aliasOthers #::: constantKPs #::: constantOthers)
+    val seen = mutable.Set.empty[Any]
+    def dedupKey(p: Partitioning): Any = p match {
+      case e: Expression => e.canonicalized
+      case other => other
+    }
+    (aliasKPs #::: aliasOthers #::: constantKPs #::: constantOthers #::: equivOthers)
+      .filter(p => seen.add(dedupKey(p)))
       .take(aliasCandidateLimit).toList match {
       case Seq() => UnknownPartitioning(childPartitioning.numPartitions)
       case Seq(p) => p
       case ps => PartitioningCollection.fromPartitionings(ps)
+    }
+  }
+
+  private def projectEquivPartitionings(
+      partitionings: Seq[Partitioning]): LazyList[Partitioning] = {
+    val equiv = childOutputEquivalences
+    if (equiv.isEmpty || aliasCandidateLimit <= 0) {
+      LazyList.empty
+    } else {
+      val expanded = OutputAliasEquivalence
+        .expandedPartitioningAlternatives(partitionings, equiv, aliasCandidateLimit)
+      if (expanded.isEmpty) {
+        LazyList.empty
+      } else {
+        val (aliasExpanded, constantExpanded) = projectOtherPartitionings(expanded)
+        aliasExpanded #::: constantExpanded
+      }
     }
   }
 

@@ -130,7 +130,7 @@ case class EnsureRequirements(
       shuffleOrigin: ShuffleOrigin): SparkPlan = {
     // Ask what the child's partitioning still needs to satisfy the distribution
     val (otherSatisfies, keyed) =
-      splitKeyedPartitionings(child.outputPartitioning, distribution)
+      splitKeyedPartitionings(OutputAliasEquivalence.effectivePartitioning(child), distribution)
 
     // If a non-KeyedPartitioning already satisfies, no changes needed
     if (otherSatisfies) {
@@ -286,7 +286,7 @@ case class EnsureRequirements(
     // One spec per co-partitioned child, in child order, and nothing for a child that is not in
     // the decision.
     val specs = children.zip(coPartitioned).map { case (child, required) =>
-      required.map(child.outputPartitioning.createShuffleSpec)
+      required.map(OutputAliasEquivalence.effectivePartitioning(child).createShuffleSpec)
     }
     val target = pickCoPartitionTarget(children, specs)
     // Nothing pairs when no child can serve as the layout, and then each of them is shuffled below
@@ -608,14 +608,18 @@ case class EnsureRequirements(
     plan match {
       case ShuffledHashJoinExec(
         leftKeys, rightKeys, joinType, buildSide, condition, left, right, isSkew) =>
-        val (reorderedLeftKeys, reorderedRightKeys) =
-          reorderJoinKeys(leftKeys, rightKeys, left.outputPartitioning, right.outputPartitioning)
+        val (reorderedLeftKeys, reorderedRightKeys) = reorderJoinKeys(
+          leftKeys, rightKeys,
+          OutputAliasEquivalence.effectivePartitioning(left),
+          OutputAliasEquivalence.effectivePartitioning(right))
         ShuffledHashJoinExec(reorderedLeftKeys, reorderedRightKeys, joinType, buildSide, condition,
           left, right, isSkew)
 
       case SortMergeJoinExec(leftKeys, rightKeys, joinType, condition, left, right, isSkew) =>
-        val (reorderedLeftKeys, reorderedRightKeys) =
-          reorderJoinKeys(leftKeys, rightKeys, left.outputPartitioning, right.outputPartitioning)
+        val (reorderedLeftKeys, reorderedRightKeys) = reorderJoinKeys(
+          leftKeys, rightKeys,
+          OutputAliasEquivalence.effectivePartitioning(left),
+          OutputAliasEquivalence.effectivePartitioning(right))
         SortMergeJoinExec(reorderedLeftKeys, reorderedRightKeys, joinType, condition,
           left, right, isSkew)
 
@@ -1500,7 +1504,8 @@ case class EnsureRequirements(
       case operator @ ShuffleExchangeExec(upper: HashPartitioning, child, shuffleOrigin, _, _)
           if optimizeOutRepartition &&
             (shuffleOrigin == REPARTITION_BY_COL || shuffleOrigin == REPARTITION_BY_NUM) =>
-        if (PartitioningOrigin.matchesHashLayout(child.outputPartitioning, upper)) {
+        if (PartitioningOrigin.matchesHashLayout(
+            OutputAliasEquivalence.effectivePartitioning(child), upper)) {
           if (pushDownShuffleThroughUnionEnabled) {
             PartitioningOrigin.record(child, upper, shuffleOrigin)
           }

@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, JoinSelectionHelper}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, PartitioningCollection, UnspecifiedDistribution}
-import org.apache.spark.sql.execution.{CodegenSupport, SparkPlan}
+import org.apache.spark.sql.execution.{CodegenSupport, OutputAliasEquivalence, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 
 /**
@@ -77,7 +77,8 @@ case class BroadcastHashJoinExec private(
   override lazy val outputPartitioning: Partitioning = {
     joinType match {
       case _: InnerLike if conf.broadcastHashJoinOutputPartitioningExpandLimit > 0 =>
-        val expandedPartitioning = expandOutputPartitioning(streamedPlan.outputPartitioning)
+        val expandedPartitioning =
+          expandOutputPartitioning(OutputAliasEquivalence.effectivePartitioning(streamedPlan))
         expandedPartitioning match {
           // We don't need to handle the empty case, since it could only occur if
           // `streamedPlan.outputPartitioning` were an empty `PartitioningCollection`, but its

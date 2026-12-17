@@ -51,7 +51,8 @@ object RemoveRedundantSorts extends Rule[SparkPlan] {
   private def removeSorts(plan: SparkPlan): SparkPlan = plan transform {
     case s @ SortExec(orders, _, child, _)
         if SortOrder.orderingSatisfies(child.outputOrdering, orders) &&
-          child.outputPartitioning.satisfies(s.requiredChildDistribution.head) =>
+          OutputAliasEquivalence.effectivePartitioning(child)
+            .satisfies(s.requiredChildDistribution.head) =>
       child
 
     case shuffle: ShuffleExchangeLike

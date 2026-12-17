@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGe
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Performs (external) sorting.
@@ -46,7 +47,11 @@ case class SortExec(
 
   override def output: Seq[Attribute] = child.output
 
-  override def outputOrdering: Seq[SortOrder] = sortOrder
+  override def outputOrdering: Seq[SortOrder] =
+    OutputAliasEquivalence.expandOrdering(
+      sortOrder,
+      OutputAliasEquivalence.of(child),
+      conf.getConf(SQLConf.EXPRESSION_PROJECTION_CANDIDATE_LIMIT))
 
   // sort performed is local within a given partition so will retain
   // child operator's partitioning

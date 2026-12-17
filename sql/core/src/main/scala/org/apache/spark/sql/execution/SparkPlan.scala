@@ -162,6 +162,11 @@ abstract class SparkPlan extends QueryPlan[SparkPlan] with Logging with Serializ
    */
   def outputPartitioning: Partitioning = UnknownPartitioning(0) // TODO: WRONG WIDTH!
 
+  // Per-node memoization for `OutputAliasEquivalence.of`, keyed by `aliasCandidateLimit` so
+  // runtime config changes are never frozen.
+  @transient @volatile
+  private[execution] var aliasEquivCache: (Int, AttributeMap[Seq[Expression]]) = _
+
   /**
    * Specifies the data distribution requirements of all the children for this operator. By default
    * it's [[UnspecifiedDistribution]] for each child, which means each child can have any

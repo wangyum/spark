@@ -31,7 +31,8 @@ import org.apache.spark.sql.execution._
 object ValidateRequirements extends Logging {
 
   def validate(plan: SparkPlan, requiredDistribution: Distribution): Boolean = {
-    validate(plan) && plan.outputPartitioning.satisfies(requiredDistribution)
+    validate(plan) && OutputAliasEquivalence.effectivePartitioning(plan)
+      .satisfies(requiredDistribution)
   }
 
   def validate(plan: SparkPlan): Boolean = {
@@ -60,7 +61,8 @@ object ValidateRequirements extends Logging {
 
     val satisfied = children.zip(requiredChildDistributions.zip(requiredChildOrderings)).forall {
       case (child, (distribution, ordering))
-          if (!clusteredMultiChild && !child.outputPartitioning.satisfies(distribution))
+          if (!clusteredMultiChild &&
+              !OutputAliasEquivalence.effectivePartitioning(child).satisfies(distribution))
             || !SortOrder.orderingSatisfies(child.outputOrdering, ordering) =>
         logDebug(s"ValidateRequirements failed: $distribution, $ordering\n$plan")
         false
@@ -102,7 +104,8 @@ object ValidateRequirements extends Logging {
       distributions: Seq[Distribution]): Boolean = {
     val specs = children.zip(distributions).map { case (child, distribution) =>
       PartitioningCollection.specsForPairing(
-        child.outputPartitioning, distribution.asInstanceOf[ClusteredDistribution])
+        OutputAliasEquivalence.effectivePartitioning(child),
+        distribution.asInstanceOf[ClusteredDistribution])
     }
     specs.headOption.exists { firstSide =>
       firstSide.exists(head => specs.tail.forall(side => side.exists(_.isCompatibleWith(head))))

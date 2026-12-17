@@ -24,9 +24,11 @@ import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, Attribu
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, HashPartitioning, KeyedPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, YearsFunction}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.exchange.{
+  ENSURE_REQUIREMENTS, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, count, lit, row_number}
+import org.apache.spark.sql.functions.{
+  coalesce, col, count, lit, max, rand, row_number, sum, trim, upper}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, TimestampType}
@@ -1248,6 +1250,156 @@ class ProjectedOrderingAndPartitioningSuite
       ClusteredDistribution(Seq(b(0), Add(b(1), Literal(2))))))
     assert(crossPlan.outputPartitioning.satisfies(
       ClusteredDistribution(Seq(Add(a(0), Literal(1)), Add(b(1), Literal(2))))))
+  }
+
+  test("OutputAliasEquivalence: pulled-out expression aliases avoid extra shuffles and sorts") {
+    def countEnsureReqShuffles(plan: SparkPlan): Int =
+      collect(plan) {
+        case s: ShuffleExchangeLike if s.shuffleOrigin == ENSURE_REQUIREMENTS => s
+      }.size
+
+    def countSorts(plan: SparkPlan): Int =
+      collect(plan) { case s: SortExec => s }.size
+
+    Seq("true", "false").foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        // 1. Reverse alias across SMJ: pull out `UPPER(c1) AS uc1` before join, then
+        //    `GROUP BY UPPER(c1)` -- no extra shuffle or sort after SMJ.
+        val df1 = Seq(("a", 10), ("A", 20), ("b", 30)).toDF("c1", "v")
+          .select($"c1", upper($"c1").as("uc1"), $"v")
+        val df2 = Seq("A", "B").toDF("c2")
+        val q1 = df1.join(df2, $"uc1" === $"c2").groupBy(upper($"c1")).agg(max($"c1"), sum($"v"))
+        val ans1 = q1.collect()
+        assert(ans1.map(r => (r.getString(0), r.getLong(2))).toSet === Set(("A", 30L), ("B", 30L)))
+        assert(countEnsureReqShuffles(q1.queryExecution.executedPlan) === 2,
+          s"AQE=$aqe expected 2 shuffles:\n${q1.queryExecution.executedPlan}")
+        assert(countSorts(q1.queryExecution.executedPlan) === 2,
+          s"AQE=$aqe expected 2 sorts:\n${q1.queryExecution.executedPlan}")
+
+        // 2. Peer aliases (`UPPER(c1) AS u1, UPPER(c1) AS u2`) with `c1` dropped before SMJ,
+        //    join on `u1`, then `GROUP BY u2` -- no extra shuffle or sort after SMJ.
+        val dfPeers = Seq(("a", 10), ("A", 20), ("b", 30)).toDF("c1", "v")
+          .select($"v", upper($"c1").as("u1"), upper($"c1").as("u2"))
+        val qPeers = dfPeers.join(df2, $"u1" === $"c2").groupBy($"u2").agg(sum($"v"))
+        val ansPeers = qPeers.collect()
+        assert(ansPeers.map(r => (r.getString(0), r.getLong(1))).toSet ===
+          Set(("A", 30L), ("B", 30L)))
+        assert(countEnsureReqShuffles(qPeers.queryExecution.executedPlan) === 2,
+          s"AQE=$aqe expected 2 shuffles for peer aliases:\n${qPeers.queryExecution.executedPlan}")
+        assert(countSorts(qPeers.queryExecution.executedPlan) === 2,
+          s"AQE=$aqe expected 2 sorts for peer aliases:\n${qPeers.queryExecution.executedPlan}")
+
+        // 3. Reverse alias surviving Aggregate over exact grouping key into a second join:
+        //    `CAST(k AS BIGINT) AS bk` joined with `k2`, aggregated by `(k, k2)` dropping `bk`,
+        //    then joined with `t3` on `CAST(k AS BIGINT) = k3` -- 0 extra shuffle on aggregated
+        //    side (3 shuffles total: dfInt, dfLong, dfT3).
+        val dfInt = Seq((1, 10), (1, 20), (2, 30)).toDF("k", "v")
+          .select($"k", $"k".cast("bigint").as("bk"), $"v")
+        val dfLong = Seq(1L, 2L).toDF("k2")
+        val dfT3 = Seq((1L, 100), (2L, 200)).toDF("k3", "w")
+        val q2 = dfInt.join(dfLong, $"bk" === $"k2")
+          .groupBy($"k", $"k2").agg(sum($"v").as("sv"))
+          .join(dfT3, $"k".cast("bigint") === $"k3")
+          .select($"k", $"sv", $"w")
+        val ans2 = q2.collect()
+        assert(ans2.map(r => (r.getInt(0), r.getLong(1), r.getInt(2))).toSet ===
+          Set((1, 30L, 100), (2, 30L, 200)))
+        assert(countEnsureReqShuffles(q2.queryExecution.executedPlan) === 3,
+          s"AQE=$aqe expected 3 shuffles across 2nd join:\n${q2.queryExecution.executedPlan}")
+
+        // 4. Repartition on pulled-out alias `uc1` satisfies downstream `GROUP BY UPPER(c1)` and
+        //    `JOIN ON UPPER(c1) = c2` with 0 ENSURE_REQUIREMENTS shuffles.
+        val repLeft = df1.repartition(5, $"uc1")
+        val repRight = df2.repartition(5, $"c2")
+        val qRepAgg = repLeft.groupBy(upper($"c1")).agg(sum($"v"))
+        qRepAgg.collect()
+        assert(countEnsureReqShuffles(qRepAgg.queryExecution.executedPlan) === 0,
+          s"AQE=$aqe expected 0 ENSURE_REQUIREMENTS shuffles:\n" +
+            s"${qRepAgg.queryExecution.executedPlan}")
+
+        val qRepJoin = repLeft.join(repRight, upper($"c1") === $"c2")
+        qRepJoin.collect()
+        assert(countEnsureReqShuffles(qRepJoin.queryExecution.executedPlan) === 0,
+          s"AQE=$aqe expected 0 ENSURE_REQUIREMENTS shuffles for join:\n" +
+            s"${qRepJoin.queryExecution.executedPlan}")
+
+        // 5. Chained projects dropping intermediate alias `u1`: `TRIM(u1) AS t1` still maps back
+        //    to `TRIM(UPPER(c1))`.
+        val qChain = Seq(" a ", "A").toDF("c1")
+          .select($"c1", upper($"c1").as("u1"))
+          .select($"c1", trim($"u1").as("t1"))
+          .repartition(5, $"t1")
+          .groupBy(trim(upper($"c1"))).agg(count("*"))
+        qChain.collect()
+        assert(countEnsureReqShuffles(qChain.queryExecution.executedPlan) === 0,
+          s"AQE=$aqe expected 0 ENSURE_REQUIREMENTS shuffles for chained alias:\n" +
+            s"${qChain.queryExecution.executedPlan}")
+      }
+    }
+  }
+
+  test("OutputAliasEquivalence: soundness guards for non-deterministic, outer join, float, " +
+      "collation, and expression size cap") {
+    def countEnsureReqShuffles(plan: SparkPlan): Int =
+      collect(plan) {
+        case s: ShuffleExchangeLike if s.shuffleOrigin == ENSURE_REQUIREMENTS => s
+      }.size
+
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      // 1. Non-deterministic aliases must never be treated as equivalent.
+      val dfRand = spark.range(10)
+        .select(rand(1L).as("r1"), rand(1L).as("r2"))
+        .repartition(5, $"r1")
+        .groupBy($"r2").agg(count("*"))
+      assert(countEnsureReqShuffles(dfRand.queryExecution.executedPlan) === 1)
+
+      // 2. LeftOuter join null-pads the right side, so right-side equivalences like
+      //    `cx = coalesce(x, 0)` must NOT survive (for an unmatched row, cx is null while
+      //    coalesce(null, 0) is 0).
+      val leftDf = Seq(1, 2).toDF("k1")
+      val rightDf = Seq((1, Some(10))).toDF("k2", "x")
+        .select($"k2", $"x", coalesce($"x", lit(0)).as("cx"))
+      val qOuter = leftDf.join(rightDf, $"k1" === $"k2", "left_outer")
+      val joinExec = qOuter.queryExecution.executedPlan.collectFirst {
+        case j: org.apache.spark.sql.execution.joins.SortMergeJoinExec => j
+      }.get
+      assert(OutputAliasEquivalence.of(joinExec).isEmpty)
+
+      // 3. Float `-0.0`/`0.0` normalization in Aggregate must block propagating `ds = CAST(d AS
+      //    STRING)` across an Aggregate grouping by `d` (which turns -0.0 into 0.0).
+      val dfFlt = Seq((-0.0D, 1), (0.0D, 2)).toDF("d", "v")
+        .select($"d", $"d".cast("string").as("ds"), $"v")
+        .repartition(5, $"ds")
+      val qFlt = dfFlt.groupBy($"d").agg(sum($"v").as("sv"))
+        .groupBy($"d".cast("string")).agg(sum($"sv"))
+      assert(qFlt.collect().map(r => (r.getString(0), r.getLong(1))).toSeq === Seq(("0.0", 3L)))
+      assert(countEnsureReqShuffles(qFlt.queryExecution.executedPlan) >= 1)
+
+      // 4. Non-binary collation (UTF8_LCASE) in Aggregate must block propagating
+      //    `len = OCTET_LENGTH(s)` across an Aggregate grouping by `s`.
+      val dfCol = spark.sql(
+        "SELECT CAST(X'E284AA' AS STRING) COLLATE UTF8_LCASE AS s, 10 AS v " +
+          "UNION ALL SELECT 'k' COLLATE UTF8_LCASE, 20")
+        .selectExpr("s", "octet_length(s) AS slen", "v")
+        .repartition(5, $"slen")
+      val qCol = dfCol.groupBy($"s").agg(sum($"v").as("sv"))
+        .groupBy(org.apache.spark.sql.functions.octet_length($"s")).agg(sum($"sv"))
+      assert(qCol.collect().length === 1)
+      assert(countEnsureReqShuffles(qCol.queryExecution.executedPlan) >= 1)
+
+      // 5. Deeply chained doubling project DAG (`x_{i+1} = x_i + x_i`) stays bounded by
+      //    MAX_EQUIV_EXPR_NODES without exponential blowup.
+      var cur = spark.range(2).select($"id".as("x0"))
+      for (i <- 0 until 25) {
+        cur = cur.select((col(s"x$i") + col(s"x$i")).as(s"x${i + 1}"))
+      }
+      val equiv = OutputAliasEquivalence.of(cur.queryExecution.executedPlan)
+      assert(equiv.isEmpty)
+    }
   }
 }
 

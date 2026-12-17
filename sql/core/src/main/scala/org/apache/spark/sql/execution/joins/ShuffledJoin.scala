@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.joins
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coalesce, Expression}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
+import org.apache.spark.sql.execution.OutputAliasEquivalence
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -76,8 +77,13 @@ trait ShuffledJoin extends JoinCodegenSupport {
       // member alongside an unmarked one is spurious. Clear it here so consumers can take
       // members' markers at face value (see
       // `KeyedPartitioning.mayContainUnknownPartitionKeys`).
-      PartitioningCollection.fromPartitionings(
-        clearUnknownPartitionKeys(Seq(left.outputPartitioning, right.outputPartitioning)))
+      val base = clearUnknownPartitionKeys(Seq(left.outputPartitioning, right.outputPartitioning))
+      val limit = conf.getConf(SQLConf.EXPRESSION_PROJECTION_CANDIDATE_LIMIT)
+      val leftAlts = OutputAliasEquivalence.expandedPartitioningAlternatives(
+        PartitioningCollection.flatten(base.head), OutputAliasEquivalence.of(left), limit)
+      val rightAlts = OutputAliasEquivalence.expandedPartitioningAlternatives(
+        PartitioningCollection.flatten(base(1)), OutputAliasEquivalence.of(right), limit)
+      PartitioningCollection.fromPartitionings(base ++ leftAlts ++ rightAlts)
     case LeftSemi =>
       // A semi join emits only the left rows that match on the join keys, and a marked layout is
       // admitted only when its partition key is a function of those keys. The pairing admits an
@@ -86,11 +92,14 @@ trait ShuffledJoin extends JoinCodegenSupport {
       // sequence (see `EnsureRequirements`), so an undeclared left key matches nothing here and is
       // filtered: the left layout's marker is spurious on the output. The right side only proves
       // the marker spurious; it is not part of the output.
-      leftSemiOutputPartitioning
-    case LeftOuter | LeftSingle => left.outputPartitioning
-    case RightOuter => right.outputPartitioning
+      OutputAliasEquivalence.expandPartitioning(
+        leftSemiOutputPartitioning,
+        OutputAliasEquivalence.of(left),
+        conf.getConf(SQLConf.EXPRESSION_PROJECTION_CANDIDATE_LIMIT))
+    case LeftOuter | LeftSingle => OutputAliasEquivalence.effectivePartitioning(left)
+    case RightOuter => OutputAliasEquivalence.effectivePartitioning(right)
     case FullOuter => fullOuterOutputPartitioning
-    case LeftExistence(_) => left.outputPartitioning
+    case LeftExistence(_) => OutputAliasEquivalence.effectivePartitioning(left)
     case x =>
       throw new IllegalArgumentException(
         s"ShuffledJoin should not take $x as the JoinType")

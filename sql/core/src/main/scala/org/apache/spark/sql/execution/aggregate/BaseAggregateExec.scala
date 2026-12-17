@@ -18,10 +18,10 @@
 package org.apache.spark.sql.execution.aggregate
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, AttributeSet, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Final, PartialMerge}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, UnspecifiedDistribution}
-import org.apache.spark.sql.execution.{ExplainUtils, PartitioningPreservingUnaryExecNode, UnaryExecNode}
+import org.apache.spark.sql.execution.{ExplainUtils, OutputAliasEquivalence, PartitioningPreservingUnaryExecNode, UnaryExecNode}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorPartitioning
 
 /**
@@ -92,6 +92,11 @@ trait BaseAggregateExec extends UnaryExecNode with PartitioningPreservingUnaryEx
   override def output: Seq[Attribute] = resultExpressions.map(_.toAttribute)
 
   override protected def outputExpressions: Seq[NamedExpression] = resultExpressions
+
+  override protected def childOutputEquivalences: AttributeMap[Seq[Expression]] =
+    OutputAliasEquivalence.filterForAggregate(
+      OutputAliasEquivalence.of(child),
+      AttributeSet(groupingExpressions.map(_.toAttribute)))
 
   override def requiredChildDistribution: List[Distribution] = {
     requiredChildDistributionExpressions match {
