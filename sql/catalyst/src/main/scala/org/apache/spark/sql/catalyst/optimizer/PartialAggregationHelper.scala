@@ -259,9 +259,8 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * silently degrading `onlyInBroadcast` filters to `true` and forcing non-`onlyInBroadcast`
    * filters to fall back to a duplicate `SubqueryExec`.
    *
-   * Includes every such DPP-reused broadcast build side (both as it actually appears in the plan
-   * and in its DPP-filter-stripped form) closed over all of its descendants and embedded non-DPP
-   * subqueries.
+   * Includes every such DPP-reused broadcast build side closed over all of its descendants and
+   * embedded non-DPP subqueries.
    */
   protected def dppProtectedPlans(plan: LogicalPlan): Set[LogicalPlan] = {
     if (!conf.exchangeReuseEnabled || !plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
@@ -299,12 +298,8 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
         }
       }
       broadcastSides.foreach { side =>
-        val stripped = withoutDppFilters(side)
-        if (dppCanonicalPlans.contains(stripped.canonicalized)) {
+        if (dppCanonicalPlans.contains(withoutDppFilters(side).canonicalized)) {
           addTree(side)
-          if (stripped ne side) {
-            addTree(stripped)
-          }
         }
       }
       result.toSet

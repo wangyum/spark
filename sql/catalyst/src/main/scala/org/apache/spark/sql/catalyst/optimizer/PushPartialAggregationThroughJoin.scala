@@ -123,7 +123,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   // ===============================================================================================
-  // Strategy 2 (fallback): Distinct-only partial deduplication below joins
+  // Distinct-only partial deduplication below joins (fallback)
   // ===============================================================================================
 
   private def tryPushDistinct(
@@ -160,7 +160,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   // ===============================================================================================
-  // Strategy 1 (preferred): Partial aggregation pushdown through inner equi-joins
+  // Partial aggregation pushdown through inner equi-joins (primary)
   // ===============================================================================================
 
   private case class JoinSideInfo(
