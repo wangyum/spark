@@ -256,20 +256,26 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val multIn = AttributeReference("m", LongType, nullable = false)()
     val overflowRow = InternalRow(
       Decimal(0L, 30, 2), 0L, Decimal(0L, 30, 2), 4000000000L, 4000000000L)
+    val addOverflowRow = InternalRow(
+      Decimal(0L, 30, 2), Long.MaxValue, Decimal(0L, 30, 2), 1L, 1L)
 
-    // ANSI count scaling throws ARITHMETIC_OVERFLOW rather than NPE in DecimalDivide.
+    // ANSI count scaling and add throw ARITHMETIC_OVERFLOW rather than NPE in DecimalDivide.
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       val tryAvg = Average(Literal.create(null, decType), EvalMode.TRY)
       val mbAnsi = MergeBuffer(tryAvg, Seq(sumIn, countIn), Some(multIn))
       val ansiInputs = mbAnsi.aggBufferAttributes ++ Seq(sumIn, countIn, multIn)
       val ansiUpdate = mbAnsi.updateExpressions.map(BindReferences.bindReference(_, ansiInputs))
-      val e = intercept[SparkArithmeticException] {
+      val eMul = intercept[SparkArithmeticException] {
         ansiUpdate.foreach(_.eval(overflowRow))
       }
-      assert(e.getCondition === "ARITHMETIC_OVERFLOW")
+      assert(eMul.getCondition === "ARITHMETIC_OVERFLOW")
+      val eAdd = intercept[SparkArithmeticException] {
+        ansiUpdate.foreach(_.eval(addOverflowRow))
+      }
+      assert(eAdd.getCondition === "ARITHMETIC_OVERFLOW")
     }
 
-    // LEGACY count scaling wraps without nulling count or throwing NPE on evaluate.
+    // LEGACY count scaling and add wrap without nulling count or throwing NPE on evaluate.
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
       val tryAvg = Average(Literal.create(null, decType), EvalMode.TRY)
       val mbLegacy = MergeBuffer(tryAvg, Seq(sumIn, countIn), Some(multIn))
@@ -278,8 +284,11 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         mbLegacy.updateExpressions.map(BindReferences.bindReference(_, legacyInputs))
       val legacyEval = BindReferences.bindReference(
         mbLegacy.evaluateExpression, mbLegacy.aggBufferAttributes)
-      val updatedBuf = legacyUpdate.map(_.eval(overflowRow))
-      assert(legacyEval.eval(InternalRow.fromSeq(updatedBuf)) === Decimal(0L, 24, 6))
+      val updatedMulBuf = legacyUpdate.map(_.eval(overflowRow))
+      assert(legacyEval.eval(InternalRow.fromSeq(updatedMulBuf)) === Decimal(0L, 24, 6))
+      val updatedAddBuf = legacyUpdate.map(_.eval(addOverflowRow))
+      assert(updatedAddBuf(1) === Long.MinValue)
+      assert(legacyEval.eval(InternalRow.fromSeq(updatedAddBuf)) === Decimal(0L, 24, 6))
     }
   }
 

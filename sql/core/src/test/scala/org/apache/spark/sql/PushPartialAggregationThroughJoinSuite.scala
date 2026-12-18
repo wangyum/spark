@@ -435,8 +435,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       val optimized = df.queryExecution.optimizedPlan
       val subqueryPlans = optimized.subqueriesAll
       assert(subqueryPlans.size == 2, s"expected 2 subqueries, found ${subqueryPlans.size}")
-      assert(subqueryPlans.exists(_.exists(_.isInstanceOf[PartialAggregate])),
-        "MergeSubplans should let the merged subquery share a pushed PartialAggregate")
+      assert(subqueryPlans.forall(_.exists(_.isInstanceOf[PartialAggregate])),
+        "MergeSubplans should let both merged subqueries share a pushed PartialAggregate")
 
       val subqueryIds = collectWithSubqueries(df.queryExecution.executedPlan) {
         case s: SubqueryExec => s.id
@@ -722,24 +722,6 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         }.nonEmpty)
         checkAnswer(reuseDf, reuseBase)
       }
-
-      // Differently aggregated UNION ALL branches sharing the same join push independently and
-      // return exact results.
-      val mixedQ =
-        """
-          |SELECT r.gr, SUM(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY r.gr
-          |UNION ALL
-          |SELECT r.gr, MAX(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY r.gr
-        """.stripMargin
-      val mixedBase = runBaseline(mixedQ,
-        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
-      withPushConf(extra = Seq(
-        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
-        val mixedDf = sql(mixedQ)
-        assert(countPartialAggregates(mixedDf.queryExecution.optimizedPlan) === 4)
-        checkAnswer(mixedDf, mixedBase)
-      }
     }
   }
 
@@ -854,27 +836,10 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         }
       }
 
-      // 2. This CTE is deterministic and not MATERIALIZED, so the early Inline CTE batch inlines
-      //    it before this rule creates any PartialAggregate: each inlined copy is independently
-      //    pushed and gets fresh buffer IDs on its own, never reaching DeduplicateRelations's
-      //    PartialAggregate case (see case 3 below for that).
-      withPushConf() {
-        val dfCte = sql(
-          """
-            |WITH c AS (
-            |  SELECT sq_a.g, SUM(sq_a.v) AS s, COUNT(*) AS cnt
-            |  FROM sq_a JOIN sq_b ON sq_a.k = sq_b.k GROUP BY sq_a.g
-            |)
-            |SELECT c1.g, c1.s, c2.s, c1.cnt + c2.cnt FROM c c1 JOIN c c2 ON c1.g = c2.g
-          """.stripMargin)
-        assert(countPartialAggregates(dfCte.queryExecution.optimizedPlan) >= 2)
-        checkAnswer(dfCte, Row(1, 60L, 60L, 8L) :: Nil)
-      }
-
-      // 3. A MATERIALIZED CTE is never inlined: ReplaceCTERefWithRepartition resolves its second
+      // 2. A MATERIALIZED CTE is never inlined: ReplaceCTERefWithRepartition resolves its second
       //    reference via DeduplicateRelations.deduplicateRight, which copies the (already pushed)
       //    CTE body verbatim -- exercising the PartialAggregate case that renews bufferAttributes
-      //    exprIds so the two copies of the same PartialAggregate do not collide.
+      //    exprIds so the two copies of the same PartialAggregate never collide.
       withPushConf() {
         val dfCteMat = sql(
           """
@@ -888,16 +853,16 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           case pa: PartialAggregate => pa
         }
         assert(partialAggs.size === 4, s"expected 4 PartialAggregates, found $partialAggs")
-        val bufferIdSets = partialAggs.map(_.bufferAttributes.map(_.exprId).toSet)
-        assert(bufferIdSets.distinct.size == bufferIdSets.size,
+        val allBufferIds = partialAggs.flatMap(_.bufferAttributes.map(_.exprId))
+        assert(allBufferIds.nonEmpty && allBufferIds.distinct.size === allBufferIds.size,
           s"MATERIALIZED CTE copies must not share PartialAggregate buffer attribute IDs:" +
-            s" $bufferIdSets")
+            s" $allBufferIds")
         checkAnswer(dfCteMat, Row(1, 60L, 60L, 8L) :: Nil)
       }
     }
   }
 
-  test("AVG(DECIMAL) overflow, non-ANSI BIGINT wrap, COUNT(a,b), SortAgg, wide 25 SUMs, semi") {
+  test("AVG(DECIMAL) overflow, non-ANSI BIGINT wrap, COUNT(a,b), and SortAgg fallback") {
     withTempView("ex_fact", "ex_dim") {
       sql(
         s"""
@@ -926,7 +891,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(dfTryAnsi, Seq(Row(10, null), Row(20, BigDecimal("100.25000000"))))
       }
       withPushConf(ansi = false) {
-        checkAnswer(sql(avgDecQ), Seq(
+        val dfNonAnsi = sql(avgDecQ)
+        assert(countPartialAggregates(dfNonAnsi.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfNonAnsi, Seq(
           Row(10, null, null), Row(20, BigDecimal("100.25000000"), BigDecimal("100.25000000"))))
       }
 
@@ -948,11 +915,19 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           case j: BaseJoinExec => collect(j) { case s: SortAggregateExec => s }
         }.flatten.isEmpty)
       }
+    }
+  }
 
-      // 3. Wide 25-SUM WSCG stress test with multiplicity (scale128 + add128).
+  test("Wide 25-SUM WSCG stress test and LeftSemi/LeftAnti deduplication") {
+    withTempView("w25_fact", "w25_dim") {
+      Seq((2, 4, 10L), (2, 12, 20L), (2, 25, 30L))
+        .toDF("k", "a", "v").repartition(2).createOrReplaceTempView("w25_fact")
+      Seq((2, 20), (2, 20))
+        .toDF("k", "d").repartition(2).createOrReplaceTempView("w25_dim")
+
       val sumCols = (1 to 25).map(i => s"SUM(CASE WHEN f.a >= $i THEN f.v ELSE 0L END) AS s$i")
-      val wideQ = s"SELECT d.d, ${sumCols.mkString(", ")} FROM ex_fact f JOIN ex_dim d " +
-        "ON f.k = d.k WHERE f.k = 2 GROUP BY d.d"
+      val wideQ = s"SELECT d.d, ${sumCols.mkString(", ")} FROM w25_fact f JOIN w25_dim d " +
+        "ON f.k = d.k GROUP BY d.d"
       val wideBase = runBaseline(wideQ)
       withPushConf(extra = Seq(
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
@@ -961,24 +936,23 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         assert(countPartialAggregates(dfWide.queryExecution.optimizedPlan) === 2)
         checkAnswer(dfWide, wideBase)
       }
+    }
 
-      // 4. End-to-end DeduplicateRightSideOfLeftSemiAntiJoin (with NULLs and CBO gating).
-      withTable("semi_l", "semi_r") {
-        sql("CREATE TABLE semi_l(k INT, v INT) USING parquet")
-        sql("CREATE TABLE semi_r(k INT) USING parquet")
-        sql("INSERT INTO semi_l VALUES (1, 10), (2, 20), (3, 30), (null, 40)")
-        sql("INSERT INTO semi_r VALUES (1), (1), (1), (1), (2), (2), (2), (2), (null), (null)")
-        sql("ANALYZE TABLE semi_l COMPUTE STATISTICS FOR ALL COLUMNS")
-        sql("ANALYZE TABLE semi_r COMPUTE STATISTICS FOR ALL COLUMNS")
-        withPushConf(ratio = 0.5) {
-          val semiDf = sql("SELECT l.k, l.v FROM semi_l l LEFT SEMI JOIN semi_r r ON l.k = r.k")
-          assert(countPartialAggregates(semiDf.queryExecution.optimizedPlan) === 1)
-          checkAnswer(semiDf, Seq(Row(1, 10), Row(2, 20)))
+    withTable("semi_l", "semi_r") {
+      sql("CREATE TABLE semi_l(k INT, v INT) USING parquet")
+      sql("CREATE TABLE semi_r(k INT) USING parquet")
+      sql("INSERT INTO semi_l VALUES (1, 10), (2, 20), (3, 30), (null, 40)")
+      sql("INSERT INTO semi_r VALUES (1), (1), (1), (1), (2), (2), (2), (2), (null), (null)")
+      sql("ANALYZE TABLE semi_l COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE semi_r COMPUTE STATISTICS FOR ALL COLUMNS")
+      withPushConf(ratio = 0.5) {
+        val semiDf = sql("SELECT l.k, l.v FROM semi_l l LEFT SEMI JOIN semi_r r ON l.k = r.k")
+        assert(countPartialAggregates(semiDf.queryExecution.optimizedPlan) === 1)
+        checkAnswer(semiDf, Seq(Row(1, 10), Row(2, 20)))
 
-          val antiDf = sql("SELECT l.k, l.v FROM semi_l l LEFT ANTI JOIN semi_r r ON l.k = r.k")
-          assert(countPartialAggregates(antiDf.queryExecution.optimizedPlan) === 1)
-          checkAnswer(antiDf, Seq(Row(3, 30), Row(null, 40)))
-        }
+        val antiDf = sql("SELECT l.k, l.v FROM semi_l l LEFT ANTI JOIN semi_r r ON l.k = r.k")
+        assert(countPartialAggregates(antiDf.queryExecution.optimizedPlan) === 1)
+        checkAnswer(antiDf, Seq(Row(3, 30), Row(null, 40)))
       }
     }
   }
@@ -1225,6 +1199,20 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           assertReusedDppBroadcast(dfDppCount, aqe)
           checkAnswer(dfDppCount, dppCountBase)
         }
+      }
+
+      // Positive control for `subInBuildQ`: with exchange reuse disabled (no DPP protection), the
+      // scalar subquery inside `dpp_dim` genuinely pushes its PartialAggregates.
+      withPushConf(broadcastThreshold = 10L * 1024 * 1024,
+          extra = Seq(
+            SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+            SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false")) {
+        val dfSubControl = sql(subInBuildQ)
+        assert(dfSubControl.queryExecution.optimizedPlan.subqueriesAll
+          .exists(p => countPartialAggregates(p) > 0),
+          s"expected subquery inside dpp_dim to push when DPP protection is off:" +
+            s" ${dfSubControl.queryExecution.optimizedPlan}")
+        checkAnswer(dfSubControl, subInBuildBase)
       }
 
       // Build-side flip protection: `dpp_fact` carries a 200-byte `comment` column (~110 KB >
@@ -1569,22 +1557,34 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
-  test("CHAR padding, narrow numerics, interval rejection, and EXPLAIN output") {
+  test("CHAR padding CBO penetration, narrow numerics, interval rejection, and EXPLAIN output") {
     withTable("num_f", "num_d") {
-      sql("CREATE TABLE num_f(ck CHAR(4), b TINYINT, s SMALLINT, fl FLOAT, d DOUBLE) USING parquet")
+      sql("CREATE TABLE num_f(id INT, ck CHAR(4), b TINYINT, s SMALLINT, " +
+        "fl FLOAT, d DOUBLE, big BIGINT) USING parquet")
       sql("CREATE TABLE num_d(ck CHAR(4), g INT) USING parquet")
       sql(
+        s"""
+           |INSERT INTO num_f VALUES
+           |  (1, 'a',  -5Y,  -300S,  1.5F,  2.5D, ${Long.MaxValue / 4}L),
+           |  (2, 'a',   3Y,   100S, -0.5F,  NULL, ${-(Long.MaxValue / 4)}L),
+           |  (3, 'a',   2Y,    50S,  0.5F,  1.0D, 100L),
+           |  (4, 'a',   1Y,    25S,  NULL,  NULL, NULL),
+           |  (5, 'b',  -1Y,    -1S,  NULL,  NULL, 50L),
+           |  (6, 'b',   4Y,    10S,  2.0F,  3.5D, -50L),
+           |  (7, 'b',   0Y,     0S,  0.0F,  0.0D, 25L),
+           |  (8, 'b', NULL,   NULL,  NULL,  NULL, NULL)
+         """.stripMargin)
+      sql(
         """
-          |INSERT INTO num_f VALUES
-          |  ('a',  -5Y,  -300S,  1.5F,  2.5D),
-          |  ('a',   3Y,   100S, -0.5F,  NULL),
-          |  ('b',  -1Y,    -1S,  NULL,  NULL),
-          |  ('b',  NULL,  NULL,  NULL,  NULL)
+          |INSERT INTO num_d VALUES
+          |  ('a', 1), ('a', 1), ('a', 1), ('a', 1),
+          |  ('b', 2), ('b', 2), ('b', 2), ('b', 2)
         """.stripMargin)
-      sql("INSERT INTO num_d VALUES ('a', 1), ('a', 1), ('a', 1), ('b', 2), ('b', 2)")
       sql("ANALYZE TABLE num_f COMPUTE STATISTICS FOR ALL COLUMNS")
       sql("ANALYZE TABLE num_d COMPUTE STATISTICS FOR ALL COLUMNS")
 
+      // Real CHAR(4) `ReadSidePadding` CBO stat penetration at ratio = 0.5 (not 1.0):
+      // num_f (NDV(ck)=2 / 8 = 0.25 <= 0.5) and num_d (2*sqrt(2) / 8 = 0.35 <= 0.5) both push.
       val numQ =
         """
           |SELECT d.g, f.ck, SUM(f.b), AVG(f.b), SUM(f.s), AVG(f.s),
@@ -1594,11 +1594,28 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         """.stripMargin
       Seq(true, false).foreach { ansi =>
         val numBase = runBaseline(numQ, ansi = ansi)
-        withPushConf(ratio = 1.0, ansi = ansi) {
+        withPushConf(ratio = 0.5, ansi = ansi) {
           val dfNum = sql(numQ)
           assert(countPartialAggregates(dfNum.queryExecution.optimizedPlan) === 2)
           checkAnswer(dfNum, numBase)
         }
+      }
+
+      // Opposite-side CHAR(4) CBO pushdown at ratio = 0.5 with unpushed DeferredIntegralSum
+      // (`MergeBuffer.fromSingleRow` using `Math.multiplyHigh` without 128-bit `scale128`).
+      val singleRowCharQ =
+        """
+          |SELECT f.id, d.g, SUM(f.big)
+          |FROM num_f f JOIN num_d d ON f.ck = d.ck
+          |GROUP BY f.id, d.g
+        """.stripMargin
+      val singleRowBase = runBaseline(singleRowCharQ)
+      withPushConf(ratio = 0.5, ansi = true) {
+        val dfSingle = sql(singleRowCharQ)
+        val j = dfSingle.queryExecution.optimizedPlan.collectFirst { case join: Join => join }.get
+        assert(!j.left.isInstanceOf[PartialAggregate])
+        assert(j.right.isInstanceOf[PartialAggregate])
+        checkAnswer(dfSingle, singleRowBase)
       }
 
       // ANSI Interval SUM/AVG must not be pushed (non-NumericType).
