@@ -444,7 +444,7 @@ class PushPartialAggregationThroughJoinSuite
       val leftPa = joinNode.left.asInstanceOf[PartialAggregate]
       val rightPa = joinNode.right.asInstanceOf[PartialAggregate]
       val countMb = mergeAggs(opt).head.aggregateExpressions.flatMap(_.collect {
-        case mb @ MergeBuffer(_: Count, _, _, _) => mb
+        case mb @ MergeBuffer(_: Count, _, _) => mb
       }).head
       assert(rightPa.bufferAttributes.contains(countMb.bufferExprs.head))
       assert(leftPa.bufferAttributes.contains(countMb.multiplicity.get))

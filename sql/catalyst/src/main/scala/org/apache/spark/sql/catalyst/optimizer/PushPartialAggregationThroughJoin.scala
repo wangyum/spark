@@ -435,7 +435,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val leftAggKeySet = leftAggs.map(_.canonicalized).toSet
     val leftMultAttr = pushedLeft.spec.flatMap(_.multAttr)
     val rightMultAttr = pushedRight.spec.flatMap(_.multAttr)
-    val failOnCountOverflow = conf.ansiEnabled
 
     // Materialize every unpushed, multiplicity-scaled aggregate's non-leaf child (e.g. ScalaUDF or
     // ScalarSubquery) once in `mergeChild` in deterministic order so `MergeBuffer.fromSingleRow`
@@ -458,8 +457,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         case Some(spec) =>
           val (targetFn, bufAttrs) = spec.entryByKey(key)
           val multOpt = if (needsMultiplicity(ae)) otherMultAttr else None
-          val mergeFn = MergeBuffer.fromPartialBuffers(
-            targetFn, bufAttrs, multOpt, failOnCountOverflow)
+          val mergeFn = MergeBuffer.fromPartialBuffers(targetFn, bufAttrs, multOpt)
           ae.copy(aggregateFunction = mergeFn, mode = Complete)
 
         // 2. Owning side was NOT pushed and aggregate is idempotent (Min/Max/First/Last):
@@ -481,8 +479,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
               case _ => fn
             }
           }
-          val mergeFn = MergeBuffer.fromSingleRow(
-            toTargetFunction(liftedFn), otherMultAttr.get, failOnCountOverflow)
+          val mergeFn = MergeBuffer.fromSingleRow(toTargetFunction(liftedFn), otherMultAttr.get)
           ae.copy(aggregateFunction = mergeFn, mode = Complete)
       }
     }

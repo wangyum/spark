@@ -22,7 +22,6 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 /**
@@ -34,15 +33,15 @@ import org.apache.spark.sql.types._
  *
  * When `multiplicity` is `Some(m)` (a non-null `Long` count `m >= 1` produced by a
  * `PartialAggregate` on the other side of an inner equi-join), each incoming buffer is scaled by
- * `m` before being merged: `Count` and `Average.count` overflow according to `failOnCountOverflow`
- * (matching session ANSI/LEGACY modes, never TRY), `DeferredIntegralSum` uses exact 128-bit
- * multiplication, and decimal `Sum`/`Average` preserve exact scale and deferred overflow semantics.
+ * `m` before being merged: `Count` and `Average.count` match `Count.mergeExpressions` /
+ * `Average.mergeExpressions` by following session ANSI/LEGACY overflow mode (never TRY),
+ * `DeferredIntegralSum` uses exact 128-bit multiplication, and decimal `Sum`/`Average` preserve
+ * exact scale and deferred overflow semantics.
  */
 case class MergeBuffer(
     aggFunc: DeclarativeAggregate,
     bufferExprs: Seq[Expression],
-    multiplicity: Option[Expression] = None,
-    failOnCountOverflow: Boolean = SQLConf.get.ansiEnabled)
+    multiplicity: Option[Expression] = None)
   extends DeclarativeAggregate {
 
   override def children: Seq[Expression] = bufferExprs ++ multiplicity.toSeq
@@ -62,12 +61,7 @@ case class MergeBuffer(
     val normalizedAggFunc = aggFunc.transform {
       case a: AttributeReference => a.withExprId(ExprId(0))
     }.canonicalized.asInstanceOf[DeclarativeAggregate]
-    val canonicalFail =
-      multiplicity.isDefined &&
-        (aggFunc.isInstanceOf[Count] || aggFunc.isInstanceOf[Average]) &&
-        failOnCountOverflow
-    withCanonicalizedChildren.asInstanceOf[MergeBuffer]
-      .copy(aggFunc = normalizedAggFunc, failOnCountOverflow = canonicalFail)
+    withCanonicalizedChildren.asInstanceOf[MergeBuffer].copy(aggFunc = normalizedAggFunc)
   }
 
   override def checkInputDataTypes(): TypeCheckResult = {
@@ -129,7 +123,7 @@ case class MergeBuffer(
             And(leftIsEmpty, isEmptyBuf))
         case _: Count =>
           val scaled = CurrentOrigin.withOrigin(aggFunc.origin) {
-            Multiply(bufferExprs.head, m, MergeBuffer.countEvalContext(failOnCountOverflow))
+            Multiply(bufferExprs.head, m)
           }
           bindBuffers(Seq(scaled))
         case _: DeferredIntegralSum =>
@@ -158,7 +152,7 @@ case class MergeBuffer(
           // Match Average.mergeExpressions: count always uses session ANSI/LEGACY mode (never TRY),
           // because DecimalDivideWithOverflowCheck requires a non-null count denominator.
           val scaledCount = CurrentOrigin.withOrigin(a.origin) {
-            Multiply(countBuf, m, MergeBuffer.countEvalContext(failOnCountOverflow))
+            Multiply(countBuf, m)
           }
           scaledCount.copyTagsFrom(a)
           bindBuffers(Seq(scaledSum, scaledCount))
@@ -200,13 +194,8 @@ case class MergeBuffer(
 
 object MergeBuffer {
 
-  private val ansiEvalContext =
-    NumericEvalContext(EvalMode.ANSI, allowDecimalPrecisionLoss = true)
   private val legacyEvalContext =
     NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)
-
-  private def countEvalContext(failOnOverflow: Boolean): NumericEvalContext =
-    if (failOnOverflow) ansiEvalContext else legacyEvalContext
 
   private def castIfNeeded(e: Expression, dt: DataType): Expression =
     if (e.dataType == dt) e else Cast(e, dt)
@@ -218,10 +207,9 @@ object MergeBuffer {
   def fromPartialBuffers(
       targetFn: DeclarativeAggregate,
       bufferAttrs: Seq[Attribute],
-      multiplicity: Option[Expression],
-      failOnCountOverflow: Boolean): MergeBuffer = {
+      multiplicity: Option[Expression]): MergeBuffer = {
     CurrentOrigin.withOrigin(targetFn.origin) {
-      MergeBuffer(toTemplateFunction(targetFn), bufferAttrs, multiplicity, failOnCountOverflow)
+      MergeBuffer(toTemplateFunction(targetFn), bufferAttrs, multiplicity)
     }
   }
 
@@ -231,18 +219,16 @@ object MergeBuffer {
    */
   def fromSingleRow(
       targetFn: DeclarativeAggregate,
-      multiplicity: Expression,
-      failOnCountOverflow: Boolean): MergeBuffer = {
+      multiplicity: Expression): MergeBuffer = {
     CurrentOrigin.withOrigin(targetFn.origin) {
       val templateFn = toTemplateFunction(targetFn)
       targetFn match {
         case Count(exprs) =>
           val singleCount = exprs.filter(_.nullable).map(IsNull).reduceOption(Or)
             .map(If(_, Literal(0L), multiplicity)).getOrElse(multiplicity)
-          MergeBuffer(templateFn, Seq(singleCount), None, failOnCountOverflow)
+          MergeBuffer(templateFn, Seq(singleCount), None)
         case other =>
-          MergeBuffer(
-            templateFn, singleRowBufferExprs(other), Some(multiplicity), failOnCountOverflow)
+          MergeBuffer(templateFn, singleRowBufferExprs(other), Some(multiplicity))
       }
     }
   }

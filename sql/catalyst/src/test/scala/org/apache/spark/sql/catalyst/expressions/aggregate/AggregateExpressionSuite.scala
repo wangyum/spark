@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, AttributeSet, BindReferences, EvalMode, ExpressionEvalHelper, Literal, NumericEvalContext}
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, IntegerType, LongType}
 
 class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -189,32 +190,36 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("SPARK-38506: MergeBuffer try_avg(DECIMAL) count scaling never produces null NPE") {
     val decType = DecimalType(20, 2)
     val sumType = DecimalType(30, 2)
-    val tryAvg = Average(Literal.create(null, decType), EvalMode.TRY)
     val sumIn = AttributeReference("sum", sumType, nullable = true)()
     val countIn = AttributeReference("count", LongType, nullable = false)()
     val multIn = AttributeReference("m", LongType, nullable = false)()
-
-    // ANSI count scaling throws ARITHMETIC_OVERFLOW rather than NPE in DecimalDivide.
-    val mbAnsi = MergeBuffer(
-      tryAvg, Seq(sumIn, countIn), Some(multIn), failOnCountOverflow = true)
-    val ansiInputs = mbAnsi.aggBufferAttributes ++ Seq(sumIn, countIn, multIn)
-    val ansiUpdate = mbAnsi.updateExpressions.map(BindReferences.bindReference(_, ansiInputs))
     val overflowRow = InternalRow(
       Decimal(0L, 30, 2), 0L, Decimal(0L, 30, 2), 4000000000L, 4000000000L)
-    val e = intercept[SparkArithmeticException] {
-      ansiUpdate.foreach(_.eval(overflowRow))
+
+    // ANSI count scaling throws ARITHMETIC_OVERFLOW rather than NPE in DecimalDivide.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val tryAvg = Average(Literal.create(null, decType), EvalMode.TRY)
+      val mbAnsi = MergeBuffer(tryAvg, Seq(sumIn, countIn), Some(multIn))
+      val ansiInputs = mbAnsi.aggBufferAttributes ++ Seq(sumIn, countIn, multIn)
+      val ansiUpdate = mbAnsi.updateExpressions.map(BindReferences.bindReference(_, ansiInputs))
+      val e = intercept[SparkArithmeticException] {
+        ansiUpdate.foreach(_.eval(overflowRow))
+      }
+      assert(e.getCondition === "ARITHMETIC_OVERFLOW")
     }
-    assert(e.getCondition === "ARITHMETIC_OVERFLOW")
 
     // LEGACY count scaling wraps without nulling count or throwing NPE on evaluate.
-    val mbLegacy = MergeBuffer(
-      tryAvg, Seq(sumIn, countIn), Some(multIn), failOnCountOverflow = false)
-    val legacyInputs = mbLegacy.aggBufferAttributes ++ Seq(sumIn, countIn, multIn)
-    val legacyUpdate = mbLegacy.updateExpressions.map(BindReferences.bindReference(_, legacyInputs))
-    val legacyEval = BindReferences.bindReference(
-      mbLegacy.evaluateExpression, mbLegacy.aggBufferAttributes)
-    val updatedBuf = legacyUpdate.map(_.eval(overflowRow))
-    assert(legacyEval.eval(InternalRow.fromSeq(updatedBuf)) === Decimal(0L, 24, 6))
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      val tryAvg = Average(Literal.create(null, decType), EvalMode.TRY)
+      val mbLegacy = MergeBuffer(tryAvg, Seq(sumIn, countIn), Some(multIn))
+      val legacyInputs = mbLegacy.aggBufferAttributes ++ Seq(sumIn, countIn, multIn)
+      val legacyUpdate =
+        mbLegacy.updateExpressions.map(BindReferences.bindReference(_, legacyInputs))
+      val legacyEval = BindReferences.bindReference(
+        mbLegacy.evaluateExpression, mbLegacy.aggBufferAttributes)
+      val updatedBuf = legacyUpdate.map(_.eval(overflowRow))
+      assert(legacyEval.eval(InternalRow.fromSeq(updatedBuf)) === Decimal(0L, 24, 6))
+    }
   }
 
   test("SPARK-38506: DeferredIntegralSum 128-bit overflow latching and LEGACY guard") {
@@ -309,24 +314,31 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       }
     }
 
-    // 2. Count multiplicity scaling overflow: ANSI throws ARITHMETIC_OVERFLOW, LEGACY wraps.
+    // 2. Count multiplicity scaling & add overflow: ANSI throws ARITHMETIC_OVERFLOW, LEGACY wraps.
     val cntIn = AttributeReference("cnt", LongType, nullable = false)()
-    val cntAnsi = MergeBuffer(
-      Count(Literal(1)), Seq(cntIn), Some(multIn), failOnCountOverflow = true)
-    val cntAnsiUpdate = cntAnsi.updateExpressions.map(
-      BindReferences.bindReference(_, cntAnsi.aggBufferAttributes ++ Seq(cntIn, multIn)))
-    val eCnt = intercept[SparkArithmeticException] {
-      cntAnsiUpdate.foreach(_.eval(InternalRow(0L, 4000000000L, 4000000000L)))
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val cntAnsi = MergeBuffer(Count(Literal(1)), Seq(cntIn), Some(multIn))
+      val cntAnsiUpdate = cntAnsi.updateExpressions.map(
+        BindReferences.bindReference(_, cntAnsi.aggBufferAttributes ++ Seq(cntIn, multIn)))
+      val eMul = intercept[SparkArithmeticException] {
+        cntAnsiUpdate.foreach(_.eval(InternalRow(0L, 4000000000L, 4000000000L)))
+      }
+      assert(eMul.getCondition === "ARITHMETIC_OVERFLOW")
+      val eAdd = intercept[SparkArithmeticException] {
+        cntAnsiUpdate.foreach(_.eval(InternalRow(Long.MaxValue, 1L, 1L)))
+      }
+      assert(eAdd.getCondition === "ARITHMETIC_OVERFLOW")
     }
-    assert(eCnt.getCondition === "ARITHMETIC_OVERFLOW")
 
-    val cntLegacy = MergeBuffer(
-      Count(Literal(1)), Seq(cntIn), Some(multIn), failOnCountOverflow = false)
-    val cntLegacyUpdate = cntLegacy.updateExpressions.map(
-      BindReferences.bindReference(_, cntLegacy.aggBufferAttributes ++ Seq(cntIn, multIn)))
-    val wrapped = cntLegacyUpdate.map(_.eval(InternalRow(0L, 4000000000L, 4000000000L)))
-    assert(wrapped === Seq(4000000000L * 4000000000L))
-    assert(!cntAnsi.semanticEquals(cntLegacy))
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      val cntLegacy = MergeBuffer(Count(Literal(1)), Seq(cntIn), Some(multIn))
+      val cntLegacyUpdate = cntLegacy.updateExpressions.map(
+        BindReferences.bindReference(_, cntLegacy.aggBufferAttributes ++ Seq(cntIn, multIn)))
+      assert(cntLegacyUpdate.map(_.eval(InternalRow(0L, 4000000000L, 4000000000L))) ===
+        Seq(4000000000L * 4000000000L))
+      assert(cntLegacyUpdate.map(_.eval(InternalRow(Long.MaxValue, 1L, 1L))) ===
+        Seq(Long.MinValue))
+    }
 
     // 3. checkInputDataTypes failures: buffer mismatch, non-Long multiplicity, unsupported func.
     assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1))).checkInputDataTypes().isFailure)
@@ -351,10 +363,10 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val bufRef = AttributeReference("buf", LongType)()
     val mb1 = MergeBuffer(
       Sum(a1, NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)),
-      Seq(bufRef), None, failOnCountOverflow = true)
+      Seq(bufRef), None)
     val mb2 = MergeBuffer(
       Sum(b2, NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)),
-      Seq(bufRef), None, failOnCountOverflow = false)
+      Seq(bufRef), None)
     assert(mb1.semanticEquals(mb2))
 
     // DeferredIntegralSum preserves FUNC_ALIAS (e.g. "try_sum") and MergeBuffer.toString
