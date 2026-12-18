@@ -33,9 +33,6 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
 object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
   with PartialAggregationHelper {
 
-  // Shared by both the `computeBlockedPlans` dry run and the real rewrite below: the dry run must
-  // recognize exactly the `Join` shapes the real rewrite would touch, or the two could disagree
-  // about which right sides are actually deduplicated.
   private def isEligibleForDedup(j: Join, condition: Option[Expression]): Boolean =
     !j.isStreaming && condition.forall(_.deterministic) && !canPlanAsBroadcastHashJoin(j, conf)
 
@@ -50,17 +47,11 @@ object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
       return plan
     }
 
-    val dppSides = dppProtectedBroadcastSides(plan)
-    val blockedSides = computeBlockedPlans(plan, dppSides) {
-      case (j @ Join(_, right, LeftSemiOrAnti(_), condition, _), blocked)
-          if isEligibleForDedup(j, condition) && !blocked.contains(right.canonicalized) =>
-        tryPartialDeduplicate(right).map(r => ProposedJoinRewrite(j, None, Some(r)))
-      case _ => None
-    }
+    val dppProtected = dppProtectedPlans(plan)
 
     transformUpSkippingDppBuildPlans(plan, _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN)) {
       case j @ Join(_, right, LeftSemiOrAnti(_), condition, _)
-          if isEligibleForDedup(j, condition) && !blockedSides.contains(right.canonicalized) =>
+          if isEligibleForDedup(j, condition) && !dppProtected.contains(right.canonicalized) =>
         tryPartialDeduplicate(right).map { r =>
           j.copy(right = r)
         }.getOrElse(j)

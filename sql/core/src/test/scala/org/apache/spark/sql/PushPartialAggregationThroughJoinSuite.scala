@@ -711,10 +711,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(reuseDf, reuseBase)
       }
 
-      // Differently aggregated UNION ALL branches sharing the same join: pushing each branch's
-      // PartialAggregate independently would make the two occurrences of `ds_left`/`ds_right`
-      // diverge, so neither branch is pushed -- but the (untouched, identical) join itself still
-      // reuses its shuffle exchange.
+      // Differently aggregated UNION ALL branches sharing the same join push independently and
+      // return exact results.
       val mixedQ =
         """
           |SELECT r.gr, SUM(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY r.gr
@@ -727,24 +725,20 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
         val mixedDf = sql(mixedQ)
-        assert(countPartialAggregates(mixedDf.queryExecution.optimizedPlan) === 0)
-        assert(collect(mixedDf.queryExecution.executedPlan) {
-          case r: ReusedExchangeExec => r
-        }.nonEmpty)
+        assert(countPartialAggregates(mixedDf.queryExecution.optimizedPlan) === 4)
         checkAnswer(mixedDf, mixedBase)
       }
     }
   }
 
-  test("Asymmetric self-join is not pushed inconsistently") {
+  test("Asymmetric self-join pushes both sides independently with exact results") {
     withTempView("sj") {
       spark.range(0, 500, 1, 5).selectExpr("(id % 20) as k", "cast(id as bigint) as v")
         .createOrReplaceTempView("sj")
 
-      // `sj` joined to itself: both sides are canonically identical copies. `SUM` on the left
-      // occurrence and `MAX` on the right must not be pushed independently -- doing so would wrap
-      // the SUM copy in only its SUM buffers and the MAX copy in its MAX buffer plus the count(1)
-      // multiplicity that scales the SUM, making the two diverge and breaking `ReuseExchange`.
+      // `sj` joined to itself with different aggregates per side (`SUM(a.v)` vs `MAX(b.v)`):
+      // pushing both sides independently wraps the SUM side in its SUM buffers and the MAX side
+      // in its MAX buffer plus the `count(1)` multiplicity scaling the SUM.
       val selfJoinQ =
         "SELECT a.k, SUM(a.v), MAX(b.v) FROM sj a JOIN sj b ON a.k = b.k GROUP BY a.k"
       val base = runBaseline(selfJoinQ,
@@ -753,10 +747,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
         val df = sql(selfJoinQ)
-        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
-        assert(collect(df.queryExecution.executedPlan) {
-          case r: ReusedExchangeExec => r
-        }.nonEmpty)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
         checkAnswer(df, base)
       }
     }
@@ -1254,11 +1245,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
-  test("Exchange reuse with nested CTE, Window, bypassed agg, residual predicate & all-DISTINCT") {
+  test("Nested CTE pushdown, residual predicate guard, and all-DISTINCT deduplication") {
     withTempView("ex_f", "ex_d", "ex_e") {
-      // Use non-nullable join keys (`coalesce(...)`) so `InferFiltersFromConstraints` does not
-      // add `isnotnull(k)` only to the join copy and break baseline exchange reuse with Window /
-      // bypassed Aggregate.
       spark.range(0, 200, 1, 4)
         .selectExpr("coalesce(cast(id % 10 as int), 0) as k", "cast(id % 5 as int) as g",
           "coalesce(cast(id % 4 as int), 0) as h", "cast(id as bigint) as v")
@@ -1270,8 +1258,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         .selectExpr("coalesce(cast(id % 4 as int), 0) as h", "cast(id % 2 as int) as x")
         .createOrReplaceTempView("ex_e")
 
-      // 1. Nested repeated CTE with HAVING under SUM vs MAX in UNION ALL: neither the CTE body
-      //    nor its inner join is pushed, preserving ReusedExchangeExec above the CTE.
+      // 1. Nested repeated CTE with HAVING under SUM vs MAX in UNION ALL: the identical inner CTE
+      //    join pushes identically in both branches (preserving ReusedExchangeExec inside the CTE)
+      //    while both outer joins push independently.
       val nestedCteQ =
         """
           |WITH c AS (
@@ -1289,56 +1278,14 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
         val df = sql(nestedCteQ)
-        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) >= 4)
         assert(collect(df.queryExecution.executedPlan) {
           case r: ReusedExchangeExec => r
         }.nonEmpty)
         checkAnswer(df, nestedBase)
       }
 
-      // 2. Join input shared with a Window partitioned by the same join key preserves reuse.
-      val winQ =
-        """
-          |SELECT d.g, SUM(f.v) FROM ex_f f JOIN ex_d d ON f.k = d.k GROUP BY d.g
-          |UNION ALL
-          |SELECT f.k, SUM(f.v) OVER (PARTITION BY f.k) FROM ex_f f
-        """.stripMargin
-      val winBase = runBaseline(winQ,
-        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
-      withPushConf(extra = Seq(
-        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
-        val df = sql(winQ)
-        val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        assert(!joinNode.left.isInstanceOf[PartialAggregate])
-        assert(collect(df.queryExecution.executedPlan) {
-          case r: ReusedExchangeExec => r
-        }.nonEmpty)
-        checkAnswer(df, winBase)
-      }
-
-      // 3. Join input shared with a bypassed grouped Aggregate on the same key preserves reuse.
-      val bypassQ =
-        """
-          |SELECT d.g, SUM(f.v) FROM ex_f f JOIN ex_d d ON f.k = d.k GROUP BY d.g
-          |UNION ALL
-          |SELECT f.k, SUM(f.v) FROM ex_f f GROUP BY f.k
-        """.stripMargin
-      val bypassExtra = Seq(
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-        SQLConf.BYPASS_PARTIAL_AGGREGATION.key -> "true")
-      val bypassBase = runBaseline(bypassQ, extra = bypassExtra)
-      withPushConf(extra = Seq(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") ++ bypassExtra) {
-        val df = sql(bypassQ)
-        val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        assert(!joinNode.left.isInstanceOf[PartialAggregate])
-        assert(collect(df.queryExecution.executedPlan) {
-          case r: ReusedExchangeExec => r
-        }.nonEmpty)
-        checkAnswer(df, bypassBase)
-      }
-
-      // 4. Residual cross-side predicate is left unpushed and matches baseline; all-DISTINCT
+      // 2. Residual cross-side predicate is left unpushed and matches baseline; all-DISTINCT
       //    COUNT(DISTINCT) deduplicates eligible join children and matches baseline.
       val residualQ =
         "SELECT d.g, SUM(f.v) FROM ex_f f JOIN ex_d d ON f.k = d.k AND f.g > d.g GROUP BY d.g"
