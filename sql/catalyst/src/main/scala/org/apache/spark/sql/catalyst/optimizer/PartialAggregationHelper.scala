@@ -47,21 +47,6 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
   // ===============================================================================================
 
   /**
-   * Whether `plan` is already reduced with respect to `groupingExps`: either it is literally an
-   * [[Aggregate]] (conservatively avoiding stacking another aggregate on top, even if its output
-   * drops some grouping keys) or [[PartialAggregate]] (whose own grouping keys are only
-   * partition-local and therefore excluded from `distinctKeys`, see
-   * [[DistinctKeyVisitor.visitPartialAggregate]]), or one of `plan.distinctKeys` is a subset of
-   * `groupingExps` (so every input row already maps to a distinct group under `groupingExps`,
-   * e.g. a renamed/projected `Aggregate` or a `Distinct`).
-   */
-  protected def isAlreadyReduced(plan: LogicalPlan, groupingExps: ExpressionSet): Boolean =
-    plan match {
-      case _: Aggregate | _: PartialAggregate => true
-      case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
-    }
-
-  /**
    * Whether a reduction ratio from [[estimatedReductionRatio]] clears the configured benefit
    * threshold, i.e. pushing a partial aggregation/dedup down is estimated to be worth it.
    */

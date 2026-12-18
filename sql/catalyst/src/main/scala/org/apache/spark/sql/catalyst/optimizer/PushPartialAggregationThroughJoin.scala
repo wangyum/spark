@@ -333,6 +333,21 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     if (meetsBenefitRatio(ratio)) Some(ratio) else None
   }
 
+  /**
+   * Whether `plan` is already reduced with respect to `groupingExps`: either it is literally an
+   * [[Aggregate]] (conservatively avoiding stacking another aggregate on top, even if its output
+   * drops some grouping keys) or [[PartialAggregate]] (whose own grouping keys are only
+   * partition-local and therefore excluded from `distinctKeys`, see
+   * [[DistinctKeyVisitor.visitPartialAggregate]]), or one of `plan.distinctKeys` is a subset of
+   * `groupingExps` (so every input row already maps to a distinct group under `groupingExps`,
+   * e.g. a renamed/projected `Aggregate` or a `Distinct`).
+   */
+  private def isAlreadyReduced(plan: LogicalPlan, groupingExps: ExpressionSet): Boolean =
+    plan match {
+      case _: Aggregate | _: PartialAggregate => true
+      case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
+    }
+
   private def buildSide(
       side: JoinSideInfo,
       sideAggs: Seq[AggregateExpression],
@@ -359,12 +374,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val groupingAttrSet = AttributeSet(side.groupingExps)
     val availableGroupingAttrs =
       groupingAttrSet ++ AttributeSet(side.joinKeys.collect { case a: Attribute => a })
-    val (groupingAliases, otherAliases) = side.projectList
-      .collect { case a: Alias => a }
-      .partition(a => groupingAttrSet.contains(a.toAttribute))
-    def findAlias(aliases: Seq[Alias], expr: Expression): Option[Attribute] =
-      aliases.find(a => a.child.semanticEquals(expr) && a.dataType == expr.dataType)
-        .map(_.toAttribute)
+    val groupingAliases = side.projectList.collect {
+      case a: Alias if groupingAttrSet.contains(a.toAttribute) => a
+    }
 
     val complexJoinKeyMap = mutable.LinkedHashMap.empty[Expression, NamedExpression]
     val newJoinKeys = side.joinKeys.map {
@@ -375,14 +387,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         // 2. Keep `o` directly on the join when all its references are already exact grouping
         //    attributes, avoiding a redundant grouping key and keeping original column
         //    partitioning/ordering intact.
-        // 3. Reuse any other matching alias in `side.projectList`.
-        // 4. Otherwise pull `o` out once per distinct canonicalized expression.
-        findAlias(groupingAliases, o)
+        // 3. Otherwise pull `o` out once per distinct canonicalized expression.
+        groupingAliases
+          .find(a => a.child.semanticEquals(o) && a.dataType == o.dataType)
+          .map(_.toAttribute)
           .orElse(Option.when(
             o.references.nonEmpty &&
               o.references.subsetOf(availableGroupingAttrs) &&
               o.references.forall(a => hasExactKeyRepresentation(a.dataType)))(o))
-          .orElse(findAlias(otherAliases, o))
           .getOrElse {
             complexJoinKeyMap
               .getOrElseUpdate(o.canonicalized, Alias(o, s"_pullout_${side.name}")())
