@@ -1571,8 +1571,11 @@ case class PartialAggregate(
       "empty grouping would emit a row per empty partition.")
   require(aggregateExpressions.forall(ae =>
     ae.mode == Partial && !ae.isDistinct && ae.filter.isEmpty))
-  require(bufferAttributes.length ==
-    aggregateExpressions.flatMap(_.aggregateFunction.aggBufferAttributes).length)
+  require(
+    bufferAttributes.iterator.corresponds(
+      aggregateExpressions.iterator.flatMap(_.aggregateFunction.aggBufferAttributes))(
+      (b, e) => DataTypeUtils.equalsIgnoreNullability(b.dataType, e.dataType)),
+    "PartialAggregate bufferAttributes must match aggregateExpressions buffer types.")
 
   override def output: Seq[Attribute] = groupingExpressions ++ bufferAttributes
 
