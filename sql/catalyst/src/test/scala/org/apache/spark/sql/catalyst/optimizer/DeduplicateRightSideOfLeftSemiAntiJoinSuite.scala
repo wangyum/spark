@@ -41,7 +41,7 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
     val batches =
       Batch("Subqueries", Once,
         EliminateSubqueryAliases) ::
-      Batch("Push Partial Aggregation", FixedPoint(10),
+      Batch("Operator Optimization", FixedPoint(10),
         PullOutGroupingExpressions,
         CombineFilters,
         PushPredicateThroughNonJoin,
@@ -49,9 +49,10 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
         PushPredicateThroughJoin,
         ColumnPruning,
         CollapseProject,
-        DeduplicateRightSideOfLeftSemiAntiJoin,
         ResolveTimeZone,
-        SimplifyCasts) :: Nil
+        SimplifyCasts) ::
+      Batch("Partial Aggregation Optimization", Once,
+        DeduplicateRightSideOfLeftSemiAntiJoin) :: Nil
   }
 
   private val testRelation1 = LocalRelation($"a".int, $"b".int, $"c".int)
@@ -69,7 +70,10 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
         val correctAnswer = EliminateSubqueryAliases(testRelation1.join(correctRight,
           joinType = joinType, condition = Some($"a" === $"x")).analyze)
 
-        comparePlans(Optimize.execute(originalQuery), correctAnswer)
+        val optimized = Optimize.execute(originalQuery)
+        comparePlans(optimized, correctAnswer)
+        // Re-applying the Once-batch rule is idempotent.
+        comparePlans(DeduplicateRightSideOfLeftSemiAntiJoin(optimized), optimized)
       }
     }
   }

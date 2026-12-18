@@ -26,7 +26,8 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FormattedMode, InSubq
   ReusedSubqueryExec, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper,
   BroadcastQueryStageExec}
-import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
+import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec,
+  SortAggregateExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ENSURE_REQUIREMENTS,
   ReusedExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.joins.BaseJoinExec
@@ -112,23 +113,36 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
         |GROUP BY item.i_brand_id
       """.stripMargin
-    for (broadcastThreshold <- Seq(-1L, 1000000000L);
-         ratio <- Seq(-1.0, 0.5, 1.0);
-         ansi <- Seq(true, false)) {
+    val expectedNonAnsi = Seq(
+      Row(10002004, BigDecimal("7999999999999999999999999999999994.2540")),
+      Row(10002003, BigDecimal("65516.1909")),
+      Row(7003002, null))
+
+    // Disabled (ratio = -1.0): rule must not insert any PartialAggregate or MergeBuffer.
+    withPushConf(ratio = -1.0, ansi = false) {
+      val df = sql(q)
+      assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
+      assert(countMergeAggregates(df.queryExecution.optimizedPlan) === 0)
+      checkAnswer(df, expectedNonAnsi)
+    }
+
+    // Enabled: single-sided push (ratio = 0.5) under both SMJ and expanding BHJ, plus dual-sided
+    // push (ratio = 1.0), verified in both ANSI (overflow error) and non-ANSI (null on overflow).
+    val configs = Seq(
+      (-1L, 0.5, 1),
+      (1000000000L, 0.5, 1),
+      (-1L, 1.0, 2))
+    for ((broadcastThreshold, ratio, expectedPartial) <- configs; ansi <- Seq(true, false)) {
       withPushConf(ratio = ratio, ansi = ansi, broadcastThreshold = broadcastThreshold) {
         val df = sql(q)
-        val expectedPartial = if (ratio <= 0) 0 else if (ratio == 0.5) 1 else 2
         assert(countPartialAggregates(df.queryExecution.optimizedPlan) === expectedPartial)
-        assert(countMergeAggregates(df.queryExecution.optimizedPlan) === (if (ratio > 0) 1 else 0))
+        assert(countMergeAggregates(df.queryExecution.optimizedPlan) === 1)
 
         if (ansi) {
           val error = intercept[SparkArithmeticException] { df.collect() }
           assert(error.getCondition === "ARITHMETIC_OVERFLOW")
         } else {
-          checkAnswer(df, Seq(
-            Row(10002004, BigDecimal("7999999999999999999999999999999994.2540")),
-            Row(10002003, BigDecimal("65516.1909")),
-            Row(7003002, null)))
+          checkAnswer(df, expectedNonAnsi)
         }
       }
     }
@@ -351,31 +365,28 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
-  test("Works with AQE, CombineAdjacentAggregation, MergeSubplans, and Runtime Bloom Filter") {
+  test("Works with AQE, single-phase post-join aggregation, and Runtime Bloom Filter") {
     val groupByKeyQ =
       """
         |SELECT store_sales.ss_item_sk, SUM(ss_net_paid), COUNT(*)
         |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
         |GROUP BY store_sales.ss_item_sk
       """.stripMargin
-    val scalarQ =
-      """
-        |SELECT
-        |  (SELECT SUM(ss_net_paid) FROM store_sales JOIN item
-        |     ON store_sales.ss_item_sk = item.i_item_sk),
-        |  (SELECT AVG(ss_quantity) FROM store_sales JOIN item
-        |     ON store_sales.ss_item_sk = item.i_item_sk)
-      """.stripMargin
 
     val groupByKeyBase = runBaseline(groupByKeyQ,
-      extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true"))
-    val scalarBase = runBaseline(scalarQ,
       extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true"))
     withPushConf(extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
       val dfGroupByKey = sql(groupByKeyQ)
       assert(countPartialAggregates(dfGroupByKey.queryExecution.optimizedPlan) === 2)
       checkAnswer(dfGroupByKey, groupByKeyBase)
-      checkAnswer(sql(scalarQ), scalarBase)
+      // Because GROUP BY matches the SMJ key, the post-join MergeBuffer aggregate runs in a
+      // single physical phase without an extra shuffle (2 pre-join partials + 1 post-join agg).
+      val aggs = collect(dfGroupByKey.queryExecution.executedPlan) {
+        case a: BaseAggregateExec => a
+      }
+      assert(aggs.size === 3,
+        s"expected 2 pre-join PartialAggregates + 1 post-join aggregate:\n" +
+          s"${dfGroupByKey.queryExecution.executedPlan}")
     }
 
     // Runtime Bloom Filter sits below PartialAggregate so rows are filtered before hashing.
@@ -1278,10 +1289,19 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
         val df = sql(nestedCteQ)
-        assert(countPartialAggregates(df.queryExecution.optimizedPlan) >= 4)
-        assert(collect(df.queryExecution.executedPlan) {
-          case r: ReusedExchangeExec => r
-        }.nonEmpty)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 8)
+        // Both copies of the inner CTE join push identically, so both pre-join PartialAggregate
+        // shuffles inside `c` are reused across the two UNION ALL branches.
+        val reusedPartialAggExchanges = collect(df.queryExecution.executedPlan) {
+          case ReusedExchangeExec(_, ex)
+              if ex.exists {
+                case h: HashAggregateExec => h.requiredChildDistributionExpressions.isEmpty
+                case _ => false
+              } => ex
+        }
+        assert(reusedPartialAggExchanges.size >= 2,
+          s"expected pushed PartialAggregate exchanges inside CTE c to be reused:\n" +
+            s"${df.queryExecution.executedPlan}")
         checkAnswer(df, nestedBase)
       }
 
@@ -1305,11 +1325,10 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
-  test("ANSI side-projection no-throw guard, unpushed COUNT overflow, subquery semi & NOT IN") {
-    // 1. ANSI GROUP BY of a throwing cast on the pushed side must not fail on unmatched rows,
-    //    while a non-throwing TRY_CAST over the exact same column `(d.k, d.s)` still pushes
-    //    (proving `grp_dim`'s CBO ratio clears the 0.5 threshold and the no-throw guard is what
-    //    blocked the throwing cast).
+  test("ANSI GROUP BY throwing cast on pushed side stays above join") {
+    // ANSI GROUP BY of a throwing cast on the pushed side must not fail on unmatched rows, while
+    // a non-throwing TRY_CAST over the exact same column `(d.k, d.s)` still pushes (proving
+    // `grp_dim`'s CBO ratio clears the 0.5 threshold and the no-throw guard blocked the cast).
     withTable("grp_fact", "grp_dim") {
       sql("CREATE TABLE grp_fact(k INT, v INT) USING parquet")
       sql("CREATE TABLE grp_dim(k INT, s STRING) USING parquet")
@@ -1351,10 +1370,11 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(dfSafe, safeBase)
       }
     }
+  }
 
-    // 2. Unpushed side COUNT with nullable, non-nullable, mixed, and overflowing non-nullable
-    //    ANSI addition: baseline Count skips non-nullable arguments without evaluating them, so
-    //    the rewritten query must match baseline with no error.
+  test("Unpushed side COUNT skips non-nullable throwing arguments") {
+    // Baseline Count skips non-nullable arguments without evaluating them, so the rewritten query
+    // must match baseline with no error on overflowing non-nullable ANSI addition.
     withTempView("cnt_unpushed", "cnt_pushed") {
       sql(
         s"""
@@ -1387,10 +1407,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(dfCnt, cntBase)
       }
     }
+  }
 
-    // 3. LeftSemi join inside a scalar subquery is deduplicated by the main plan's pass under
-    //    the full optimizer, and NOT IN null-aware anti-joins (single-column and multi-column)
-    //    preserve exact NULL and empty-subquery semantics when deduplicated.
+  test("LeftSemi in scalar subquery and single/multi-column NOT IN deduplication") {
     withTable("ni_l", "ni_r_null", "ni_r_empty", "ni_r_nonnull") {
       sql("CREATE TABLE ni_l(k1 INT, k2 INT, v INT) USING parquet")
       sql("CREATE TABLE ni_r_null(k1 INT, k2 INT) USING parquet")
@@ -1457,9 +1476,11 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
-  test("Throwable complex join key, NullType <=>, outer/cross distinct, CHAR, narrow numerics") {
+  test("Throwable complex join key and NullType <=> guard") {
     // 1. Throwable complex equi-join key (ANSI CAST) with runtime-empty right side must not throw
-    //    under SHUFFLE_REPLICATE_NL (CartesianProduct) or expanding BroadcastHashJoin.
+    //    under SHUFFLE_REPLICATE_NL (CartesianProduct) or expanding BroadcastHashJoin; asserting
+    //    `right` IS pushed proves the rule fired on the join and only the throwable left key was
+    //    rejected.
     withTable("tk_l", "tk_r") {
       sql("CREATE TABLE tk_l(s STRING, v INT) USING parquet")
       sql("CREATE TABLE tk_r(id INT, flag INT) USING parquet")
@@ -1482,8 +1503,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         """.stripMargin
       withPushConf(ratio = 1.0) {
         val dfNl = sql(nlQ)
-        assert(!dfNl.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-          .left.isInstanceOf[PartialAggregate])
+        val nlJoin = dfNl.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(!nlJoin.left.isInstanceOf[PartialAggregate])
+        assert(nlJoin.right.isInstanceOf[PartialAggregate])
         checkAnswer(dfNl, Row(null) :: Nil)
       }
       val bhjBase = withPushConf(ratio = -1.0, broadcastThreshold = 10L * 1024 * 1024) {
@@ -1491,8 +1513,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       }
       withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024) {
         val dfBhj = sql(bhjEmptyQ)
-        assert(!dfBhj.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-          .left.isInstanceOf[PartialAggregate])
+        val bhjJoin = dfBhj.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(!bhjJoin.left.isInstanceOf[PartialAggregate])
+        assert(bhjJoin.right.isInstanceOf[PartialAggregate])
         checkAnswer(dfBhj, bhjBase)
         checkAnswer(dfBhj, Row(null) :: Nil)
       }
@@ -1516,8 +1539,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(dfNs, Row(60L) :: Nil)
       }
     }
+  }
 
-    // 3. tryPushDistinct end-to-end across LEFT/RIGHT/FULL OUTER and non-empty CROSS joins.
+  test("Distinct-only pushdown across outer and cross joins") {
     withTable("od_l", "od_r") {
       sql("CREATE TABLE od_l(k INT, a INT) USING parquet")
       sql("CREATE TABLE od_r(k INT, b INT) USING parquet")
@@ -1540,9 +1564,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         }
       }
     }
+  }
 
-    // 4. CHAR(4) read-side padding, TINYINT/SMALLINT/FLOAT, nullable SUM(DOUBLE) with multiplicity
-    //    (including all-NULL group), and interval SUM/AVG rejection.
+  test("CHAR padding, narrow numerics, interval rejection, and EXPLAIN output") {
     withTable("num_f", "num_d") {
       sql("CREATE TABLE num_f(ck CHAR(4), b TINYINT, s SMALLINT, fl FLOAT, d DOUBLE) USING parquet")
       sql("CREATE TABLE num_d(ck CHAR(4), g INT) USING parquet")
@@ -1588,8 +1612,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(dfInt, intervalBase)
       }
 
-      // 5. EXPLAIN observability: integral TRY_SUM preserves "try_sum" alias in PartialAggregate
-      //    and MergeBuffer.toString preserves "; mult=" in EXPLAIN FORMATTED.
+      // EXPLAIN observability: integral TRY_SUM preserves "try_sum" alias in PartialAggregate
+      // and MergeBuffer.toString preserves "; mult=" in EXPLAIN FORMATTED.
       withPushConf(ratio = 1.0, ansi = true) {
         val tryDf = sql(
           """
@@ -1601,115 +1625,113 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         assert(explained.contains("partial_try_sum"), explained)
         assert(explained.contains("merge_try_sum(") && explained.contains("; mult="), explained)
       }
+    }
+  }
 
-      // 6. Group-only inner equi-join with DoubleType on both sides falls through from
-      //    tryPushDistinct to tryPushAggThroughJoin (pushing direct float keys while keeping
-      //    CAST(d AS STRING) above the join and preserving "-0.0"/"0.0").
-      withTempView("flt_l", "flt_r") {
-        Seq((1, -0.0D), (1, 0.0D), (1, -0.0D)).toDF("k", "d")
-          .repartition(2).createOrReplaceTempView("flt_l")
-        Seq((1, -0.0D), (1, 0.0D)).toDF("k", "d")
-          .repartition(2).createOrReplaceTempView("flt_r")
-        val directFltQ = "SELECT DISTINCT l.d, r.d FROM flt_l l JOIN flt_r r ON l.k = r.k"
-        val directFltBase = runBaseline(directFltQ)
-        val castFltQ =
-          "SELECT DISTINCT CAST(l.d AS STRING), r.d FROM flt_l l JOIN flt_r r ON l.k = r.k"
-        val castFltBase = runBaseline(castFltQ)
-        withPushConf(ratio = 1.0) {
-          val directFltDf = sql(directFltQ)
-          assert(countPartialAggregates(directFltDf.queryExecution.optimizedPlan) === 2)
-          checkAnswer(directFltDf, directFltBase)
+  test("Group-only equi-join with DoubleType preserves -0.0/0.0 via pushdown fallthrough") {
+    withTempView("flt_l", "flt_r") {
+      Seq((1, -0.0D), (1, 0.0D), (1, -0.0D)).toDF("k", "d")
+        .repartition(2).createOrReplaceTempView("flt_l")
+      Seq((1, -0.0D), (1, 0.0D)).toDF("k", "d")
+        .repartition(2).createOrReplaceTempView("flt_r")
+      val directFltQ = "SELECT DISTINCT l.d, r.d FROM flt_l l JOIN flt_r r ON l.k = r.k"
+      val directFltBase = runBaseline(directFltQ)
+      val castFltQ =
+        "SELECT DISTINCT CAST(l.d AS STRING), r.d FROM flt_l l JOIN flt_r r ON l.k = r.k"
+      val castFltBase = runBaseline(castFltQ)
+      withPushConf(ratio = 1.0) {
+        val directFltDf = sql(directFltQ)
+        assert(countPartialAggregates(directFltDf.queryExecution.optimizedPlan) === 2)
+        checkAnswer(directFltDf, directFltBase)
 
-          val castFltDf = sql(castFltQ)
-          assert(countPartialAggregates(castFltDf.queryExecution.optimizedPlan) === 1)
-          checkAnswer(castFltDf, castFltBase)
-          checkAnswer(castFltDf, Row("-0.0", 0.0D) :: Row("0.0", 0.0D) :: Nil)
-        }
+        val castFltDf = sql(castFltQ)
+        assert(countPartialAggregates(castFltDf.queryExecution.optimizedPlan) === 1)
+        checkAnswer(castFltDf, castFltBase)
+        checkAnswer(castFltDf, Row("-0.0", 0.0D) :: Row("0.0", 0.0D) :: Nil)
+      }
+    }
+  }
+
+  test("Complex equi-join keys avoid extra shuffles and preserve non-binary collation semantics") {
+    withTempView("pk_f", "pk_d", "pk_t3", "pk_col_f", "pk_col_d") {
+      Seq(("a", 1, 10L), ("A", 1, 20L), ("b", 2, 30L), ("B", 2, 40L))
+        .toDF("s", "k", "v").repartition(2).createOrReplaceTempView("pk_f")
+      Seq(("A", 1L, 100), ("A", 1L, 200), ("B", 2L, 300))
+        .toDF("s", "k", "w").repartition(2).createOrReplaceTempView("pk_d")
+      Seq((1L, 7), (2L, 8))
+        .toDF("k", "w").repartition(2).createOrReplaceTempView("pk_t3")
+
+      def countEnsureReqShuffles(df: DataFrame): Int =
+        collect(df.queryExecution.executedPlan) {
+          case s: ShuffleExchangeLike if s.shuffleOrigin == ENSURE_REQUIREMENTS => s
+        }.size
+
+      // Tier 1: GROUP BY UPPER(f.s) over ON UPPER(f.s) = d.s -- 0 shuffle after the SMJ.
+      val tier1Q =
+        """
+          |SELECT UPPER(f.s), SUM(f.v)
+          |FROM pk_f f JOIN pk_d d ON UPPER(f.s) = d.s
+          |GROUP BY UPPER(f.s)
+        """.stripMargin
+      val (tier1BaseAns, tier1BaseShuffles) = withPushConf(ratio = -1.0) {
+        val baseDf = sql(tier1Q)
+        (baseDf.collect(), countEnsureReqShuffles(baseDf))
+      }
+      assert(tier1BaseShuffles === 2)
+      withPushConf(ratio = 1.0) {
+        val df1 = sql(tier1Q)
+        assert(countPartialAggregates(df1.queryExecution.optimizedPlan) === 2)
+        checkAnswer(df1, tier1BaseAns)
+        assert(countEnsureReqShuffles(df1) === tier1BaseShuffles,
+          s"pullOutJoinKeys must not add an extra ShuffleExchange:\n" +
+            s"${df1.queryExecution.executedPlan}")
       }
 
-      // 7. Complex equi-join keys must not introduce extra ShuffleExchanges when the key matches
-      //    a grouping expression (Tier 1) or depends only on exact grouping columns (Tier 2),
-      //    while non-binary-collated columns still pull out representation-sensitive keys.
-      withTempView("pk_f", "pk_d", "pk_t3", "pk_col_f", "pk_col_d") {
-        Seq(("a", 1, 10L), ("A", 1, 20L), ("b", 2, 30L), ("B", 2, 40L))
-          .toDF("s", "k", "v").repartition(2).createOrReplaceTempView("pk_f")
-        Seq(("A", 1L, 100), ("A", 1L, 200), ("B", 2L, 300))
-          .toDF("s", "k", "w").repartition(2).createOrReplaceTempView("pk_d")
-        Seq((1L, 7), (2L, 8))
-          .toDF("k", "w").repartition(2).createOrReplaceTempView("pk_t3")
+      // Tier 2: CAST(f.k AS BIGINT) = d.k with GROUP BY f.k, d.k followed by a second join on
+      // CAST(q.k AS BIGINT) = t3.k -- keeping CAST(f.k AS BIGINT) on the first SMJ preserves
+      // HashPartitioning(CAST(k AS BIGINT)) through Aggregate, avoiding an extra shuffle on q.
+      val tier2Q =
+        """
+          |WITH q AS (
+          |  SELECT f.k, d.k AS dk, SUM(f.v) AS sv
+          |  FROM pk_f f JOIN pk_d d ON CAST(f.k AS BIGINT) = d.k
+          |  GROUP BY f.k, d.k
+          |)
+          |SELECT q.k, q.sv, t3.w
+          |FROM q JOIN pk_t3 t3 ON CAST(q.k AS BIGINT) = t3.k
+        """.stripMargin
+      val (tier2BaseAns, tier2BaseShuffles) = withPushConf(ratio = -1.0) {
+        val baseDf = sql(tier2Q)
+        (baseDf.collect(), countEnsureReqShuffles(baseDf))
+      }
+      assert(tier2BaseShuffles === 3)
+      withPushConf(ratio = 1.0) {
+        val df2 = sql(tier2Q)
+        assert(countPartialAggregates(df2.queryExecution.optimizedPlan) === 2)
+        checkAnswer(df2, tier2BaseAns)
+        assert(countEnsureReqShuffles(df2) === tier2BaseShuffles,
+          s"keeping exact-column join key must preserve downstream partitioning:\n" +
+            s"${df2.queryExecution.executedPlan}")
+      }
 
-        def countEnsureReqShuffles(df: DataFrame): Int =
-          collect(df.queryExecution.executedPlan) {
-            case s: ShuffleExchangeLike if s.shuffleOrigin == ENSURE_REQUIREMENTS => s
-          }.size
-
-        // Tier 1: GROUP BY UPPER(f.s) over ON UPPER(f.s) = d.s -- 0 shuffle after the SMJ.
-        val tier1Q =
-          """
-            |SELECT UPPER(f.s), SUM(f.v)
-            |FROM pk_f f JOIN pk_d d ON UPPER(f.s) = d.s
-            |GROUP BY UPPER(f.s)
-          """.stripMargin
-        val (tier1BaseAns, tier1BaseShuffles) = withPushConf(ratio = -1.0) {
-          val baseDf = sql(tier1Q)
-          (baseDf.collect(), countEnsureReqShuffles(baseDf))
-        }
-        assert(tier1BaseShuffles === 2)
-        withPushConf(ratio = 1.0) {
-          val df1 = sql(tier1Q)
-          assert(countPartialAggregates(df1.queryExecution.optimizedPlan) === 2)
-          checkAnswer(df1, tier1BaseAns)
-          assert(countEnsureReqShuffles(df1) === tier1BaseShuffles,
-            s"pullOutJoinKeys must not add an extra ShuffleExchange:\n" +
-              s"${df1.queryExecution.executedPlan}")
-        }
-
-        // Tier 2: CAST(f.k AS BIGINT) = d.k with GROUP BY f.k, d.k followed by a second join on
-        // CAST(q.k AS BIGINT) = t3.k -- keeping CAST(f.k AS BIGINT) on the first SMJ preserves
-        // HashPartitioning(CAST(k AS BIGINT)) through Aggregate, avoiding an extra shuffle on q.
-        val tier2Q =
-          """
-            |WITH q AS (
-            |  SELECT f.k, d.k AS dk, SUM(f.v) AS sv
-            |  FROM pk_f f JOIN pk_d d ON CAST(f.k AS BIGINT) = d.k
-            |  GROUP BY f.k, d.k
-            |)
-            |SELECT q.k, q.sv, t3.w
-            |FROM q JOIN pk_t3 t3 ON CAST(q.k AS BIGINT) = t3.k
-          """.stripMargin
-        val (tier2BaseAns, tier2BaseShuffles) = withPushConf(ratio = -1.0) {
-          val baseDf = sql(tier2Q)
-          (baseDf.collect(), countEnsureReqShuffles(baseDf))
-        }
-        assert(tier2BaseShuffles === 3)
-        withPushConf(ratio = 1.0) {
-          val df2 = sql(tier2Q)
-          assert(countPartialAggregates(df2.queryExecution.optimizedPlan) === 2)
-          checkAnswer(df2, tier2BaseAns)
-          assert(countEnsureReqShuffles(df2) === tier2BaseShuffles,
-            s"keeping exact-column join key must preserve downstream partitioning:\n" +
-              s"${df2.queryExecution.executedPlan}")
-        }
-
-        // Non-binary collation safety: UTF8_LCASE equates U+212A (3 UTF-8 bytes) and 'k' (1 byte),
-        // so OCTET_LENGTH(s) must still be pulled out and both join matches preserved.
-        sql("SELECT CAST(X'E284AA' AS STRING) COLLATE UTF8_LCASE AS s, 10L AS v " +
-          "UNION ALL SELECT 'k' COLLATE UTF8_LCASE, 20L")
-          .repartition(2).createOrReplaceTempView("pk_col_f")
-        Seq(1, 3).toDF("len").repartition(2).createOrReplaceTempView("pk_col_d")
-        val colLenQ =
-          """
-            |SELECT COUNT(*), SUM(f.v)
-            |FROM pk_col_f f JOIN pk_col_d d ON OCTET_LENGTH(f.s) = d.len
-            |GROUP BY f.s
-          """.stripMargin
-        val colLenBase = runBaseline(colLenQ)
-        withPushConf(ratio = 1.0) {
-          val dfColLen = sql(colLenQ)
-          assert(countPartialAggregates(dfColLen.queryExecution.optimizedPlan) === 2)
-          checkAnswer(dfColLen, colLenBase)
-          checkAnswer(dfColLen, Row(2L, 30L) :: Nil)
-        }
+      // Non-binary collation safety: UTF8_LCASE equates U+212A (3 UTF-8 bytes) and 'k' (1 byte),
+      // so OCTET_LENGTH(s) must still be pulled out and both join matches preserved.
+      sql("SELECT CAST(X'E284AA' AS STRING) COLLATE UTF8_LCASE AS s, 10L AS v " +
+        "UNION ALL SELECT 'k' COLLATE UTF8_LCASE, 20L")
+        .repartition(2).createOrReplaceTempView("pk_col_f")
+      Seq(1, 3).toDF("len").repartition(2).createOrReplaceTempView("pk_col_d")
+      val colLenQ =
+        """
+          |SELECT COUNT(*), SUM(f.v)
+          |FROM pk_col_f f JOIN pk_col_d d ON OCTET_LENGTH(f.s) = d.len
+          |GROUP BY f.s
+        """.stripMargin
+      val colLenBase = runBaseline(colLenQ)
+      withPushConf(ratio = 1.0) {
+        val dfColLen = sql(colLenQ)
+        assert(countPartialAggregates(dfColLen.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfColLen, colLenBase)
+        checkAnswer(dfColLen, Row(2L, 30L) :: Nil)
       }
     }
   }

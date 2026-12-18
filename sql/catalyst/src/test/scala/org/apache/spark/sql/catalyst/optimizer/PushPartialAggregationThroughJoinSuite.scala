@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
@@ -578,37 +577,6 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("DeferredIntegralSum 128-bit add128 and scale128 handle signed high-word boundaries") {
-    val aggFn = DeferredIntegralSum(
-      Literal.create(null, LongType), NumericEvalContext(EvalMode.TRY))
-    val loIn = AttributeReference("lo", LongType, nullable = false)()
-    val hiIn = AttributeReference("hi", LongType, nullable = true)()
-    val emptyIn = AttributeReference("isEmpty", BooleanType, nullable = false)()
-    val multIn = AttributeReference("m", LongType, nullable = false)()
-    val mb = MergeBuffer(aggFn, Seq(loIn, hiIn, emptyIn), Some(multIn))
-    assert(mb.checkInputDataTypes().isSuccess)
-
-    val allInputAttrs = mb.aggBufferAttributes ++ Seq(loIn, hiIn, emptyIn, multIn)
-    val updateBound = mb.updateExpressions.map(BindReferences.bindReference(_, allInputAttrs))
-    val evalBound = BindReferences.bindReference(mb.evaluateExpression, mb.aggBufferAttributes)
-
-    // 1. scale128: hiBuf = -2, loBuf = -1 (V = -2^64 - 1), m = 2^62 + 1 must not underflow
-    //    `hiBuf * m` and must cancel with +(2^64 + 1) * (2^62 + 1) back to 0L.
-    val m = (1L << 62) + 1L
-    val afterNeg = updateBound.map(_.eval(InternalRow(0L, 0L, true, -1L, -2L, false, m)))
-    assert(afterNeg === Seq(-m, -m - 1L, false))
-    val afterCancel = updateBound.map(_.eval(
-      InternalRow(afterNeg(0), afterNeg(1), afterNeg(2), 1L, 1L, false, m)))
-    assert(afterCancel === Seq(0L, 0L, false))
-    assert(evalBound.eval(InternalRow.fromSeq(afterCancel)) === 0L)
-
-    // 2. add128: (hi1 = Long.MinValue, lo1 = 1) + (hi2 = -1, lo2 = -1) -> -2^127 without underflow.
-    val mergeBound = mb.mergeExpressions.map(
-      BindReferences.bindReference(_, mb.aggBufferAttributes ++ mb.inputAggBufferAttributes))
-    assert(mergeBound.map(_.eval(InternalRow(1L, Long.MinValue, false, -1L, -1L, false))) ===
-      Seq(0L, Long.MinValue, false))
-  }
-
   test("ANSI overflow-free decimal and double arithmetic pushdown vs overflowing rejection") {
     val kAttr = attr("k")
     val qtyAttr = AttributeReference("qty", IntegerType)()
@@ -957,7 +925,7 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("DPP protection: build-side flip, subqueries inside build side, and nested/combined cases") {
+  test("DPP protection: build-side flip and subqueries/nested plans inside build side") {
     // 1. Build-side flip: pushing COUNT(wide_str) narrows `fact` (14.8 MB -> ~4 MB) below a
     //    DPP-protected `dim` (6.4 MB), which would flip BHJ build side from right to left and
     //    drop DPP. The rewrite must be rejected so `dim` stays the broadcast build side.
@@ -1023,13 +991,22 @@ class PushPartialAggregationThroughJoinSuite
         fk, nestedBuild, Seq(rk), Seq(0), onlyInBroadcast = true)()
       val qNested = wideFact.where(dppNested).join(nestedBuild, Inner, Some(fk === rk))
       assert(partialAggs(Optimize.execute(qNested)).isEmpty)
+    }
+  }
 
-      // 4. DPP build side carrying its own DPP conjunct in a combined Filter.
-      //    Use a >10 MB `bigFact` so `dppDim` (6.4 MB) stays the broadcast build side after
-      //    ColumnPruning; asserting `left` IS pushed proves the rule fired on the join.
-      val bigFact = statsPlan(1000000, 16, fk -> Some(colStat(1000)))
-      val ob = attr("ob")
-      val otherBuild = statsPlan(5, 8, ob -> None)
+  test("DPP protection: combined filters, BroadcastValueProjection, AQE NAAJ, and distinct") {
+    val (fk, dk, dg, rk, qk, ob) =
+      (attr("fk"), attr("dk"), attr("dg"), attr("rk"), attr("qk"), attr("ob"))
+    val bigFact = statsPlan(1000000, 16, fk -> Some(colStat(1000)))
+    val dppDim = StatsTestPlan(
+      Seq(dk, dg), rowCount = 400000,
+      attributeStats = AttributeMap(Seq(dk -> colStat(1000), dg -> colStat(10))),
+      size = Some(6400000))
+    val qRel = statsPlan(rowCount, 16, qk -> Some(colStat(10)))
+    val otherBuild = statsPlan(5, 8, ob -> None)
+
+    withPushConf(ratio = 0.5, broadcastThreshold = 10L * 1024 * 1024) {
+      // 1. DPP build side carrying its own DPP conjunct in a combined Filter.
       val dppOnDim = DynamicPruningSubquery(
         dg, otherBuild, Seq(ob), Seq(0), onlyInBroadcast = true)()
       val combinedDim = Filter(And(dg === 1, dppOnDim), dppDim)
@@ -1042,7 +1019,7 @@ class PushPartialAggregationThroughJoinSuite
       assert(joinCombined.left.isInstanceOf[PartialAggregate])
       assert(!joinCombined.right.exists(_.isInstanceOf[PartialAggregate]))
 
-      // 5. BroadcastValueProjection sourcePlan is protected just like buildQuery.
+      // 2. BroadcastValueProjection sourcePlan is protected just like buildQuery.
       val proj = BroadcastValueProjection(dppDim, Seq(dk), dk)
       val dppProj = DynamicPruningSubquery(
         fk, otherBuild, Seq(ob), Seq(0), onlyInBroadcast = true)(Some(proj))
@@ -1052,7 +1029,7 @@ class PushPartialAggregationThroughJoinSuite
       assert(joinProj.left.isInstanceOf[PartialAggregate])
       assert(!joinProj.right.exists(_.isInstanceOf[PartialAggregate]))
 
-      // 6. Under AQE, a single-column null-aware anti join's build side is not DPP-reusable,
+      // 3. Under AQE, a single-column null-aware anti join's build side is not DPP-reusable,
       //    so it is left unprotected under AQE=true (while protected under AQE=false).
       val naaLeft = statsPlan(rowCount, 16, rk -> Some(colStat(10)))
       val naaBuild = naaLeft.join(qRel, Inner, Some(rk === qk)).select(rk).groupBy(rk)(rk)
@@ -1067,7 +1044,7 @@ class PushPartialAggregationThroughJoinSuite
         assert(partialAggs(Optimize.execute(qOnlyNaa)).isEmpty)
       }
 
-      // 7. DPP-protected broadcast build side stays undeduplicated under group-only and
+      // 4. DPP-protected broadcast build side stays undeduplicated under group-only and
       //    all-DISTINCT aggregates (`tryPushDistinct`), while the probe side still deduplicates.
       val dppDist = DynamicPruningSubquery(fk, dppDim, Seq(dk), Seq(0), onlyInBroadcast = true)()
       val qDppGroupOnly = bigFact.where(dppDist).join(dppDim, Inner, Some(fk === dk))
@@ -1118,15 +1095,23 @@ class PushPartialAggregationThroughJoinSuite
         .groupBy($"p")(CollectList($"c").toAggregateExpression().as("cl")).analyze
       assert(partialAggs(Optimize.execute(qCollect)).isEmpty)
 
-      // 5. Right-side non-hash-aggregatable buffer (`MIN(string)`) keeps right side unwrapped.
+      // 5. Right-side non-hash-aggregatable buffer (`MIN(string)`) keeps right side unwrapped,
+      //    while `MIN(int)` over the exact same join shape pushes the right side (control).
       val rx = attr("rx")
       val rs = AttributeReference("rs", StringType)()
+      val ri = attr("ri")
       val strRight = statsPlan(rowCount, 16, rx -> Some(colStat(10)), rs -> None)
+      val intRight = statsPlan(rowCount, 16, rx -> Some(colStat(10)), ri -> None)
       val qRightMinStr = testRelationUnique
         .join(strRight, Inner, Some(uniqueAttrP === rx))
         .groupBy(uniqueAttrP)(min(rs).as("ms")).analyze
       val rightMinJoin = Optimize.execute(qRightMinStr).collectFirst { case j: Join => j }.get
       assert(!rightMinJoin.right.isInstanceOf[PartialAggregate])
+      val qRightMinInt = testRelationUnique
+        .join(intRight, Inner, Some(uniqueAttrP === rx))
+        .groupBy(uniqueAttrP)(min(ri).as("mi")).analyze
+      val rightMinIntJoin = Optimize.execute(qRightMinInt).collectFirst { case j: Join => j }.get
+      assert(rightMinIntJoin.right.isInstanceOf[PartialAggregate])
 
       // 6. Zero-reference aggregate with non-mutable buffer (`MIN('abc')`) leaves no push.
       val qZeroRefStr = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
@@ -1385,9 +1370,7 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("Nested DPP pushdown, compressed dedup, and group-only fallthrough") {
-    // 1. DPP filter pushed below a Project on a broadcast build side (`Project(Filter(dpp1))`)
-    //    while `dpp2.buildQuery` froze `Filter(dpp1, Project(...))` (or without `dpp1`).
+  test("DPP filter pushed below Project preserves broadcast build-side protection") {
     val (fk, dk, dg, flag, d2k) = (attr("fk"), attr("dk"), attr("dg"), attr("flag"), attr("d2k"))
     val bigFact = statsPlan(1000000, 16, fk -> Some(colStat(10)))
     val dim1 = StatsTestPlan(
@@ -1423,10 +1406,11 @@ class PushPartialAggregationThroughJoinSuite
         assert(j.right.isInstanceOf[PartialAggregate])
       }
     }
+  }
 
-    // 2. Compressed small build side of non-equi inner join keeps `sizeInBytes <= threshold`
-    //    after `tryPushDistinct` deduplication (no demotion to CartesianProduct).
-    val (rx, ry) = (attr("rx"), attr("ry"))
+  test("Compressed non-equi dedup stats and group-only float/collated fallthrough") {
+    val (fk, dk, rx, ry) = (attr("fk"), attr("dk"), attr("rx"), attr("ry"))
+    val bigFact = statsPlan(1000000, 16, fk -> Some(colStat(10)))
     val rz = AttributeReference("rz", LongType)()
     val compressedSmall = StatsTestPlan(
       Seq(rx, ry, rz), rowCount = 500000,
@@ -1443,9 +1427,9 @@ class PushPartialAggregationThroughJoinSuite
       assert(j.right.stats.sizeInBytes <= 10L * 1024 * 1024)
     }
 
-    // 3. Group-only inner equi-join with floating-point/non-binary-collation keys:
-    //    `tryPushDistinct` returns None because `tryPartialDeduplicate` skips float/collated
-    //    outputs, falling through to `tryPushAggThroughJoin`.
+    // Group-only inner equi-join with floating-point/non-binary-collation keys:
+    // `tryPushDistinct` returns None because `tryPartialDeduplicate` skips float/collated
+    // outputs, falling through to `tryPushAggThroughJoin`.
     withPushConf(ratio = 1.0) {
       val dblL = AttributeReference("dbl_l", DoubleType)()
       val colR = AttributeReference("col_r", StringType("UTF8_LCASE"))()

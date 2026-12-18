@@ -253,6 +253,20 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         _.eval(InternalRow(0L, 0L, true, 0L, Long.MinValue, false, 2L)))
       assert(ovfScaleNeg(1) === null && ovfScaleNeg(2) === false)
 
+      // 3. Signed high-word boundaries:
+      //    - scale128: hiBuf = -2, loBuf = -1 (V = -2^64 - 1), m = 2^62 + 1 must not underflow
+      //      `hiBuf * m` and must cancel with +(2^64 + 1) * (2^62 + 1) back to 0L.
+      //    - add128: (hi1 = Long.MinValue, lo1 = 1) + (hi2 = -1, lo2 = -1) -> -2^127.
+      val boundaryM = (1L << 62) + 1L
+      val afterNeg = updateBound.map(_.eval(InternalRow(0L, 0L, true, -1L, -2L, false, boundaryM)))
+      assert(afterNeg === Seq(-boundaryM, -boundaryM - 1L, false))
+      val afterCancelBoundary = updateBound.map(_.eval(
+        InternalRow(afterNeg(0), afterNeg(1), afterNeg(2), 1L, 1L, false, boundaryM)))
+      assert(afterCancelBoundary === Seq(0L, 0L, false))
+      assert(evalBound.eval(InternalRow.fromSeq(afterCancelBoundary)) === 0L)
+      assert(mergeBound.map(_.eval(InternalRow(1L, Long.MinValue, false, -1L, -1L, false))) ===
+        Seq(0L, Long.MinValue, false))
+
       Seq(afterCancel, ovfScalePos, ovfScaleNeg).foreach { buf =>
         if (mode == EvalMode.ANSI) {
           val err = intercept[SparkArithmeticException] {
