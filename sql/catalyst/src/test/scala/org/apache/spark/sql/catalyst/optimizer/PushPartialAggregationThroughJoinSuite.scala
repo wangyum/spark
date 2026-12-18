@@ -1461,4 +1461,55 @@ class PushPartialAggregationThroughJoinSuite
         s"expected fallthrough to push both sides of group-only equi-join: $optGroupOnly")
     }
   }
+
+  test("Duplicate output ExprId dedup, constant alias NDV, and identical-body aliases") {
+    val (fk, fv, dk, dg) = (attr("fk"), attr("fv"), attr("dk"), attr("dg"))
+    val fact = statsPlan(10000, 16, fk -> Some(colStat(100)), fv -> Some(colStat(1000)))
+    val dim = statsPlan(10000, 16, dk -> Some(colStat(100)), dg -> Some(colStat(10)))
+
+    // 1. Duplicate ExprId in `plan.output` (`Project(Seq(dk, dk), dim)`): deduped before CBO
+    //    ratio calculation so NDV is 100 (ratio 0.01 <= 0.05), not 100 * 100^0.5 = 1000 (0.10).
+    withPushConf(ratio = 0.05) {
+      val dupRight = Project(Seq(dk, dk), dim)
+      val semi = Join(fact, dupRight, LeftSemi, Some(fk === dk), JoinHint.NONE)
+      val optSemi = DeduplicateRightSideOfLeftSemiAntiJoin(semi)
+      val pa = optSemi.collectFirst { case p: PartialAggregate => p }
+      assert(pa.isDefined && pa.get.groupingExpressions.size === 1,
+        s"expected single-key PartialAggregate over duplicate ExprId output: $optSemi")
+    }
+
+    // 2. Constant alias in `Project` (`Alias(Literal("s"), "ch")`) contributes NDV = 1 rather
+    //    than returning None and forcing reduction ratio to 1.0.
+    withPushConf(ratio = 0.05) {
+      val chAlias = Alias(Literal("s"), "ch")()
+      val taggedFact = Project(Seq(fk, chAlias), fact)
+      val taggedDim = Project(Seq(dk), dim)
+      val qConst = Aggregate(
+        Seq(chAlias.toAttribute),
+        Seq(chAlias.toAttribute, Alias(count(1), "cnt")()),
+        Join(taggedFact, taggedDim, Inner, Some(fk === dk), JoinHint.NONE))
+      val optConst = PushPartialAggregationThroughJoin(qConst)
+      val jConst = optConst.collectFirst { case j: Join => j }.get
+      assert(jConst.left.isInstanceOf[PartialAggregate],
+        s"expected constant alias in Project to resolve with NDV = 1: $optConst")
+      assertValidOptimized(qConst, optConst)
+    }
+
+    // 3. Two distinct aliases with the same expression body (`UPPER(fs) AS a1, UPPER(fs) AS a2`)
+    //    in an intermediate Project above the join are both preserved by `distinctBy(_.exprId)`.
+    withPushConf(ratio = 0.5) {
+      val fs = AttributeReference("fs", StringType)()
+      val strFact = statsPlan(10000, 16, fk -> Some(colStat(100)),
+        fs -> Some(colStat(10)), fv -> Some(colStat(1000)))
+      val a1 = Alias(Upper(fs), "a1")()
+      val a2 = Alias(Upper(fs), "a2")()
+      val qDupBody = Aggregate(
+        Seq(a1.toAttribute, a2.toAttribute),
+        Seq(a1.toAttribute, a2.toAttribute, Alias(sum(fv), "s")()),
+        Project(Seq(a1, a2, fv), Join(strFact, dim, Inner, Some(fk === dk), JoinHint.NONE)))
+      val optDupBody = PushPartialAggregationThroughJoin(qDupBody)
+      assert(partialAggs(optDupBody).size === 2)
+      assertValidOptimized(qDupBody, optDupBody)
+    }
+  }
 }

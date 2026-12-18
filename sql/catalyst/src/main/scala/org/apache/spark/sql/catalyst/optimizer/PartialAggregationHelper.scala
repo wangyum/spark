@@ -90,7 +90,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     if (!conf.useHashAggregation || isAlreadyDeduplicated(plan)) {
       return None
     }
-    val output = plan.output
+    val output = plan.output.distinctBy(_.exprId)
     if (output.isEmpty) {
       return None
     }
@@ -203,16 +203,23 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       attr: Attribute,
       plan: LogicalPlan): Option[(LogicalPlan, BigInt, ColumnStat)] = plan match {
     case Project(projectList, child) =>
-      val underlying = projectList.collectFirst {
-        // A deterministic function of a single column (including the column itself) can have at
-        // most as many distinct values as the column itself (e.g. the CHAR-type read-side padding
-        // Spark inserts for a CHAR(n) column materializes it through a separate Project like this
-        // one), so resolving through it to the underlying column's stats is a safe, if
-        // conservative, upper bound.
-        case a @ Alias(e, _) if a.exprId == attr.exprId &&
-            e.deterministic && e.references.size == 1 => e.references.head
-      }.getOrElse(attr)
-      resolveOriginStats(underlying, child)
+      projectList.find(_.exprId == attr.exprId) match {
+        case Some(Alias(e, _)) if e.deterministic && e.references.isEmpty =>
+          // A reference-free deterministic expression (e.g. a literal branch tag) takes at most
+          // one distinct value.
+          Some((plan, BigInt(1), ColumnStat(distinctCount = Some(BigInt(1)))))
+        case Some(Alias(e, _)) if e.deterministic && e.references.size == 1 =>
+          // A deterministic function of a single column (including the column itself) can have at
+          // most as many distinct values as the column itself (e.g. the CHAR-type read-side padding
+          // Spark inserts for a CHAR(n) column materializes it through a separate Project like this
+          // one), so resolving through it to the underlying column's stats is a safe, if
+          // conservative, upper bound.
+          resolveOriginStats(e.references.head, child)
+        case Some(_: Alias) =>
+          None
+        case _ =>
+          resolveOriginStats(attr, child)
+      }
     case Filter(cond, child)
         if !splitConjunctivePredicates(cond).exists(p =>
           !p.isInstanceOf[IsNotNull] &&

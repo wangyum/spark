@@ -163,7 +163,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       plan: LogicalPlan,
       joinKeys: Seq[Expression],
       projectList: Seq[NamedExpression],
-      groupingExps: Seq[NamedExpression],
+      groupingExps: Seq[Attribute],
       colAggs: Seq[AggregateExpression])
 
   private case class PartialSideSpec(
@@ -210,7 +210,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     // Keep reference-free aliases (e.g. literal or scalar-subquery grouping keys) above the join
     // rather than routing them into either side's PartialAggregate.
     val (noRefProjectList, refProjectList) =
-      deduplicateNamedExpressions(joinConditionRefs ++ projectList).partition(_.references.isEmpty)
+      (joinConditionRefs ++ projectList).distinctBy(_.exprId).partition(_.references.isEmpty)
     val (leftProjectList, rightProjectList, remainingProjectList) =
       partitionBySide(refProjectList, join.left.outputSet, join.right.outputSet)
     if (remainingProjectList.nonEmpty) {
@@ -278,22 +278,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
     // Keep reference-free aliases and any unpushed side's own aliases above the join so throwing
     // projections on them (e.g. `CAST(dim.s AS INT)`) are never evaluated on unmatched rows.
-    val needsPostProject =
+    val baseProjectListOpt = Option.when(
       noRefProjectList.nonEmpty ||
         (!pushLeft && leftProjectList.exists(_.isInstanceOf[Alias])) ||
-        (!pushRight && rightProjectList.exists(_.isInstanceOf[Alias]))
-    val baseMergeChild = if (needsPostProject) {
-      val postList = deduplicateNamedExpressions(
-        (if (pushLeft) builtLeft.plan.output else leftProjectList) ++
-          (if (pushRight) builtRight.plan.output else rightProjectList) ++
-          noRefProjectList)
-      Project(postList, newJoin)
-    } else {
-      newJoin
+        (!pushRight && rightProjectList.exists(_.isInstanceOf[Alias]))) {
+      ((if (pushLeft) builtLeft.plan.output else leftProjectList) ++
+        (if (pushRight) builtRight.plan.output else rightProjectList) ++
+        noRefProjectList).distinctBy(_.exprId)
     }
 
     // Stage 4: Rewrite the outer Aggregate to merge partial buffers via MergeBuffer.
-    rewriteFinalAggregate(agg, aggExprs, leftAggs, builtLeft, builtRight, baseMergeChild)
+    rewriteFinalAggregate(
+      agg, aggExprs, leftAggs, builtLeft, builtRight, newJoin, baseProjectListOpt)
   }
 
   private def eligibleBenefitRatio(
@@ -358,10 +354,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     } else {
       val (newJoinKeys, complexJoinKeys) = pullOutJoinKeys(side)
       val spec = buildPartialSideSpec(sideAggs, needMult)
-      val groupingAttrs = deduplicateNamedExpressions(
-        newJoinKeys.collect { case a: Attribute => a } ++ side.groupingExps)
-        .map(_.asInstanceOf[Attribute])
-      val rawProjectList = deduplicateNamedExpressions(side.projectList ++ complexJoinKeys)
+      val groupingAttrs =
+        (newJoinKeys.collect { case a: Attribute => a } ++ side.groupingExps).distinctBy(_.exprId)
+      val rawProjectList = (side.projectList ++ complexJoinKeys).distinctBy(_.exprId)
       val required = AttributeSet(groupingAttrs ++ spec.partialAggExprs)
       val prunedList = rawProjectList.filter(e => required.contains(e.toAttribute))
       val partialChild = collapseTopProject(prunedList, side.plan)
@@ -435,30 +430,19 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       leftAggs: Seq[AggregateExpression],
       builtLeft: BuiltSide,
       builtRight: BuiltSide,
-      baseMergeChild: LogicalPlan): Aggregate = {
+      newJoin: Join,
+      baseProjectListOpt: Option[Seq[NamedExpression]]): Aggregate = {
     val leftAggKeySet = leftAggs.map(_.canonicalized).toSet
     val leftMultAttr = builtLeft.spec.flatMap(_.multAttr)
     val rightMultAttr = builtRight.spec.flatMap(_.multAttr)
-    val countEvalContext = NumericEvalContext.fromSQLConf(conf)
+    val failOnCountOverflow = conf.ansiEnabled
 
     // Materialize every unpushed, multiplicity-scaled aggregate's non-leaf child (e.g. ScalaUDF or
-    // ScalarSubquery) once in `mergeChild` in deterministic order so `singleRowBufferExprs` never
-    // duplicates it across buffer slots; precompute `rewrittenByKey` in a single pass so the tree
-    // transform below is a pure lookup.
+    // ScalarSubquery) once in `mergeChild` in deterministic order so `MergeBuffer.fromSingleRow`
+    // never duplicates it across buffer slots; precompute `rewrittenByKey` in a single pass so the
+    // tree transform below is a pure lookup.
     val extraPostAliases = mutable.LinkedHashMap.empty[Expression, Alias]
     val rewrittenByKey = mutable.HashMap.empty[Expression, AggregateExpression]
-
-    def wrapMergeBuffer(
-        ae: AggregateExpression,
-        targetFn: DeclarativeAggregate,
-        bufferExprs: Seq[Expression],
-        multOpt: Option[Attribute]): AggregateExpression = {
-      val templateFn = MergeBuffer.toTemplateFunction(targetFn)
-      val mergeFn = CurrentOrigin.withOrigin(targetFn.origin) {
-        MergeBuffer(templateFn, bufferExprs, multOpt, countEvalContext)
-      }
-      ae.copy(aggregateFunction = mergeFn, mode = Complete)
-    }
 
     def rewriteAggExpr(ae: AggregateExpression): AggregateExpression = {
       val key = ae.canonicalized
@@ -474,7 +458,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         case Some(spec) =>
           val (targetFn, bufAttrs) = spec.entryByKey(key)
           val multOpt = if (needsMultiplicity(ae)) otherMultAttr else None
-          wrapMergeBuffer(ae, targetFn, bufAttrs, multOpt)
+          val mergeFn = MergeBuffer.fromPartialBuffers(
+            targetFn, bufAttrs, multOpt, failOnCountOverflow)
+          ae.copy(aggregateFunction = mergeFn, mode = Complete)
 
         // 2. Owning side was NOT pushed and aggregate is idempotent (Min/Max/First/Last):
         //    unchanged for any multiplicity m >= 1.
@@ -484,29 +470,20 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         // 3. Owning side was NOT pushed and aggregate is non-idempotent: scale each unpushed row
         //    by the opposite side's multiplicity `m`.
         case None =>
-          val m = otherMultAttr.get
-          ae.aggregateFunction match {
-            case Count(exprs) =>
-              val singleCount = exprs.filter(_.nullable).map(IsNull).reduceOption(Or)
-                .map(If(_, Literal(0L), m)).getOrElse(m)
-              val mergeFn = CurrentOrigin.withOrigin(ae.aggregateFunction.origin) {
-                MergeBuffer(
-                  Count(Literal(1)), Seq(singleCount), countEvalContext = countEvalContext)
-              }
-              ae.copy(aggregateFunction = mergeFn, mode = Complete)
-            case fn =>
-              val liftedFn = fn.children match {
-                case Seq(child)
-                    if !child.isInstanceOf[Attribute] && !child.isInstanceOf[Literal] =>
-                  val alias = extraPostAliases.getOrElseUpdate(
-                    child.canonicalized, Alias(child, "_single_row_input")())
-                  fn.withNewChildren(Seq(alias.toAttribute)).asInstanceOf[AggregateFunction]
-                case _ => fn
-              }
-              val targetFn = toTargetFunction(liftedFn)
-              val singleBuf = MergeBuffer.singleRowBufferExprs(targetFn)
-              wrapMergeBuffer(ae, targetFn, singleBuf, Some(m))
+          val liftedFn = ae.aggregateFunction match {
+            case c: Count => c
+            case fn => fn.children match {
+              case Seq(child)
+                  if !child.isInstanceOf[Attribute] && !child.isInstanceOf[Literal] =>
+                val alias = extraPostAliases.getOrElseUpdate(
+                  child.canonicalized, Alias(child, "_single_row_input")())
+                fn.withNewChildren(Seq(alias.toAttribute)).asInstanceOf[AggregateFunction]
+              case _ => fn
+            }
           }
+          val mergeFn = MergeBuffer.fromSingleRow(
+            toTargetFunction(liftedFn), otherMultAttr.get, failOnCountOverflow)
+          ae.copy(aggregateFunction = mergeFn, mode = Complete)
       }
     }
 
@@ -519,20 +496,24 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       }.asInstanceOf[NamedExpression]
     }
     val aggRefs = AttributeSet(agg.groupingExpressions ++ newAggExprs)
-    // Prune and collapse only the Project(s) directly above `newJoin`, never running whole-plan
+    // Prune and build only the Project(s) directly above `newJoin`, never running whole-plan
     // `ColumnPruning` into `newJoin`'s children: rewriting a `COUNT` over an unpushed side can
     // drop references to non-nullable arguments, and pruning that side would change its canonical
     // form relative to a frozen DPP build plan.
-    val mergeChild = if (extraPostAliases.nonEmpty) {
-      val upper = baseMergeChild.output.filter(aggRefs.contains) ++ extraPostAliases.values.toSeq
-      collapseTopProject(upper, baseMergeChild)
-    } else {
-      baseMergeChild match {
-        case Project(pList, child) =>
-          collapseTopProject(pList.filter(e => aggRefs.contains(e.toAttribute)), child)
-        case other =>
-          collapseTopProject(other.output.filter(aggRefs.contains), other)
-      }
+    val mergeChild = baseProjectListOpt match {
+      case Some(baseList) =>
+        val lowerNeeded = aggRefs ++ AttributeSet(extraPostAliases.values)
+        val prunedBase = baseList.filter(e => lowerNeeded.contains(e.toAttribute))
+        if (extraPostAliases.isEmpty) {
+          if (prunedBase == newJoin.output) newJoin else Project(prunedBase, newJoin)
+        } else {
+          val upper = prunedBase.map(_.toAttribute).filter(aggRefs.contains) ++
+            extraPostAliases.values
+          collapseTopProject(upper, Project(prunedBase, newJoin))
+        }
+      case None =>
+        val upper = newJoin.output.filter(aggRefs.contains) ++ extraPostAliases.values
+        if (upper == newJoin.output) newJoin else Project(upper, newJoin)
     }
     agg.copy(aggregateExpressions = newAggExprs, child = mergeChild)
   }
@@ -600,11 +581,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val (leftExprs, rest) = expressions.partition(_.references.subsetOf(leftOutput))
     val (rightExprs, remaining) = rest.partition(_.references.subsetOf(rightOutput))
     (leftExprs, rightExprs, remaining)
-  }
-
-  private def deduplicateNamedExpressions(
-      expressions: Seq[NamedExpression]): Seq[NamedExpression] = {
-    ExpressionSet(expressions).toSeq.map(_.asInstanceOf[NamedExpression])
   }
 
   private def isPushableAggExpr(ae: AggregateExpression): Boolean = ae match {
