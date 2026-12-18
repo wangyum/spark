@@ -1631,14 +1631,20 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
-  test("Group-only equi-join with DoubleType preserves -0.0/0.0 via pushdown fallthrough") {
-    withTempView("flt_l", "flt_r") {
-      Seq((1, -0.0D), (1, 0.0D), (1, -0.0D)).toDF("k", "d")
+  test("Group-only equi-join pushes mixed Double/Int, complex keys, and preserves -0.0/0.0") {
+    withTempView("flt_l", "flt_r", "int_r") {
+      Seq((1, -0.0D, "a"), (1, 0.0D, "A"), (1, -0.0D, "a")).toDF("k", "d", "s")
         .repartition(2).createOrReplaceTempView("flt_l")
       Seq((1, -0.0D), (1, 0.0D)).toDF("k", "d")
         .repartition(2).createOrReplaceTempView("flt_r")
+      Seq((1, 10, "A"), (1, 10, "A")).toDF("k", "g", "s")
+        .repartition(2).createOrReplaceTempView("int_r")
       val directFltQ = "SELECT DISTINCT l.d, r.d FROM flt_l l JOIN flt_r r ON l.k = r.k"
       val directFltBase = runBaseline(directFltQ)
+      val mixedFltIntQ = "SELECT DISTINCT l.d, r.g FROM flt_l l JOIN int_r r ON l.k = r.k"
+      val mixedFltIntBase = runBaseline(mixedFltIntQ)
+      val complexKeyQ = "SELECT DISTINCT l.k, r.g FROM flt_l l JOIN int_r r ON UPPER(l.s) = r.s"
+      val complexKeyBase = runBaseline(complexKeyQ)
       val castFltQ =
         "SELECT DISTINCT CAST(l.d AS STRING), r.d FROM flt_l l JOIN flt_r r ON l.k = r.k"
       val castFltBase = runBaseline(castFltQ)
@@ -1646,6 +1652,14 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         val directFltDf = sql(directFltQ)
         assert(countPartialAggregates(directFltDf.queryExecution.optimizedPlan) === 2)
         checkAnswer(directFltDf, directFltBase)
+
+        val mixedFltIntDf = sql(mixedFltIntQ)
+        assert(countPartialAggregates(mixedFltIntDf.queryExecution.optimizedPlan) === 2)
+        checkAnswer(mixedFltIntDf, mixedFltIntBase)
+
+        val complexKeyDf = sql(complexKeyQ)
+        assert(countPartialAggregates(complexKeyDf.queryExecution.optimizedPlan) === 2)
+        checkAnswer(complexKeyDf, complexKeyBase)
 
         val castFltDf = sql(castFltQ)
         assert(countPartialAggregates(castFltDf.queryExecution.optimizedPlan) === 1)

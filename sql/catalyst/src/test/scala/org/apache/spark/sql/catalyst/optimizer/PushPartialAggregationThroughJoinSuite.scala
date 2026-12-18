@@ -684,11 +684,24 @@ class PushPartialAggregationThroughJoinSuite
     val dim = statsPlan(400000, 16, dk -> Some(colStat(1000)), dv -> None)
 
     withPushConf(broadcastThreshold = 10L * 1024 * 1024) {
+      // 1. Dual-sided candidate: pushing DeferredIntegralSum + count widens dim from 6.4 MB to
+      //    14.8 MB (> 10 MB), which would demote BroadcastHashJoin; fall back to pushing only
+      //    the probe side (fact) so BHJ survives while still shrinking fact 100M -> 1000 rows.
       val q = fact.join(dim, Inner, Some(fk === dk))
         .groupBy(fk)(sum(fv).as("sf"), sum(dv).as("sd")).analyze
-      // Pushing DeferredIntegralSum + count widens dim from 6.4 MB to 14.8 MB (> 10 MB),
-      // which would demote BroadcastHashJoin to SortMergeJoin; pushdown must be skipped.
-      assert(partialAggs(Optimize.execute(q)).isEmpty)
+      val opt = Optimize.execute(q)
+      val j = opt.collectFirst { case join: Join => join }.get
+      assert(j.left.isInstanceOf[PartialAggregate])
+      assert(!j.right.isInstanceOf[PartialAggregate])
+      assert(j.right.stats.sizeInBytes <= 10L * 1024 * 1024)
+      assertValidOptimized(q, opt)
+
+      // 2. Single-sided build-only candidate (probe side already high-NDV / unpushable): pushing
+      //    dim widens it past the broadcast threshold with no probe-side fallback, so skip.
+      val unpushableFact = statsPlan(100000000, 16, fk -> Some(colStat(100000000)), fv -> None)
+      val qBuildOnly = unpushableFact.join(dim, Inner, Some(fk === dk))
+        .groupBy(fk)(sum(fv).as("sf"), sum(dv).as("sd")).analyze
+      assert(partialAggs(Optimize.execute(qBuildOnly)).isEmpty)
     }
   }
 
@@ -1409,22 +1422,48 @@ class PushPartialAggregationThroughJoinSuite
       assert(j.right.stats.sizeInBytes <= 10L * 1024 * 1024)
     }
 
-    // Group-only inner equi-join with floating-point/non-binary-collation keys:
-    // `tryPushDistinct` returns None because `tryPartialDeduplicate` skips float/collated
-    // outputs, falling through to `tryPushAggThroughJoin`.
+    // Group-only inner equi-joins go through `tryPushAggThroughJoin` first:
+    //  1. Mixed float/collated + exact-Int sides push BOTH sides (previously `tryPushDistinct`
+    //     short-circuited after pushing only the Int side and missed the float/collated side).
+    //  2. Complex equi-join keys (`UPPER(fs) = ds`) pull out `_pullout_left = UPPER(fs)` so the
+    //     side deduplicates on the join key expression rather than the raw column.
     withPushConf(ratio = 1.0) {
       val dblL = AttributeReference("dbl_l", DoubleType)()
+      val intR = AttributeReference("int_r", IntegerType)()
       val colR = AttributeReference("col_r", StringType("UTF8_LCASE"))()
-      val fltRel = LocalRelation(fk, dblL)
-      val colRel = LocalRelation(dk, colR)
-      val groupOnly = Aggregate(
+      val mixedGroupOnly = Aggregate(
+        Seq(dblL, intR), Seq(dblL, intR),
+        LocalRelation(fk, dblL).join(LocalRelation(dk, intR), Inner, Some(fk === dk)))
+      val jMixed = PushPartialAggregationThroughJoin(mixedGroupOnly)
+        .collectFirst { case j: Join => j }.get
+      assert(jMixed.left.isInstanceOf[PartialAggregate] &&
+        jMixed.right.isInstanceOf[PartialAggregate],
+        s"expected both sides pushed on mixed Double/Int group-only equi-join: $jMixed")
+
+      val bothNonExact = Aggregate(
         Seq(dblL, colR), Seq(dblL, colR),
-        fltRel.join(colRel, Inner, Some(fk === dk)))
-      val optGroupOnly = PushPartialAggregationThroughJoin(groupOnly)
-      val jGroupOnly = optGroupOnly.collectFirst { case j: Join => j }.get
-      assert(jGroupOnly.left.isInstanceOf[PartialAggregate] &&
-        jGroupOnly.right.isInstanceOf[PartialAggregate],
-        s"expected fallthrough to push both sides of group-only equi-join: $optGroupOnly")
+        LocalRelation(fk, dblL).join(LocalRelation(dk, colR), Inner, Some(fk === dk)))
+      val jBoth = PushPartialAggregationThroughJoin(bothNonExact)
+        .collectFirst { case j: Join => j }.get
+      assert(jBoth.left.isInstanceOf[PartialAggregate] &&
+        jBoth.right.isInstanceOf[PartialAggregate])
+
+      val fs = AttributeReference("fs", StringType)()
+      val ds = AttributeReference("ds", StringType)()
+      val complexKeyDistinct = Aggregate(
+        Seq(fk, dk), Seq(fk, dk),
+        LocalRelation(fk, fs).join(LocalRelation(dk, ds), Inner, Some(Upper(fs) === ds)))
+      val jComplex = PushPartialAggregationThroughJoin(complexKeyDistinct)
+        .collectFirst { case j: Join => j }.get
+      assert(jComplex.left.isInstanceOf[PartialAggregate] &&
+        jComplex.right.isInstanceOf[PartialAggregate])
+      assert(jComplex.left.asInstanceOf[PartialAggregate].child.exists {
+        case Project(projList, _) => projList.exists {
+          case Alias(Upper(_), name) => name == "_pullout_left"
+          case _ => false
+        }
+        case _ => false
+      })
     }
   }
 

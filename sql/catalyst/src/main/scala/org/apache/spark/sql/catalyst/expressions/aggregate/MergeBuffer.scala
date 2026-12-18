@@ -102,64 +102,59 @@ case class MergeBuffer(
     })
   }
 
-  override lazy val updateExpressions: Seq[Expression] = multiplicity match {
-    case None =>
+  override lazy val updateExpressions: Seq[Expression] = (multiplicity, aggFunc) match {
+    case (multOpt, s: Sum) if s.dataType.isInstanceOf[DecimalType] =>
+      // Avoid double evaluation of `sumBuf` / `scaleDecimal` in `Sum.mergeExpressions` (which
+      // references `sum.right` in both its null check and `add`). `DecimalAddNoOverflowCheck`
+      // propagates nulls, so passing the right-hand sum (0 when empty, null on overflow) once
+      // preserves the `(sum, isEmpty)` overflow-latching invariant.
+      val dt = s.dataType.asInstanceOf[DecimalType]
+      val Seq(leftSum, leftIsEmpty) = aggBufferAttributes
+      val Seq(sumBuf, isEmptyBuf) = bufferExprs
+      val rhs = multOpt.map { m =>
+        If(isEmptyBuf, Literal.default(dt), MergeBuffer.scaleDecimal(sumBuf, m, dt))
+      }.getOrElse(sumBuf)
+      Seq(DecimalAddNoOverflowCheck(leftSum, rhs, dt), And(leftIsEmpty, isEmptyBuf))
+    case (None, _) =>
       bindBuffers(bufferExprs)
-    case Some(m) =>
-      aggFunc match {
-        case s: Sum if s.dataType.isInstanceOf[DecimalType] =>
-          // Avoid double evaluation of `scaleDecimal` that occurs when substituting into
-          // `Sum.mergeExpressions` (which references `sum.right` both in its null check and in
-          // `add`). `DecimalAddNoOverflowCheck` propagates nulls, so passing `scaledSum` (0 when
-          // empty, null on overflow) once preserves the `(sum, isEmpty)` overflow-latching
-          // invariant while evaluating `scaleDecimal` at most once per row.
-          val dt = s.dataType.asInstanceOf[DecimalType]
-          val Seq(leftSum, leftIsEmpty) = aggBufferAttributes
-          val Seq(sumBuf, isEmptyBuf) = bufferExprs
-          val scaledSum =
-            If(isEmptyBuf, Literal.default(dt), MergeBuffer.scaleDecimal(sumBuf, m, dt))
-          Seq(
-            DecimalAddNoOverflowCheck(leftSum, scaledSum, dt),
-            And(leftIsEmpty, isEmptyBuf))
-        case _: Count =>
-          val scaled = CurrentOrigin.withOrigin(aggFunc.origin) {
-            Multiply(bufferExprs.head, m)
-          }
-          bindBuffers(Seq(scaled))
-        case _: DeferredIntegralSum =>
-          val Seq(loBuf, hiBuf, isEmptyBuf) = bufferExprs
-          bindBuffers(DeferredIntegralSum.scale128(loBuf, hiBuf, isEmptyBuf, m))
-        case s: Sum =>
-          val scaled = s.dataType match {
-            case LongType if s.evalContext.evalMode == EvalMode.LEGACY =>
-              Multiply(bufferExprs.head, m, MergeBuffer.legacyEvalContext)
-            case DoubleType =>
-              Multiply(bufferExprs.head, Cast(m, DoubleType), MergeBuffer.legacyEvalContext)
-            case other =>
-              throw SparkException.internalError(
-                s"Unsupported Sum($other, ${s.evalContext.evalMode}) in MergeBuffer")
-          }
-          bindBuffers(Seq(scaled))
-        case a: Average =>
-          val Seq(sumBuf, countBuf) = bufferExprs
-          val scaledSum = a.sumDataType match {
-            case dt: DecimalType => MergeBuffer.scaleDecimal(sumBuf, m, dt)
-            case DoubleType =>
-              Multiply(sumBuf, Cast(m, DoubleType), MergeBuffer.legacyEvalContext)
-            case other =>
-              throw SparkException.internalError(s"Unsupported Average($other) in MergeBuffer")
-          }
-          // Match Average.mergeExpressions: count always uses session ANSI/LEGACY mode (never TRY),
-          // because DecimalDivideWithOverflowCheck requires a non-null count denominator.
-          val scaledCount = CurrentOrigin.withOrigin(a.origin) {
-            Multiply(countBuf, m)
-          }
-          scaledCount.copyTagsFrom(a)
-          bindBuffers(Seq(scaledSum, scaledCount))
+    case (Some(m), _: Count) =>
+      val scaled = CurrentOrigin.withOrigin(aggFunc.origin) {
+        Multiply(bufferExprs.head, m)
+      }
+      scaled.copyTagsFrom(aggFunc)
+      bindBuffers(Seq(scaled))
+    case (Some(m), _: DeferredIntegralSum) =>
+      val Seq(loBuf, hiBuf, isEmptyBuf) = bufferExprs
+      bindBuffers(DeferredIntegralSum.scale128(loBuf, hiBuf, isEmptyBuf, m))
+    case (Some(m), s: Sum) =>
+      val scaled = s.dataType match {
+        case LongType if s.evalContext.evalMode == EvalMode.LEGACY =>
+          Multiply(bufferExprs.head, m, MergeBuffer.legacyEvalContext)
+        case DoubleType =>
+          MergeBuffer.scaleDouble(bufferExprs.head, m)
         case other =>
           throw SparkException.internalError(
-            s"Unsupported aggregate function $other in MergeBuffer")
+            s"Unsupported Sum($other, ${s.evalContext.evalMode}) in MergeBuffer")
       }
+      bindBuffers(Seq(scaled))
+    case (Some(m), a: Average) =>
+      val Seq(sumBuf, countBuf) = bufferExprs
+      val scaledSum = a.sumDataType match {
+        case dt: DecimalType => MergeBuffer.scaleDecimal(sumBuf, m, dt)
+        case DoubleType => MergeBuffer.scaleDouble(sumBuf, m)
+        case other =>
+          throw SparkException.internalError(s"Unsupported Average($other) in MergeBuffer")
+      }
+      // Match Average.mergeExpressions: count always uses session ANSI/LEGACY mode (never TRY),
+      // because DecimalDivideWithOverflowCheck requires a non-null count denominator.
+      val scaledCount = CurrentOrigin.withOrigin(a.origin) {
+        Multiply(countBuf, m)
+      }
+      scaledCount.copyTagsFrom(a)
+      bindBuffers(Seq(scaledSum, scaledCount))
+    case (Some(_), other) =>
+      throw SparkException.internalError(
+        s"Unsupported aggregate function $other in MergeBuffer")
   }
 
   override lazy val mergeExpressions: Seq[Expression] = bindBuffers(inputAggBufferAttributes)
@@ -215,21 +210,18 @@ object MergeBuffer {
 
   /**
    * Builds a [[MergeBuffer]] for a non-idempotent aggregate whose owning side was NOT pushed,
-   * scaling each incoming single row by the opposite pushed side's `multiplicity`.
+   * pre-scaling each incoming single row by the opposite pushed side's `multiplicity` directly
+   * into buffer expressions (passing `multiplicity = None` to avoid redundant `If` wrappers,
+   * 128-bit `scale128`, or scaling NULL inputs).
    */
   def fromSingleRow(
       targetFn: DeclarativeAggregate,
       multiplicity: Expression): MergeBuffer = {
     CurrentOrigin.withOrigin(targetFn.origin) {
-      val templateFn = toTemplateFunction(targetFn)
-      targetFn match {
-        case Count(exprs) =>
-          val singleCount = exprs.filter(_.nullable).map(IsNull).reduceOption(Or)
-            .map(If(_, Literal(0L), multiplicity)).getOrElse(multiplicity)
-          MergeBuffer(templateFn, Seq(singleCount), None)
-        case other =>
-          MergeBuffer(templateFn, singleRowBufferExprs(other), Some(multiplicity))
-      }
+      MergeBuffer(
+        toTemplateFunction(targetFn),
+        scaledSingleRowBuffers(targetFn, multiplicity),
+        None)
     }
   }
 
@@ -246,44 +238,67 @@ object MergeBuffer {
     templateFn
   }
 
-  private def singleRowBufferExprs(fn: DeclarativeAggregate): Seq[Expression] = fn match {
+  private def scaledSingleRowBuffers(
+      fn: DeclarativeAggregate,
+      m: Expression): Seq[Expression] = fn match {
+    case Count(exprs) =>
+      val singleCount = exprs.filter(_.nullable).map(IsNull).reduceOption(Or)
+        .map(If(_, Literal(0L), m)).getOrElse(m)
+      Seq(singleCount)
     case DeferredIntegralSum(child, _) =>
+      // Any signed 64-bit Long `v` times positive 64-bit `m >= 1` lies strictly in
+      // [-2^126 + 2^63, 2^126 - 2^64 + 1] subset of [-2^127, 2^127 - 1], so it never overflows
+      // 128-bit and `(v * m, Math.multiplyHigh(v, m))` is exact without 128-bit `scale128`.
+      val v = castIfNeeded(if (child.nullable) KnownNotNull(child) else child, LongType)
+      val prodLo = Multiply(v, m, legacyEvalContext)
+      val prodHi = DeferredIntegralSum.signedMultiplyHigh(v, m)
       if (child.nullable) {
-        val v = castIfNeeded(KnownNotNull(child), LongType)
         Seq(
-          If(IsNull(child), Literal(0L), v),
-          If(IsNull(child), Literal(0L), ShiftRight(v, Literal(63))),
+          If(IsNull(child), Literal(0L), prodLo),
+          If(IsNull(child), Literal(0L), prodHi),
           IsNull(child))
       } else {
-        val v = castIfNeeded(child, LongType)
-        Seq(v, ShiftRight(v, Literal(63)), Literal(false))
+        Seq(prodLo, prodHi, Literal(false))
       }
-    case s @ Sum(child, _) =>
-      val dt = s.dataType
-      if (s.shouldTrackIsEmpty) {
+    case s @ Sum(child, _) => s.dataType match {
+      case dt: DecimalType =>
+        val v = castIfNeeded(if (child.nullable) KnownNotNull(child) else child, dt)
+        val scaled = scaleDecimal(v, m, dt)
         if (child.nullable) {
-          Seq(
-            If(IsNull(child), Literal.default(dt), castIfNeeded(KnownNotNull(child), dt)),
-            IsNull(child))
+          Seq(If(IsNull(child), Literal.default(dt), scaled), IsNull(child))
         } else {
-          Seq(castIfNeeded(child, dt), Literal(false))
+          Seq(scaled, Literal(false))
         }
-      } else {
-        Seq(castIfNeeded(child, dt))
-      }
+      case LongType if s.evalContext.evalMode == EvalMode.LEGACY =>
+        Seq(Multiply(castIfNeeded(child, LongType), m, legacyEvalContext))
+      case DoubleType =>
+        Seq(scaleDouble(castIfNeeded(child, DoubleType), m))
+      case other =>
+        throw SparkException.internalError(
+          s"Unsupported Sum($other, ${s.evalContext.evalMode}) in MergeBuffer.fromSingleRow")
+    }
     case a @ Average(child, _) =>
       val dt = a.sumDataType
+      val v = castIfNeeded(if (child.nullable) KnownNotNull(child) else child, dt)
+      val scaled = dt match {
+        case dec: DecimalType => scaleDecimal(v, m, dec)
+        case DoubleType => scaleDouble(v, m)
+        case other =>
+          throw SparkException.internalError(
+            s"Unsupported Average($other) in MergeBuffer.fromSingleRow")
+      }
       if (child.nullable) {
-        Seq(
-          If(IsNull(child), Literal.default(dt), castIfNeeded(KnownNotNull(child), dt)),
-          If(IsNull(child), Literal(0L), Literal(1L)))
+        Seq(If(IsNull(child), Literal.default(dt), scaled), If(IsNull(child), Literal(0L), m))
       } else {
-        Seq(castIfNeeded(child, dt), Literal(1L))
+        Seq(scaled, m)
       }
     case other =>
       throw SparkException.internalError(
         s"Unsupported aggregate function $other in MergeBuffer.fromSingleRow")
   }
+
+  private def scaleDouble(value: Expression, m: Expression): Expression =
+    Multiply(value, Cast(m, DoubleType), legacyEvalContext)
 
   private def supportsMultiplicity(aggFunc: DeclarativeAggregate): Boolean = aggFunc match {
     case _: Count | _: DeferredIntegralSum => true

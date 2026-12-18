@@ -76,8 +76,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       case agg @ Aggregate(groupingExps, aggExps, JoinWithOptionalProject(projectListOpt, j), _)
           if isEligibleForPush(agg, groupingExps, aggExps, projectListOpt, j) =>
         val aggExprs = collectAggregates(agg)
-        tryPushDistinct(agg, aggExprs, j, projectListOpt, dppProtected)
-          .orElse(tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt, dppProtected))
+        // Prefer inner equi-join pushdown first: on group-only inner equi-joins it handles
+        // mixed float/collated + exact sides and complex equi-join keys (e.g. `UPPER(f.s) = d.s`)
+        // that `tryPushDistinct` either skips on one side or deduplicates on raw columns. Fall
+        // back to `tryPushDistinct` for outer/cross/non-equi joins, all-DISTINCT aggregates,
+        // cross-side grouping expressions, or group-only inner equi-joins that cannot push above.
+        tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt, dppProtected)
+          .orElse(tryPushDistinct(agg, aggExprs, j, projectListOpt, dppProtected))
           .getOrElse(agg)
     }
   }
@@ -118,7 +123,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   // ===============================================================================================
-  // Strategy 1: Distinct-only partial deduplication below joins
+  // Strategy 2 (fallback): Distinct-only partial deduplication below joins
   // ===============================================================================================
 
   private def tryPushDistinct(
@@ -150,12 +155,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     } else {
       val newJoin =
         join.copy(left = newLeft.getOrElse(join.left), right = newRight.getOrElse(join.right))
-      if (preservesBroadcastPlan(join, newJoin, dppProtected)) Some(newJoin) else None
+      Option.when(preservesBroadcastPlan(join, newJoin, dppProtected))(newJoin)
     }
   }
 
   // ===============================================================================================
-  // Strategy 2: Partial aggregation pushdown through inner equi-joins
+  // Strategy 1 (preferred): Partial aggregation pushdown through inner equi-joins
   // ===============================================================================================
 
   private case class JoinSideInfo(
@@ -190,8 +195,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             ExtractEquiJoinKeys.nullSafeKeysWithNullDefault(leftKeys).isEmpty &&
             agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
             aggExprs.forall(isPushableAggExpr) =>
-        Some(pushAggThroughJoin(
-          agg, aggExprs, projectListOpt, leftKeys, rightKeys, join, dppProtected))
+        pushAggThroughJoin(
+          agg, aggExprs, projectListOpt, leftKeys, rightKeys, join, dppProtected)
       case _ => None
     }
   }
@@ -203,7 +208,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
       join: Join,
-      dppProtected: Set[LogicalPlan]): LogicalPlan = {
+      dppProtected: Set[LogicalPlan]): Option[LogicalPlan] = {
     // Stage 1: Partition projections, aggregates, and grouping keys cleanly by join side.
     val projectList = projectListOpt.getOrElse(join.output)
     val joinConditionRefs = join.condition.map(_.references.toSeq).getOrElse(Nil)
@@ -214,7 +219,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val (leftProjectList, rightProjectList, remainingProjectList) =
       partitionBySide(refProjectList, join.left.outputSet, join.right.outputSet)
     if (remainingProjectList.nonEmpty) {
-      return agg
+      return None
     }
 
     val leftOut = AttributeSet(leftProjectList.map(_.toAttribute))
@@ -224,18 +229,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val (noRefAggs, colAggs) = aggExprs.partition(_.references.isEmpty)
     val (leftColAggs, rightColAggs, crossSideAggs) = partitionBySide(colAggs, leftOut, rightOut)
     if (crossSideAggs.nonEmpty) {
-      return agg
+      return None
     }
 
     // Zero-ref aggregates will be evaluated on whichever side is pushed (before the join), so
     // their arguments must be safe to evaluate unconditionally (e.g. reject COUNT(raise_error())).
     if (!noRefAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
-      return agg
+      return None
     }
     val noRefBufAttrs =
       noRefAggs.flatMap(ae => toTargetFunction(ae.aggregateFunction).aggBufferAttributes)
     if (!Aggregate.isAggregateBufferMutable(DataTypeUtils.fromAttributes(noRefBufAttrs))) {
-      return agg
+      return None
     }
 
     val (leftGroupingExps, rightGroupingExps, _) =
@@ -250,46 +255,64 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val leftBenefit = eligibleBenefitRatio(leftSide, dppProtected)
     val rightBenefit = eligibleBenefitRatio(rightSide, dppProtected)
     if (leftBenefit.isEmpty && rightBenefit.isEmpty) {
-      return agg
+      return None
+    }
+
+    // Stage 3 & 4: Build pushed PartialAggregate side(s), verify broadcast join choice survives,
+    // and rewrite the outer Aggregate to merge partial buffers via MergeBuffer.
+    def tryBuild(pushLeft: Boolean, pushRight: Boolean): Option[LogicalPlan] = {
+      // Assign zero-ref aggregates (e.g. COUNT(*)) to a pushed side (preferring stronger
+      // reduction).
+      val assignNoRefToLeft = if (pushLeft && pushRight) {
+        leftBenefit.get <= rightBenefit.get
+      } else {
+        pushLeft
+      }
+      val leftAggs = if (assignNoRefToLeft) leftColAggs ++ noRefAggs else leftColAggs
+      val rightAggs = if (assignNoRefToLeft) rightColAggs else rightColAggs ++ noRefAggs
+
+      val pushedLeft = rewriteJoinSide(
+        leftSide, leftAggs, pushLeft, needMult = pushLeft && rightAggs.exists(needsMultiplicity))
+      val pushedRight = rewriteJoinSide(
+        rightSide, rightAggs, pushRight, needMult = pushRight && leftAggs.exists(needsMultiplicity))
+      val newCond = pushedLeft.joinKeys.zip(pushedRight.joinKeys)
+        .map { case (l, r) => EqualTo(l, r): Expression }.reduceLeftOption(And)
+      val newJoin = join.copy(left = pushedLeft.plan, right = pushedRight.plan, condition = newCond)
+      if (!preservesBroadcastPlan(join, newJoin, dppProtected)) {
+        return None
+      }
+
+      // Keep reference-free aliases and any unpushed side's own aliases above the join so throwing
+      // projections on them (e.g. `CAST(dim.s AS INT)`) are never evaluated on unmatched rows.
+      val baseProjectListOpt = Option.when(
+        noRefProjectList.nonEmpty ||
+          (!pushLeft && leftProjectList.exists(_.isInstanceOf[Alias])) ||
+          (!pushRight && rightProjectList.exists(_.isInstanceOf[Alias]))) {
+        ((if (pushLeft) pushedLeft.plan.output else leftProjectList) ++
+          (if (pushRight) pushedRight.plan.output else rightProjectList) ++
+          noRefProjectList).distinctBy(_.exprId)
+      }
+
+      Some(rewriteFinalAggregate(
+        agg, aggExprs, leftAggs, pushedLeft, pushedRight, newJoin, baseProjectListOpt))
     }
 
     val pushLeft = leftBenefit.isDefined
     val pushRight = rightBenefit.isDefined
-    // Assign zero-ref aggregates (e.g. COUNT(*)) to a pushed side (preferring stronger reduction).
-    val assignNoRefToLeft = if (pushLeft && pushRight) {
-      leftBenefit.get <= rightBenefit.get
-    } else {
-      pushLeft
+    tryBuild(pushLeft, pushRight).orElse {
+      if (pushLeft && pushRight) {
+        // Both sides are eligible (so neither is DPP-protected); failure means pushing the
+        // broadcast build side widened it past `autoBroadcastJoinThreshold`. Keep only the probe
+        // side pushed so BroadcastHashJoin survives.
+        getBroadcastHashJoinBuildSide(join, conf) match {
+          case Some(BuildLeft) => tryBuild(false, true)
+          case Some(BuildRight) => tryBuild(true, false)
+          case None => None
+        }
+      } else {
+        None
+      }
     }
-    val leftAggs = if (assignNoRefToLeft) leftColAggs ++ noRefAggs else leftColAggs
-    val rightAggs = if (assignNoRefToLeft) rightColAggs else rightColAggs ++ noRefAggs
-
-    // Stage 3: Build pushed PartialAggregate side(s) and verify broadcast join choice survives.
-    val pushedLeft = rewriteJoinSide(
-      leftSide, leftAggs, pushLeft, needMult = pushLeft && rightAggs.exists(needsMultiplicity))
-    val pushedRight = rewriteJoinSide(
-      rightSide, rightAggs, pushRight, needMult = pushRight && leftAggs.exists(needsMultiplicity))
-    val newCond = pushedLeft.joinKeys.zip(pushedRight.joinKeys)
-      .map { case (l, r) => EqualTo(l, r): Expression }.reduceLeftOption(And)
-    val newJoin = join.copy(left = pushedLeft.plan, right = pushedRight.plan, condition = newCond)
-    if (!preservesBroadcastPlan(join, newJoin, dppProtected)) {
-      return agg
-    }
-
-    // Keep reference-free aliases and any unpushed side's own aliases above the join so throwing
-    // projections on them (e.g. `CAST(dim.s AS INT)`) are never evaluated on unmatched rows.
-    val baseProjectListOpt = Option.when(
-      noRefProjectList.nonEmpty ||
-        (!pushLeft && leftProjectList.exists(_.isInstanceOf[Alias])) ||
-        (!pushRight && rightProjectList.exists(_.isInstanceOf[Alias]))) {
-      ((if (pushLeft) pushedLeft.plan.output else leftProjectList) ++
-        (if (pushRight) pushedRight.plan.output else rightProjectList) ++
-        noRefProjectList).distinctBy(_.exprId)
-    }
-
-    // Stage 4: Rewrite the outer Aggregate to merge partial buffers via MergeBuffer.
-    rewriteFinalAggregate(
-      agg, aggExprs, leftAggs, pushedLeft, pushedRight, newJoin, baseProjectListOpt)
   }
 
   private def eligibleBenefitRatio(

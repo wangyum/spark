@@ -21,7 +21,7 @@ import org.apache.spark.QueryContext
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, FunctionRegistry, TypeCheckResult}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{EvalMode, _}
-import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{SUM, TreePattern}
 import org.apache.spark.sql.catalyst.util.{TypeUtils, UnsignedMath}
@@ -285,7 +285,8 @@ case class DeferredIntegralSum(
     Seq(Literal(0L, LongType), Literal(0L, LongType), Literal(true, BooleanType))
 
   override lazy val updateExpressions: Seq[Expression] = {
-    val x = if (child.nullable) KnownNotNull(child).cast(LongType) else child.cast(LongType)
+    val base = if (child.nullable) KnownNotNull(child) else child
+    val x = if (base.dataType == LongType) base else base.cast(LongType)
     val xHi = ShiftRight(x, Literal(63))
     val (addedLo, addedHi) = DeferredIntegralSum.add128(lo, hi, x, xHi)
     if (child.nullable) {
@@ -332,80 +333,87 @@ case class DeferredIntegralSum(
 object DeferredIntegralSum {
   private val legacyEvalContext =
     NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)
-  private val tryEvalContext =
-    NumericEvalContext(EvalMode.TRY, allowDecimalPrecisionLoss = true)
 
   /**
    * Exact signed 128-bit addition `(hi1, lo1) + (hi2, lo2)`, setting `hi = null` on 128-bit
-   * overflow. When `hi1 < 0`, adds `carry` (0 or 1) before `hi2` so `(Long.MinValue, 1) + (-1, -1)`
-   * does not spuriously underflow the intermediate 64-bit high-word sum.
+   * overflow. Delegates high-word addition and carry to [[add128HighExact]] via `StaticInvoke` so
+   * each input expression appears once rather than expanding across nested `If`/bitwise trees.
    */
-  private def add128(
+  private[aggregate] def add128(
       lo1: Expression,
       hi1: Expression,
       lo2: Expression,
       hi2: Expression): (Expression, Expression) = {
-    val newLo = Add(lo1, lo2, legacyEvalContext)
-    // Unsigned carry out of bit 63 of (lo1 + lo2): ((lo1 & lo2) | ((lo1 | lo2) & ~newLo)) >>> 63.
-    val carry = ShiftRightUnsigned(
-      BitwiseOr(
-        BitwiseAnd(lo1, lo2),
-        BitwiseAnd(BitwiseOr(lo1, lo2), BitwiseNot(newLo))),
-      Literal(63))
-    val newHi = If(
-      LessThan(hi1, Literal(0L)),
-      Add(Add(hi1, carry, tryEvalContext), hi2, tryEvalContext),
-      Add(Add(hi1, hi2, tryEvalContext), carry, tryEvalContext))
-    (newLo, newHi)
+    val hi = TryEval(StaticInvoke(
+      classOf[DeferredIntegralSum],
+      LongType,
+      "add128HighExact",
+      Seq(lo1, hi1, lo2, hi2),
+      Seq(LongType, LongType, LongType, LongType),
+      returnNullable = false))
+    (Add(lo1, lo2, legacyEvalContext), hi)
   }
 
   /**
    * Exact signed 128-bit `(hiBuf, loBuf)` multiplied by a non-null positive 64-bit `Long`
-   * multiplicity `m >= 1`. Since `m >= 1`, `unsigned(m) == m`, so
-   * [[UnsignedMath.multiplyHigh]] yields the exact unsigned high 64 bits `uMulHi in [0, m - 1]`.
-   * When `hiBuf < 0`, `hiBuf * m + uMulHi` is rewritten as `(hiBuf + 1) * m + (uMulHi - m)` so
-   * neither intermediate term can spuriously underflow `Long.MinValue` when the true 128-bit
-   * product fits.
+   * multiplicity `m >= 1`. Delegates high-word multiplication and overflow detection to
+   * [[scale128HighExact]] via `StaticInvoke` so each operand is evaluated once.
    */
   private[aggregate] def scale128(
       loBuf: Expression,
       hiBuf: Expression,
       isEmptyBuf: Expression,
       m: Expression): Seq[Expression] = {
-    val prodLo = Multiply(loBuf, m, legacyEvalContext)
-    val uMulHi = UnsignedMultiplyHigh(loBuf, m)
-    val prodHi = If(
-      LessThan(hiBuf, Literal(0L)),
-      Add(
-        Multiply(Add(hiBuf, Literal(1L), legacyEvalContext), m, tryEvalContext),
-        Subtract(uMulHi, m, legacyEvalContext),
-        tryEvalContext),
-      Add(Multiply(hiBuf, m, tryEvalContext), uMulHi, tryEvalContext))
-    Seq(prodLo, prodHi, isEmptyBuf)
+    val prodHi = TryEval(StaticInvoke(
+      classOf[DeferredIntegralSum],
+      LongType,
+      "scale128HighExact",
+      Seq(loBuf, hiBuf, m),
+      Seq(LongType, LongType, LongType),
+      returnNullable = false))
+    Seq(Multiply(loBuf, m, legacyEvalContext), prodHi, isEmptyBuf)
   }
-}
 
-/**
- * Internal Catalyst expression delegating to [[UnsignedMath.multiplyHigh]] for
- * [[DeferredIntegralSum.scale128]] without reflection or mutable codegen state.
- */
-private[aggregate] case class UnsignedMultiplyHigh(left: Expression, right: Expression)
-  extends BinaryExpression with ExpectsInputTypes {
+  /**
+   * Signed high 64 bits of the exact 128-bit product of two signed 64-bit `Long`s via
+   * [[java.lang.Math.multiplyHigh]], used by [[MergeBuffer.fromSingleRow]] without 128-bit
+   * [[scale128]].
+   */
+  private[aggregate] def signedMultiplyHigh(left: Expression, right: Expression): Expression = {
+    StaticInvoke(
+      classOf[Math],
+      LongType,
+      "multiplyHigh",
+      Seq(left, right),
+      Seq(LongType, LongType),
+      returnNullable = false)
+  }
 
-  override def nullIntolerant: Boolean = true
+  /**
+   * Signed high 64 bits of `(hi1, lo1) + (hi2, lo2)`, throwing [[ArithmeticException]] on 128-bit
+   * overflow. When `hi1 < 0`, adds `carry` (0 or 1) first so `(Long.MinValue, 1) + (-1, -1)` does
+   * not spuriously underflow `hi1 + hi2`.
+   */
+  def add128HighExact(lo1: Long, hi1: Long, lo2: Long, hi2: Long): Long = {
+    val carry = if (java.lang.Long.compareUnsigned(lo1 + lo2, lo1) < 0) 1L else 0L
+    if (hi1 < 0L) {
+      Math.addExact(hi1 + carry, hi2)
+    } else {
+      Math.addExact(Math.addExact(hi1, hi2), carry)
+    }
+  }
 
-  override def inputTypes: Seq[AbstractDataType] = Seq(LongType, LongType)
-
-  override def dataType: DataType = LongType
-
-  override protected def nullSafeEval(input1: Any, input2: Any): Any =
-    UnsignedMath.multiplyHigh(input1.asInstanceOf[Long], input2.asInstanceOf[Long])
-
-  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
-    defineCodeGen(ctx, ev, (x, y) => s"${classOf[UnsignedMath].getName}.multiplyHigh($x, $y)")
-
-  override protected def withNewChildrenInternal(
-      newLeft: Expression,
-      newRight: Expression): UnsignedMultiplyHigh =
-    copy(left = newLeft, right = newRight)
+  /**
+   * Signed high 64 bits of `(hi, lo) * m` for `m >= 1`, throwing [[ArithmeticException]] on
+   * 128-bit overflow. When `hi < 0`, rewrites `hi * m + uHi` as `(hi + 1) * m + (uHi - m)` so
+   * neither intermediate term spuriously underflows `Long.MinValue` when the true product fits.
+   */
+  def scale128HighExact(lo: Long, hi: Long, m: Long): Long = {
+    val uHi = UnsignedMath.multiplyHigh(lo, m)
+    if (hi < 0L) {
+      Math.addExact(Math.multiplyExact(hi + 1L, m), uHi - m)
+    } else {
+      Math.addExact(Math.multiplyExact(hi, m), uHi)
+    }
+  }
 }

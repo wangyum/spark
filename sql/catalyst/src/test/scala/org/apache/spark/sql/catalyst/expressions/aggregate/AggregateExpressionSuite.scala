@@ -21,7 +21,8 @@ import org.apache.spark.{SparkArithmeticException, SparkFunSuite}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TypeCheckResult, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, AttributeSet, BindReferences, EvalMode, ExpressionEvalHelper, Literal, NumericEvalContext}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, AttributeSet, BindReferences, Cast, EvalMode, ExpressionEvalHelper, If, Literal, Multiply, NumericEvalContext}
+import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, IntegerType, LongType}
@@ -150,41 +151,101 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       TypeCheckResult.TypeCheckSuccess)
   }
 
-  test("SPARK-38506: DeferredIntegralSum.scale128 eval and codegen on boundary inputs") {
+  test("SPARK-38506: DeferredIntegralSum add128, scale128, signedMultiplyHigh boundaries") {
     def unsignedLong(x: Long): BigInt = if (x >= 0) BigInt(x) else (BigInt(1) << 64) + BigInt(x)
     def signed128(lo: Long, hi: Long): BigInt = (BigInt(hi) << 64) + unsignedLong(lo)
     val min128 = -(BigInt(1) << 127)
     val max128 = (BigInt(1) << 127) - 1
 
-    // Exercises UnsignedMultiplyHigh (delegating to UnsignedMath.multiplyHigh) and signed
-    // 128-bit scaling in both interpreted and codegen evaluation paths.
-    val cases = Seq(
+    // 1. DeferredIntegralSum.scale128 on boundary, overflow, and null inputs (eval and codegen).
+    val scaleCases = Seq(
       (0L, 0L, 1L),
       (-1L, 0L, 2L),
       (-1L, -1L, 2L),
+      (-1L, -1L, Long.MaxValue),
+      (0L, -1L, Long.MaxValue),
+      (0L, 1L, Long.MaxValue),
       (Long.MinValue, 0L, 2L),
       (Long.MinValue, -1L, 2L),
       (Long.MaxValue, 0L, Long.MaxValue),
       (0x123456789ABCDEF0L, 0L, 0x0FEDCBA987654321L),
-      (1L, Long.MinValue / 2, 2L)
+      (0L, Long.MinValue / 2, 2L),
+      (1L, Long.MinValue / 2, 2L),
+      (0L, Long.MinValue, 1L),
+      (-1L, -2L, (1L << 62) + 1L)
     )
-    cases.foreach { case (lo, hi, m) =>
+    scaleCases.foreach { case (lo, hi, m) =>
       val expected = signed128(lo, hi) * BigInt(m)
       assert(expected >= min128 && expected <= max128)
-      val expLo = expected.toLong
-      val expHi = (expected >> 64).toLong
       val Seq(prodLo, prodHi, prodEmpty) =
         DeferredIntegralSum.scale128(Literal(lo), Literal(hi), Literal(false), Literal(m))
-      checkEvaluation(prodLo, expLo)
-      checkEvaluation(prodHi, expHi)
+      checkEvaluation(prodLo, expected.toLong)
+      checkEvaluation(prodHi, (expected >> 64).toLong)
       checkEvaluation(prodEmpty, false)
     }
-    // Null propagation through UnsignedMultiplyHigh and latched hi = null in scale128.
-    checkEvaluation(UnsignedMultiplyHigh(Literal.create(null, LongType), Literal(1L)), null)
-    checkEvaluation(UnsignedMultiplyHigh(Literal(1L), Literal.create(null, LongType)), null)
-    val Seq(_, nullHi, _) = DeferredIntegralSum.scale128(
+    Seq(
+      (0L, Long.MaxValue, 2L),
+      (0L, Long.MinValue, 2L),
+      (-1L, 1L, Long.MaxValue),
+      (-1L, Long.MinValue / 2 - 1L, 2L)
+    ).foreach { case (lo, hi, m) =>
+      val Seq(_, prodHi, _) =
+        DeferredIntegralSum.scale128(Literal(lo), Literal(hi), Literal(false), Literal(m))
+      checkEvaluation(prodHi, null)
+    }
+    val Seq(_, nullScaleHi, _) = DeferredIntegralSum.scale128(
       Literal(1L), Literal.create(null, LongType), Literal(false), Literal(2L))
-    checkEvaluation(nullHi, null)
+    checkEvaluation(nullScaleHi, null)
+
+    // 2. DeferredIntegralSum.add128 on boundary, carry, overflow, and null inputs.
+    val addCases = Seq(
+      (1L, Long.MinValue, -1L, -1L),
+      (-2L, Long.MaxValue, 1L, 0L),
+      (1L, 0L, -1L, Long.MinValue),
+      (-1L, Long.MaxValue, 1L, Long.MinValue),
+      (-1L, -1L, 1L, -1L)
+    )
+    addCases.foreach { case (l1, h1, l2, h2) =>
+      val expected = signed128(l1, h1) + signed128(l2, h2)
+      assert(expected >= min128 && expected <= max128)
+      val (sumLo, sumHi) =
+        DeferredIntegralSum.add128(Literal(l1), Literal(h1), Literal(l2), Literal(h2))
+      checkEvaluation(sumLo, expected.toLong)
+      checkEvaluation(sumHi, (expected >> 64).toLong)
+    }
+    Seq(
+      (-1L, Long.MaxValue, 1L, 0L),
+      (0L, Long.MaxValue, 0L, Long.MaxValue),
+      (0L, Long.MinValue, -1L, -1L),
+      (0L, Long.MinValue, 0L, Long.MinValue)
+    ).foreach { case (l1, h1, l2, h2) =>
+      val (_, sumHi) =
+        DeferredIntegralSum.add128(Literal(l1), Literal(h1), Literal(l2), Literal(h2))
+      checkEvaluation(sumHi, null)
+    }
+    checkEvaluation(
+      DeferredIntegralSum.add128(
+        Literal(1L), Literal.create(null, LongType), Literal(1L), Literal(0L))._2, null)
+    checkEvaluation(
+      DeferredIntegralSum.add128(
+        Literal(1L), Literal(0L), Literal(1L), Literal.create(null, LongType))._2, null)
+
+    // 3. DeferredIntegralSum.signedMultiplyHigh on boundary and null inputs.
+    Seq(
+      (0L, 1L),
+      (-1L, 2L),
+      (Long.MinValue, 2L),
+      (Long.MinValue, Long.MaxValue),
+      (Long.MaxValue, Long.MaxValue)
+    ).foreach { case (v, m) =>
+      val expected = BigInt(v) * BigInt(m)
+      checkEvaluation(
+        DeferredIntegralSum.signedMultiplyHigh(Literal(v), Literal(m)), (expected >> 64).toLong)
+    }
+    checkEvaluation(
+      DeferredIntegralSum.signedMultiplyHigh(Literal.create(null, LongType), Literal(1L)), null)
+    checkEvaluation(
+      DeferredIntegralSum.signedMultiplyHigh(Literal(1L), Literal.create(null, LongType)), null)
   }
 
   test("SPARK-38506: MergeBuffer try_avg(DECIMAL) count scaling never produces null NPE") {
@@ -386,5 +447,52 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(mbWithMult.toString.startsWith("merge_try_sum("))
     assert(mbWithMult.toString.contains("; mult="))
     assert(!mb1.toString.contains("; mult="))
+
+    // 5. Compact updateExpressions (no exponential expansion), single-layer null guards in
+    //    fromSingleRow, Count tag propagation, and no redundant Long -> Long Cast.
+    val longCol = AttributeReference("lv", LongType, nullable = true)()
+    val decCol = AttributeReference("dv", DecimalType(10, 2), nullable = true)()
+    val disLong = DeferredIntegralSum(longCol, NumericEvalContext(EvalMode.ANSI))
+    assert(!disLong.updateExpressions.exists(_.exists(_.isInstanceOf[Cast])))
+
+    val disPartial = MergeBuffer.fromPartialBuffers(
+      disLong,
+      Seq(
+        AttributeReference("lo", LongType, nullable = false)(),
+        AttributeReference("hi", LongType, nullable = true)(),
+        AttributeReference("isEmpty", BooleanType, nullable = false)()),
+      Some(multIn))
+    assert(disPartial.updateExpressions.map(_.collect {
+      case s: StaticInvoke if s.functionName == "scale128HighExact" => 1
+    }.sum).sum === 1)
+    assert(disPartial.updateExpressions.map(_.collect { case _: Multiply => 1 }.sum).sum === 2)
+
+    val disSingle = MergeBuffer.fromSingleRow(disLong, multIn)
+    assert(disSingle.multiplicity.isEmpty)
+    assert(!disSingle.updateExpressions.exists(_.exists {
+      case s: StaticInvoke if s.functionName == "scale128HighExact" => true
+      case _ => false
+    }))
+    assert(disSingle.updateExpressions.map(_.collect {
+      case s: StaticInvoke if s.functionName == "multiplyHigh" => 1
+    }.sum).sum === 1)
+
+    val decSumSingle = MergeBuffer.fromSingleRow(
+      Sum(decCol, NumericEvalContext(EvalMode.ANSI)), multIn)
+    assert(decSumSingle.multiplicity.isEmpty)
+    // Single-layer If(IsNull(dv), 0, scaleDecimal(...)) rather than nested If.
+    assert(decSumSingle.updateExpressions.head.collect { case _: If => 1 }.size === 1)
+    assert(decSumSingle.updateExpressions.head.collect { case _: Multiply => 1 }.size === 1)
+
+    val decAvgSingle = MergeBuffer.fromSingleRow(Average(decCol, EvalMode.ANSI), multIn)
+    assert(decAvgSingle.multiplicity.isEmpty)
+    assert(decAvgSingle.updateExpressions(1).collect { case _: Multiply => 1 }.isEmpty)
+
+    val taggedCount = Count(Literal(1))
+    taggedCount.setTagValue(FunctionRegistry.FUNC_ALIAS, "my_cnt")
+    val mbTaggedCount = MergeBuffer(taggedCount, Seq(cntIn), Some(multIn))
+    val scaledMul =
+      mbTaggedCount.updateExpressions.head.collectFirst { case m: Multiply => m }.get
+    assert(scaledMul.getTagValue(FunctionRegistry.FUNC_ALIAS) === Some("my_cnt"))
   }
 }

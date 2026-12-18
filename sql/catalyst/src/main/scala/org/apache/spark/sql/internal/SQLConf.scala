@@ -4156,7 +4156,11 @@ object SQLConf {
         "and subquery/distinct rewrites) and rely on cost-based statistics (requiring " +
         "'spark.sql.cbo.enabled=true' and collected table/column statistics); without them the " +
         "estimated ratio defaults to 1.0 (so values strictly below 1.0 are a no-op without " +
-        "stats, while 1.0 bypasses the CBO reduction-ratio threshold). A pushed partial " +
+        "stats, while 1.0 bypasses the CBO reduction-ratio threshold). Joins eligible for " +
+        "broadcast hash join are skipped unless row-count statistics show the join expands rows " +
+        "by more than 2x (for cases 1 and 2; broadcast left semi/anti joins are always skipped), " +
+        "and any side rewrite that would demote a broadcast hash join or break dynamic partition " +
+        "pruning broadcast reuse is dropped. A pushed partial " +
         "aggregation whose estimated reduction does not materialize still hashes every row of " +
         "its side and sends its output rows into the join; enabling " +
         "'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled', off by default, " +
