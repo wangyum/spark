@@ -57,7 +57,7 @@ case class Sum(
 
   def this(child: Expression) = this(child, NumericEvalContext.fromSQLConf(SQLConf.get))
 
-  private[aggregate] def shouldTrackIsEmpty: Boolean = resultType match {
+  private def shouldTrackIsEmpty: Boolean = resultType match {
     case _: DecimalType => true
     // For try_sum(), the result of following data types can be null on overflow.
     // Thus we need additional buffer to keep track of whether overflow happens.

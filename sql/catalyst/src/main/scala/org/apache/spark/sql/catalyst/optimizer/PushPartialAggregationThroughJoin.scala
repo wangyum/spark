@@ -519,21 +519,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     // `ColumnPruning` into `newJoin`'s children: rewriting a `COUNT` over an unpushed side can
     // drop references to non-nullable arguments, and pruning that side would change its canonical
     // form relative to a frozen DPP build plan.
-    val mergeChild = baseProjectListOpt match {
+    val lowerNeeded = aggRefs ++ AttributeSet(extraPostAliases.values)
+    val lowerPlan = baseProjectListOpt match {
       case Some(baseList) =>
-        val lowerNeeded = aggRefs ++ AttributeSet(extraPostAliases.values)
-        val prunedBase = baseList.filter(e => lowerNeeded.contains(e.toAttribute))
-        if (extraPostAliases.isEmpty) {
-          if (prunedBase == newJoin.output) newJoin else Project(prunedBase, newJoin)
-        } else {
-          val upper = prunedBase.map(_.toAttribute).filter(aggRefs.contains) ++
-            extraPostAliases.values
-          collapseTopProject(upper, Project(prunedBase, newJoin))
-        }
-      case None =>
-        val upper = newJoin.output.filter(aggRefs.contains) ++ extraPostAliases.values
-        if (upper == newJoin.output) newJoin else Project(upper, newJoin)
+        collapseTopProject(baseList.filter(e => lowerNeeded.contains(e.toAttribute)), newJoin)
+      case None => newJoin
     }
+    val upper = lowerPlan.output.filter(aggRefs.contains) ++ extraPostAliases.values
+    val mergeChild = collapseTopProject(upper, lowerPlan)
     agg.copy(aggregateExpressions = newAggExprs, child = mergeChild)
   }
 
@@ -631,36 +624,28 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   /**
    * Whether `expr` is safe to evaluate on every row of a pushed join side before the inner join
-   * filters any rows out. Delegates to [[ExprUtils.canEvaluateUnconditionally]] after replacing
-   * rule-relevant total wrappers (`Alias`, `UnscaledValue(p <= 18)`,
-   * `If`/`CaseWhen`/`Upper`/`Lower`, and provably overflow-free Decimal/Double arithmetic) with
-   * typed stand-in attributes, following the same pattern as `InjectRuntimeFilter`.
+   * filters any rows out. Single-pass `O(N)` traversal delegating standard operator totality to
+   * [[ExprUtils.isTotalOperator]] while also accepting `Alias`, `UnscaledValue(p <= 18)` (from
+   * `DecimalAggregates`), `If`/`CaseWhen`/`Upper`/`Lower`, and provably overflow-free
+   * Decimal/Double arithmetic.
    */
   private def canPushUnconditionally(expr: Expression): Boolean = {
     if (!expr.deterministic || expr.containsPattern(PLAN_EXPRESSION)) {
       return false
     }
-    ExprUtils.canEvaluateUnconditionally(expr) ||
-      ExprUtils.canEvaluateUnconditionally(expr.transformUp {
-        case Alias(child, _) => child
-        case u: UnscaledValue => u.child.dataType match {
-          case DecimalType.Fixed(p, _) if p <= Decimal.MAX_LONG_DIGITS =>
-            standInIfChildrenTotal(u)
-          case _ => u
-        }
-        case e @ (_: If | _: CaseWhen | _: Upper | _: Lower) =>
-          standInIfChildrenTotal(e)
-        case e if isOverflowFreeArithmetic(e) =>
-          standInIfChildrenTotal(e)
-      })
-  }
-
-  private def standInIfChildrenTotal(e: Expression): Expression = {
-    if (e.children.forall(ExprUtils.canEvaluateUnconditionally)) {
-      AttributeReference("_total", e.dataType, e.nullable)()
-    } else {
-      e
+    def loop(e: Expression): Boolean = e match {
+      case _: AttributeReference | _: Literal | _: ResolvedCollation => true
+      case Alias(child, _) => loop(child)
+      case u: UnscaledValue => u.child.dataType match {
+        case DecimalType.Fixed(p, _) if p <= Decimal.MAX_LONG_DIGITS => loop(u.child)
+        case _ => false
+      }
+      case _: If | _: CaseWhen | _: Upper | _: Lower => e.children.forall(loop)
+      case _ if ExprUtils.isTotalOperator(e) || isOverflowFreeArithmetic(e) =>
+        e.children.forall(loop)
+      case _ => false
     }
+    loop(expr)
   }
 
   // Under ANSI mode, Decimal Add/Subtract/Multiply and non-zero-literal Divide report
