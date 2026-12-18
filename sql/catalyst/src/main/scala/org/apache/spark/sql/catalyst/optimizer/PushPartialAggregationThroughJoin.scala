@@ -29,7 +29,6 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{Decimal, DecimalType, DoubleType, IntegralType, NumericType}
 
@@ -633,10 +632,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   /**
    * Whether `expr` is safe to evaluate on every row of a pushed join side before the inner join
    * filters any rows out. Delegates to [[ExprUtils.canEvaluateUnconditionally]] after replacing
-   * rule-relevant total wrappers (`Alias`, CHAR read-side padding, `UnscaledValue(p <= 18)`,
+   * rule-relevant total wrappers (`Alias`, `UnscaledValue(p <= 18)`,
    * `If`/`CaseWhen`/`Upper`/`Lower`, and provably overflow-free Decimal/Double arithmetic) with
-   * typed stand-in attributes, following the same pattern as `InjectRuntimeFilter` and
-   * `V2ScanRelationPushDown`.
+   * typed stand-in attributes, following the same pattern as `InjectRuntimeFilter`.
    */
   private def canPushUnconditionally(expr: Expression): Boolean = {
     if (!expr.deterministic || expr.containsPattern(PLAN_EXPRESSION)) {
@@ -645,7 +643,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     ExprUtils.canEvaluateUnconditionally(expr) ||
       ExprUtils.canEvaluateUnconditionally(expr.transformUp {
         case Alias(child, _) => child
-        case CharVarcharUtils.ReadSidePadding(child, _) => child
         case u: UnscaledValue => u.child.dataType match {
           case DecimalType.Fixed(p, _) if p <= Decimal.MAX_LONG_DIGITS =>
             standInIfChildrenTotal(u)

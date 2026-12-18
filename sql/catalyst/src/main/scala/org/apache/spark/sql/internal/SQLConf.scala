@@ -4141,33 +4141,13 @@ object SQLConf {
   val PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO =
     buildConf("spark.sql.optimizer.partialAggregationOptimization.benefitRatio")
       .internal()
-      .doc("A non-positive value (e.g. -1 or 0) disables introducing partial aggregations to " +
-        "optimize queries; otherwise, when the estimated reduction ratio (output rows / input " +
-        "rows) is at most this threshold, a map-side partial aggregation is introduced before a " +
-        "join. This optimization applies to: " +
-        "1. Push down partial numeric sum/avg and count, min, max, first and last (and row-count " +
-        "multiplicity on the other side when beneficial) through an inner equi-join, merging " +
-        "partial buffers in the post-join aggregate. " +
-        "2. Partially deduplicate join children when the parent aggregation is group-only or " +
-        "contains only single-group distinct aggregate expressions (not rewritten by " +
-        "RewriteDistinctAggregates). " +
-        "3. Partially deduplicate the right side of a left semi/anti join. " +
-        "These rules run late in SparkOptimizer (after join reorder, runtime filter injection, " +
-        "and subquery/distinct rewrites) and rely on cost-based statistics (requiring " +
-        "'spark.sql.cbo.enabled=true' and collected table/column statistics); without them the " +
-        "estimated ratio defaults to 1.0 (so values strictly below 1.0 are a no-op without " +
-        "stats, while 1.0 bypasses the CBO reduction-ratio threshold). Joins eligible for " +
-        "broadcast hash join are skipped unless row-count statistics show the join expands rows " +
-        "by more than 2x (for cases 1 and 2; broadcast left semi/anti joins are always skipped), " +
-        "and any side rewrite that would demote a broadcast hash join or break dynamic partition " +
-        "pruning broadcast reuse is dropped. A pushed partial " +
-        "aggregation whose estimated reduction does not materialize still hashes every row of " +
-        "its side and sends its output rows into the join; enabling " +
-        "'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled', off by default, " +
-        "lets it pass rows through once it observes that it is not reducing them (buffered " +
-        "aggregates still keep their aggregation buffer columns into the join for the post-join " +
-        "aggregate to merge, while group-only deduplication passes raw grouping-key rows " +
-        "straight through).")
+      .doc("A non-positive value disables pushing map-side partial aggregations before joins; " +
+        "otherwise, a join side is partially aggregated (or deduplicated for distinct-only " +
+        "aggregates and left semi/anti joins) when its CBO-estimated reduction ratio " +
+        "(output rows / input rows) is at most this threshold (1.0 bypasses the CBO ratio " +
+        "check; missing stats default to 1.0). Broadcast hash joins are skipped unless stats " +
+        "show > 2x row expansion (always skipped for broadcast semi/anti joins) or rewriting " +
+        "would demote the broadcast join or break DPP broadcast reuse.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
