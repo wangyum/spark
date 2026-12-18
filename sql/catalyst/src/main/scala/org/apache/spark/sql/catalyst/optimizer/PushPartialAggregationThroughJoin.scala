@@ -320,7 +320,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       dppProtected: Set[LogicalPlan]): Option[Double] = {
     if (dppProtected.contains(side.plan.canonicalized) ||
         !side.joinKeys.forall(canPushUnconditionally) ||
-        !side.projectList.forall(canPushUnconditionally) ||
+        !side.projectList.forall(e => canPushUnconditionally(trimAliases(e))) ||
         !side.colAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
       return None
     }
@@ -615,7 +615,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   /**
    * Whether `expr` is safe to evaluate on every row of a pushed join side before the inner join
    * filters any rows out. Single-pass `O(N)` traversal delegating standard operator totality to
-   * [[ExprUtils.isTotalOperator]] while also accepting `Alias`, `UnscaledValue(p <= 18)` (from
+   * [[ExprUtils.isTotalOperator]] while also accepting `UnscaledValue(p <= 18)` (from
    * `DecimalAggregates`), `If`/`CaseWhen`/`Upper`/`Lower`, and provably overflow-free
    * Decimal/Double arithmetic.
    */
@@ -625,7 +625,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
     def loop(e: Expression): Boolean = e match {
       case _: AttributeReference | _: Literal | _: ResolvedCollation => true
-      case Alias(child, _) => loop(child)
       case u: UnscaledValue => u.child.dataType match {
         case DecimalType.Fixed(p, _) if p <= Decimal.MAX_LONG_DIGITS => loop(u.child)
         case _ => false
