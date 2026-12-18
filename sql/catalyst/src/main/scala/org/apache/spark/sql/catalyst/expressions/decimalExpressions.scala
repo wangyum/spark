@@ -37,6 +37,13 @@ case class UnscaledValue(child: Expression) extends UnaryExpression {
   override def dataType: DataType = LongType
   override def toString: String = s"UnscaledValue($child)"
 
+  // A decimal of precision <= 18 always fits in a signed 64-bit Long, so `toUnscaledLong`
+  // cannot overflow. Negative scales are excluded to match other decimal totality checks.
+  override def isTotal: Boolean = child.dataType match {
+    case DecimalType.Fixed(p, s) => s >= 0 && p <= Decimal.MAX_LONG_DIGITS
+    case _ => false
+  }
+
   protected override def nullSafeEval(input: Any): Any =
     input.asInstanceOf[Decimal].toUnscaledLong
 

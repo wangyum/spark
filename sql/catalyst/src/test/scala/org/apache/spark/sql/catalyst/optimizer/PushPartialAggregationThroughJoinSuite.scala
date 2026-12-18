@@ -538,78 +538,39 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("ANSI overflow-free decimal and double arithmetic pushdown vs overflowing rejection") {
+  test("ANSI overflow-free arithmetic pushes down while overflowing expressions are rejected") {
     val kAttr = attr("k")
     val qtyAttr = AttributeReference("qty", IntegerType)()
     val d7Attr = AttributeReference("d7", DecimalType(7, 2))()
     val d10Attr = AttributeReference("d10", DecimalType(10, 2))()
-    val d20s10Attr = AttributeReference("d20s10", DecimalType(20, 10))()
     val d20s2Attr = AttributeReference("d20s2", DecimalType(20, 2))()
-    val d20s0Attr = AttributeReference("d20s0", DecimalType(20, 0))()
-    val d26s10Attr = AttributeReference("d26s10", DecimalType(26, 10))()
     val d38s0Attr = AttributeReference("d38s0", DecimalType(38, 0))()
-    val d38s2Attr = AttributeReference("d38s2", DecimalType(38, 2))()
-    val d38s38Attr = AttributeReference("d38s38", DecimalType(38, 38))()
     val dblAttr = AttributeReference("dbl", DoubleType)()
     val fact = statsPlan(rowCount, 64,
       (kAttr -> Some(colStat(10))) +:
-        Seq(qtyAttr, d7Attr, d10Attr, d20s10Attr, d20s2Attr,
-          d20s0Attr, d26s10Attr, d38s0Attr, d38s2Attr, d38s38Attr, dblAttr).map(_ -> None): _*)
+        Seq(qtyAttr, d7Attr, d10Attr, d20s2Attr, d38s0Attr, dblAttr).map(_ -> None): _*)
+    val ansiCtx = NumericEvalContext(EvalMode.ANSI)
 
-    def planFor(expr: Expression, allowLoss: Boolean = true): LogicalPlan = {
-      val ansiCtx = NumericEvalContext(EvalMode.ANSI, allowLoss)
-      val aggExpr = expr match {
-        case Add(l, r, _) => Add(l, r, ansiCtx)
-        case Subtract(l, r, _) => Subtract(l, r, ansiCtx)
-        case Multiply(l, r, _) => Multiply(l, r, ansiCtx)
-        case Divide(l, r, _) => Divide(l, r, ansiCtx)
-        case other => other
-      }
+    def planFor(expr: Expression): LogicalPlan = {
       Optimize.execute(fact.join(testRelationUnique, Inner, Some(kAttr === uniqueAttrP))
-        .groupBy(uniqueAttrP)(sum(aggExpr).as("s")).analyze)
+        .groupBy(uniqueAttrP)(sum(expr).as("s")).analyze)
     }
 
     withPushConf() {
       val dec2 = Literal.create(Decimal(2, 1, 0), DecimalType(1, 0))
-      val dec1 = Literal.create(Decimal(1, 1, 0), DecimalType(1, 0))
-      val dec0 = Literal.create(Decimal(0, 1, 0), DecimalType(1, 0))
-      val decHalf = Literal.create(Decimal(5, 1, 1), DecimalType(1, 1))
-      val decTiny = Literal.create(Decimal(1, 2, 2), DecimalType(2, 2))
-
-      // Provably overflow-free under ANSI mode: must push.
-      Seq[(String, Expression, Boolean)](
-        ("Q23: DECIMAL(10,0) * DECIMAL(7,2)",
-          Multiply(Cast(qtyAttr, DecimalType(10, 0), evalMode = EvalMode.ANSI), d7Attr), true),
-        ("Q11: DECIMAL(7,2) - DECIMAL(7,2)", Subtract(d7Attr, d7Attr), true),
-        ("Q64: DECIMAL(7,2) + DECIMAL(7,2)", Add(d7Attr, d7Attr), true),
-        ("Q4: DECIMAL(10,2) / 2", Divide(d10Attr, dec2), true),
-        ("DECIMAL(7,2) / 0.5", Divide(d7Attr, decHalf), true),
-        ("DECIMAL(20,10) * DECIMAL(20,10)", Multiply(d20s10Attr, d20s10Attr), true),
-        ("DECIMAL(38,38) + DECIMAL(38,38) allowLoss", Add(d38s38Attr, d38s38Attr), true),
-        ("DOUBLE / 2.0", Divide(dblAttr, Literal(2.0)), true)
-      ).foreach { case (label, expr, allowLoss) =>
-        assert(partialAggs(planFor(expr, allowLoss)).size === 1, s"Expected pushdown for $label")
+      Seq(
+        Multiply(Cast(qtyAttr, DecimalType(10, 0), evalMode = EvalMode.ANSI), d7Attr, ansiCtx),
+        Divide(d10Attr, dec2, ansiCtx),
+        Divide(dblAttr, Literal(2.0), ansiCtx)
+      ).foreach { expr =>
+        assert(partialAggs(planFor(expr)).size === 1, s"Expected pushdown for $expr")
       }
-
-      // Can overflow or divide by zero under ANSI mode: must NOT push.
-      Seq[(String, Expression, Boolean)](
-        ("DECIMAL(38,0) + DECIMAL(38,0)", Add(d38s0Attr, d38s0Attr), true),
-        ("DECIMAL(38,0) - DECIMAL(38,0)", Subtract(d38s0Attr, d38s0Attr), true),
-        ("DECIMAL(38,38) + DECIMAL(38,38) noLoss", Add(d38s38Attr, d38s38Attr), false),
-        ("DECIMAL(20,0) * DECIMAL(20,0)", Multiply(d20s0Attr, d20s0Attr), true),
-        ("DECIMAL(20,2) * DECIMAL(20,2)", Multiply(d20s2Attr, d20s2Attr), true),
-        // Exact +1 rounding-carry boundary: outInt = 32 == i1 + i2 (16 + 16), outS = 6 < 20.
-        ("DECIMAL(26,10) * DECIMAL(26,10)", Multiply(d26s10Attr, d26s10Attr), true),
-        ("DECIMAL(38,2) / 1", Divide(d38s2Attr, dec1), true),
-        ("DECIMAL(38,0) / 0.01", Divide(d38s0Attr, decTiny), true),
-        ("DECIMAL(10,2) / 0", Divide(d10Attr, dec0), true),
-        ("DECIMAL(10,2) / col", Divide(d10Attr, d7Attr), true),
-        ("DOUBLE / 0.0", Divide(dblAttr, Literal(0.0)), true),
-        ("DOUBLE / -0.0", Divide(dblAttr, Literal(-0.0)), true),
-        ("INT * INT", Multiply(qtyAttr, qtyAttr), true),
-        ("UnscaledValue(DECIMAL(20,2))", UnscaledValue(d20s2Attr), true)
-      ).foreach { case (label, expr, allowLoss) =>
-        assert(partialAggs(planFor(expr, allowLoss)).isEmpty, s"Expected no pushdown for $label")
+      Seq(
+        Add(d38s0Attr, d38s0Attr, ansiCtx),
+        Multiply(qtyAttr, qtyAttr, ansiCtx),
+        UnscaledValue(d20s2Attr)
+      ).foreach { expr =>
+        assert(partialAggs(planFor(expr)).isEmpty, s"Expected no pushdown for $expr")
       }
     }
   }

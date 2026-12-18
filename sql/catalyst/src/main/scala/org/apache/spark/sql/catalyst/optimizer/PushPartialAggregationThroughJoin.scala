@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{Decimal, DecimalType, DoubleType, IntegralType, NumericType}
+import org.apache.spark.sql.types.{IntegralType, NumericType}
 
 /**
  * Pushes map-side-only [[PartialAggregate]] operator(s) below one or both sides of an inner
@@ -614,48 +614,16 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   /**
    * Whether `expr` is safe to evaluate on every row of a pushed join side before the inner join
-   * filters any rows out. Single-pass `O(N)` traversal delegating standard operator totality to
-   * [[ExprUtils.isTotalOperator]] while also accepting `UnscaledValue(p <= 18)` (from
-   * `DecimalAggregates`), `If`/`CaseWhen`/`Upper`/`Lower`, and provably overflow-free
-   * Decimal/Double arithmetic.
+   * filters any rows out. Delegates to [[ExprUtils.isTotalOperator]] (covering `NoThrow`
+   * expressions, `UnscaledValue(p <= 18)`, and overflow-free ANSI decimal arithmetic / constant
+   * division) and also accepts `If`/`CaseWhen` and `Upper`/`Lower` when all children qualify;
+   * those stay outside `ExprUtils.canEvaluateUnconditionally` so `ConstantPropagation` and
+   * `InferFiltersFromConstraints` keep their existing invariants.
    */
-  private def canPushUnconditionally(expr: Expression): Boolean = {
-    if (!expr.deterministic || expr.containsPattern(PLAN_EXPRESSION)) {
-      return false
+  private def canPushUnconditionally(expr: Expression): Boolean =
+    expr.deterministic && !expr.containsPattern(PLAN_EXPRESSION) && !expr.exists {
+      case _: AttributeReference | _: Literal | _: ResolvedCollation |
+           _: If | _: CaseWhen | _: Upper | _: Lower => false
+      case e => !ExprUtils.isTotalOperator(e)
     }
-    def loop(e: Expression): Boolean = e match {
-      case _: AttributeReference | _: Literal | _: ResolvedCollation => true
-      case u: UnscaledValue => u.child.dataType match {
-        case DecimalType.Fixed(p, _) if p <= Decimal.MAX_LONG_DIGITS => loop(u.child)
-        case _ => false
-      }
-      case _: If | _: CaseWhen | _: Upper | _: Lower => e.children.forall(loop)
-      case _ if ExprUtils.isTotalOperator(e) || isOverflowFreeArithmetic(e) =>
-        e.children.forall(loop)
-      case _ => false
-    }
-    loop(expr)
-  }
-
-  // Under ANSI mode, Decimal Add/Subtract/Multiply and non-zero-literal Divide report
-  // `isTotal == false` even when the output type has enough integer digits that overflow is
-  // impossible (e.g. TPC-DS Q23 `ss_quantity * ss_sales_price`, Q11 `a - b`, Q4 `(...) / 2`).
-  private def isOverflowFreeArithmetic(expr: Expression): Boolean = expr match {
-    case Divide(l, Literal(d: Double, _), _) if l.dataType == DoubleType => d != 0.0
-    case b: BinaryArithmetic => (b.left.dataType, b.right.dataType, b.dataType) match {
-      case (DecimalType.Fixed(p1, s1), DecimalType.Fixed(p2, s2), DecimalType.Fixed(outP, outS))
-          if s1 >= 0 && s2 >= 0 && outS >= 0 =>
-        val (i1, i2, outInt) = (p1 - s1, p2 - s2, outP - outS)
-        b match {
-          case _: Add | _: Subtract => outInt >= math.max(i1, i2) + 1
-          case _: Multiply => outInt >= i1 + i2 + (if (outS < s1 + s2) 1 else 0)
-          case Divide(_, Literal(d: Decimal, _), _) if !d.isZero =>
-            val divScale = if (d.abs >= Decimal.ONE) 0 else s2
-            outInt >= i1 + divScale + (if (outS < s1 - divScale) 1 else 0)
-          case _ => false
-        }
-      case _ => false
-    }
-    case _ => false
-  }
 }
