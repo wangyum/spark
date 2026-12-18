@@ -289,7 +289,7 @@ class PushPartialAggregationThroughJoinSuite
     withPushConf() {
       // Mirrors "Non-pushed side unsafe projection stays above join..." above with the sides
       // swapped: here the non-trivial `Divide(z, y)` projection is built from the join's LEFT
-      // (non-pushed) child, so the alias-handling code paths (`splitByChild`, `leftProjectList`)
+      // (non-pushed) child, so the alias-handling code paths (`partitionBySide`, `leftProjectList`)
       // are exercised symmetrically, not only for a non-pushed right side.
       val q = testRelation2
         .join(testRelation1, Inner, Some($"x" === $"a"))
@@ -774,11 +774,10 @@ class PushPartialAggregationThroughJoinSuite
     withPushConf() {
       val agg = fact.join(dim, Inner, Some(fk === dk))
         .groupBy(fk)(sum(fv).as("sf"), sum(dp + 1).as("sd")).analyze.asInstanceOf[Aggregate]
-      // `aggregateExpressions.map` (building `newAggExprs` in `pushAggThroughJoin`) populates
-      // `extraPostAliases` as a side effect; if the input sequence is lazily evaluated (as a
-      // `LazyList` built by `Dataset.select`/`GlobalAggregates` would be, and tree transforms
-      // keep lazy), that side effect must not run after `mergeChild` has already decided whether
-      // to add the `Project` materializing it.
+      // `rewriteFinalAggregate` must populate `extraPostAliases` eagerly before building
+      // `mergeChild`, even when `agg.aggregateExpressions` is a lazy sequence (such as a `LazyList`
+      // produced by `Dataset.select`/`GlobalAggregates` and preserved across tree transforms),
+      // rather than deferring alias collection into a lazy `.map` over `aggregateExpressions`.
       val lazyAgg = agg.copy(aggregateExpressions = agg.aggregateExpressions.to(LazyList))
       val optimized = Optimize.execute(lazyAgg)
       assert(partialAggs(optimized).nonEmpty)
@@ -829,7 +828,7 @@ class PushPartialAggregationThroughJoinSuite
   test("GROUP BY expression of the pushed side is evaluated below the PartialAggregate") {
     withPushConf() {
       // `PullOutGroupingExpressions` turns `GROUP BY CAST(a AS LONG)` into an alias in a `Project`
-      // between the `Join` and the `Aggregate`; `buildPartialSide` must still evaluate that
+      // between the `Join` and the `Aggregate`; `buildSide` must still evaluate that
       // expression below the pushed `PartialAggregate` and group by it there, or the grouping
       // reference would dangle above a join side that no longer computes it. A deterministic
       // widening cast (rather than e.g. `a + 1`, which ANSI mode cannot prove overflow-free) keeps
@@ -843,7 +842,7 @@ class PushPartialAggregationThroughJoinSuite
         s"expected CAST(a AS LONG) evaluated below the PartialAggregate: $opt")
       assertValidOptimized(q, opt)
 
-      // Pairing case for the side-projection no-throw guard (`sideProjectList.forall(...)`):
+      // Pairing case for the side-projection no-throw guard (`side.projectList.forall(...)`):
       // `testRelation1`'s `a` has ratio 0.01 <= 0.5, so without that guard `GROUP BY a + 1`
       // (which can overflow under ANSI mode) would push `testRelation1` and evaluate `a + 1` on
       // rows the join discards.
@@ -855,11 +854,11 @@ class PushPartialAggregationThroughJoinSuite
 
     withPushConf(ratio = 1.0) {
       // `dim`'s own (`dk`, `p`) pair is jointly unique (`Distinct`), but `dk` alone is not, and
-      // `p` is never the join key. `benefitRatioForSide` must check uniqueness against `YEAR(p)`
+      // `p` is never the join key. `eligibleBenefitRatio` must check uniqueness against `YEAR(p)`
       // itself, not the bare column `p`, or `{dk, p} subsetOf {dk, p}` would wrongly treat this
       // side as "already reduced" under the join key plus the *unwrapped* grouping column and
       // skip a push it should make, purely because the `YEAR(...)` wrapper was dropped (see the
-      // `unwrappedGroupExps` comment in `benefitRatioForSide`). `buildPartialSide` must also
+      // `unwrappedGroupExps` comment in `eligibleBenefitRatio`). `buildSide` must also
       // evaluate `YEAR(p)` below the pushed `PartialAggregate`, or its grouping reference would
       // dangle above a join side that no longer computes it.
       val fk = attr("fk")

@@ -593,11 +593,12 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     // Every opposite-side-only case elsewhere in this suite reads nullable columns (a `CREATE
     // TABLE ... NOT NULL` column constraint is tracked as table metadata, not as the resulting
     // relation's attribute nullability, so it does not actually produce a non-nullable attribute;
-    // a literal-derived column does), so each `singleRowBufferExprs` branch above only ever runs
-    // its nullable (`IsNull`-guarded) half, and `MergeBuffer.scaleBuffer`'s DOUBLE branch is never
-    // run with a multiplicity at all. A high word of 0 instead of a sign extension for a negative
-    // NOT NULL BIGINT, a wrong NOT NULL decimal buffer, a wrong NOT NULL COUNT shortcut, or a
-    // mis-cast DOUBLE scaling would give wrong results here with no other test failing.
+    // a literal-derived column does), so each `MergeBuffer.fromSingleRow` branch above only ever
+    // runs its nullable (`IsNull`-guarded) half, and `MergeBuffer.updateExpressions`'s DOUBLE
+    // branch is never run with a multiplicity at all. A high word of 0 instead of a sign extension
+    // for a negative NOT NULL BIGINT, a wrong NOT NULL decimal buffer, a wrong NOT NULL COUNT
+    // shortcut, or a mis-cast DOUBLE scaling would give wrong results here with no other test
+    // failing.
     withTempView("nn_fact", "nn_addr", "nn_big") {
       sql(
         """
@@ -621,7 +622,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
       // `wide_dec` (DECIMAL(20, 2)) stays a Decimal Sum/Average (not rewritten to BIGINT/DOUBLE
       // by `DecimalAggregates` like DECIMAL(7, 2)), exercising the non-nullable Decimal
-      // single-row buffer branches in `singleRowBufferExprs`.
+      // single-row buffer branches in `MergeBuffer.fromSingleRow`.
       val query =
         """
           |SELECT f.id, SUM(f.net_paid), AVG(f.net_paid), SUM(f.wide_dec), AVG(f.wide_dec),
@@ -1022,7 +1023,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       }
 
       // Standalone MIN(string) on Parquet tables with CBO stats must not push down: its buffer
-      // (StringType) is not hash-aggregatable, so supportsHashForSide rejects the push to avoid
+      // (StringType) is not hash-aggregatable, so `eligibleBenefitRatio` rejects the push to avoid
       // a SortAggregateExec fallback below the join (arith_fact shrinks at ratio = 0.5 as above).
       withPushConf(ratio = 0.5) {
         val dfMinStr = sql("SELECT d.k, MIN(f.s) FROM arith_fact f JOIN arith_dim d " +
@@ -1290,17 +1291,19 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
         val df = sql(nestedCteQ)
         assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 8)
-        // Both copies of the inner CTE join push identically, so both pre-join PartialAggregate
-        // shuffles inside `c` are reused across the two UNION ALL branches.
-        val reusedPartialAggExchanges = collect(df.queryExecution.executedPlan) {
+        // Both copies of the inner CTE join push identically, so the entire pushed CTE body
+        // (its SortMergeJoin over both pre-join PartialAggregates + partial merge) is reused via
+        // a single ReusedExchangeExec across the two UNION ALL branches.
+        val reusedCteJoinExchanges = collect(df.queryExecution.executedPlan) {
           case ReusedExchangeExec(_, ex)
-              if ex.exists {
-                case h: HashAggregateExec => h.requiredChildDistributionExpressions.isEmpty
-                case _ => false
-              } => ex
+              if ex.exists(_.isInstanceOf[BaseJoinExec]) &&
+                ex.exists {
+                  case h: HashAggregateExec => h.requiredChildDistributionExpressions.isEmpty
+                  case _ => false
+                } => ex
         }
-        assert(reusedPartialAggExchanges.size >= 2,
-          s"expected pushed PartialAggregate exchanges inside CTE c to be reused:\n" +
+        assert(reusedCteJoinExchanges.size === 1,
+          s"expected the pushed inner CTE join exchange to be reused once:\n" +
             s"${df.queryExecution.executedPlan}")
         checkAnswer(df, nestedBase)
       }

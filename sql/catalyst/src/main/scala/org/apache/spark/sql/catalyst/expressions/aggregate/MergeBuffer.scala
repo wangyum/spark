@@ -200,8 +200,10 @@ case class MergeBuffer(
 
 object MergeBuffer {
 
-  private val ansiEvalContext = NumericEvalContext(EvalMode.ANSI)
-  private val legacyEvalContext = NumericEvalContext(EvalMode.LEGACY)
+  private val ansiEvalContext =
+    NumericEvalContext(EvalMode.ANSI, allowDecimalPrecisionLoss = true)
+  private val legacyEvalContext =
+    NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)
 
   private def countEvalContext(failOnOverflow: Boolean): NumericEvalContext =
     if (failOnOverflow) ansiEvalContext else legacyEvalContext
