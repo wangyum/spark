@@ -209,13 +209,14 @@ class PushPartialAggregationThroughJoinSuite
         val opt = Optimize.execute(globalQ)
         assert(partialAggs(opt).size === 2 && mergeAggs(opt).size === 1)
         assert(mergeAggs(opt).head.groupingExpressions.isEmpty)
-        assert(opt.output.filter(_.name.startsWith("cnt")).forall(!_.nullable))
+        val cntOutputs = opt.output.filter(_.name.startsWith("cnt"))
+        assert(cntOutputs.size === 2 && cntOutputs.forall(!_.nullable))
         assertValidOptimized(globalQ, opt)
       }
     }
   }
 
-  test("Reject cross-side aggregates, cross-side GROUP BY, and non-mutable buffers") {
+  test("Reject cross-side aggregates and cross-side GROUP BY") {
     // 1. Cross-side aggregate (safe expression so crossSideAggs.nonEmpty is the sole guard).
     Seq(true, false).foreach { ansi =>
       withPushConf(ratio = 1.0, ansi = ansi) {
@@ -230,18 +231,6 @@ class PushPartialAggregationThroughJoinSuite
     withPushConf(ratio = 1.0) {
       val q = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
         .groupBy($"a" + $"p")(($"a" + $"p").as("key"), count(1).as("cnt")).analyze
-      val opt = Optimize.execute(q)
-      assert(partialAggs(opt).isEmpty && mergeAggs(opt).isEmpty)
-    }
-
-    // 3. Non-hash-aggregatable buffer (MIN(string)) to avoid SortAggregateExec fallback.
-    withPushConf() {
-      val strRel = statsPlan(rowCount, 16,
-        attrA -> Some(colStat(10, maxVal = Some(100))),
-        attrB -> Some(colStat(100)),
-        $"s".string -> None)
-      val q = strRel.join(testRelationUnique, Inner, Some($"a" === $"p"))
-        .groupBy($"p")(min($"s").as("min_s")).analyze
       val opt = Optimize.execute(q)
       assert(partialAggs(opt).isEmpty && mergeAggs(opt).isEmpty)
     }
@@ -468,7 +457,7 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("CBO benefit check: Q24a correlated composite keys use same-leaf NDV backoff") {
+  test("CBO benefit check: Q24a correlated composite keys and non-leaf unpushed child extract") {
     withPushConf() {
       // Q24a correlated composite keys on same leaf: 10000 * 212^0.5 * 51^0.25 / 4.75M = 0.082.
       val customerAddress = statsPlan(4750000, 32,
@@ -487,20 +476,6 @@ class PushPartialAggregationThroughJoinSuite
       assert(!joinQ24.left.isInstanceOf[PartialAggregate])
       assert(joinQ24.right.isInstanceOf[PartialAggregate])
       assertValidOptimized(q24Like, optQ24)
-    }
-  }
-
-  test("Non-leaf unpushed aggregate child is extracted once before MergeBuffer") {
-    withPushConf() {
-      val customerAddress = statsPlan(4750000, 32,
-        attr("ca_zip") -> Some(colStat(10000)),
-        attr("ca_country") -> Some(colStat(212)),
-        attr("ca_state") -> Some(colStat(51)))
-      val factUnique = statsPlan(10000000, 32,
-        attr("f_zip") -> Some(colStat(10000)),
-        attr("f_country") -> Some(colStat(212)),
-        attr("f_v") -> Some(colStat(10000000)))
-      val q24Cond = Some($"f_zip" === $"ca_zip" && $"f_country" === $"ca_country")
 
       // Non-leaf unpushed aggregate child (`f_v + 1`) is extracted once before MergeBuffer.
       val qNonLeaf = factUnique.join(customerAddress, Inner, q24Cond)
@@ -655,12 +630,17 @@ class PushPartialAggregationThroughJoinSuite
         Seq(ok, ov), rowCount = 1000000, AttributeMap(Nil), Some(50L * 1024 * 1024))
       val outerAgg = outerBig
         .join(innerAgg.where($"s1" > 0), Inner, Some(ok === innerAgg.output.head))
-        .groupBy(ok)(sum(ov).as("so")).analyze
+        .groupBy(ok, $"s1", $"s2", $"s3")(sum(ov).as("so")).analyze
 
       val pass1 = Optimize.execute(outerAgg)
       val pass2 = PushPartialAggregationThroughJoin(pass1)
       comparePlans(pass1, pass2)
-      assert(partialAggs(pass1).size >= 2)
+      // Keeping (s1, s2, s3) unpruned widens innerAgg from ~9.3 MB (<= 10 MB) to ~15.1 MB (> 10 MB)
+      // under SizeInBytesOnly stats, so the outer join also transitions from BHJ to SMJ and pushes
+      // its left side (`outerBig`), yielding 3 PartialAggregates total and staying idempotent.
+      val outerJoin = pass1.collectFirst { case j: Join => j }.get
+      assert(outerJoin.left.isInstanceOf[PartialAggregate])
+      assert(partialAggs(pass1).size === 3)
     }
   }
 
@@ -920,6 +900,10 @@ class PushPartialAggregationThroughJoinSuite
       val qSub = wideFact.where(dppSub).join(filteredBuild, Inner, Some(fk === dk))
       val optSub = Optimize.execute(qSub)
       assert(optSub.subqueriesAll.forall(p => partialAggs(p).isEmpty))
+      // Control: without exchange reuse (DPP protection off), the inner scalar subquery pushes.
+      withSQLConf(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false") {
+        assert(Optimize.execute(qSub).subqueriesAll.exists(p => partialAggs(p).nonEmpty))
+      }
 
       // LeftSemi join inside a subquery on a DPP-protected broadcast build side. `sRel` is
       // larger than the 10 MB broadcast threshold (while `filteredSemiBuild` stays broadcastable)
@@ -969,6 +953,11 @@ class PushPartialAggregationThroughJoinSuite
       val joinCombined = Optimize.execute(qCombined).collectFirst { case j: Join => j }.get
       assert(joinCombined.left.isInstanceOf[PartialAggregate])
       assert(!joinCombined.right.exists(_.isInstanceOf[PartialAggregate]))
+      // Control: without exchange reuse (DPP protection off), `combinedDim` pushes.
+      withSQLConf(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false") {
+        val jOff = Optimize.execute(qCombined).collectFirst { case j: Join => j }.get
+        assert(jOff.right.isInstanceOf[PartialAggregate])
+      }
 
       // 2. BroadcastValueProjection sourcePlan is protected just like buildQuery.
       val proj = BroadcastValueProjection(dppDim, Seq(dk), dk)

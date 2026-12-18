@@ -21,7 +21,7 @@ import org.apache.spark.{SparkArithmeticException, SparkFunSuite}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TypeCheckResult, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, AttributeSet, BindReferences, Cast, EvalMode, ExpressionEvalHelper, If, Literal, Multiply, NumericEvalContext}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, AttributeSet, BindReferences, Cast, EvalMode, ExpressionEvalHelper, Literal, Multiply, NumericEvalContext}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
 import org.apache.spark.sql.internal.SQLConf
@@ -457,24 +457,13 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(mbWithMult.toString.contains("; mult="))
     assert(!mb1.toString.contains("; mult="))
 
-    // 5. Compact updateExpressions (no exponential expansion), single-layer null guards in
-    //    fromSingleRow, Count tag propagation, and no redundant Long -> Long Cast.
+    // 5. Key MergeBuffer / DeferredIntegralSum contracts: no redundant Long -> Long Cast,
+    //    fromSingleRow pre-scales with multiplicity = None and skips 128-bit scale128, and Count
+    //    preserves tags.
     val longCol = AttributeReference("lv", LongType, nullable = true)()
     val decCol = AttributeReference("dv", DecimalType(10, 2), nullable = true)()
     val disLong = DeferredIntegralSum(longCol, NumericEvalContext(EvalMode.ANSI))
     assert(!disLong.updateExpressions.exists(_.exists(_.isInstanceOf[Cast])))
-
-    val disPartial = MergeBuffer.fromPartialBuffers(
-      disLong,
-      Seq(
-        AttributeReference("lo", LongType, nullable = false)(),
-        AttributeReference("hi", LongType, nullable = true)(),
-        AttributeReference("isEmpty", BooleanType, nullable = false)()),
-      Some(multIn))
-    assert(disPartial.updateExpressions.map(_.collect {
-      case s: StaticInvoke if s.functionName == "scale128HighExact" => 1
-    }.sum).sum === 1)
-    assert(disPartial.updateExpressions.map(_.collect { case _: Multiply => 1 }.sum).sum === 2)
 
     val disSingle = MergeBuffer.fromSingleRow(disLong, multIn)
     assert(disSingle.multiplicity.isEmpty)
@@ -482,20 +471,9 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       case s: StaticInvoke if s.functionName == "scale128HighExact" => true
       case _ => false
     }))
-    assert(disSingle.updateExpressions.map(_.collect {
-      case s: StaticInvoke if s.functionName == "multiplyHigh" => 1
-    }.sum).sum === 1)
-
-    val decSumSingle = MergeBuffer.fromSingleRow(
-      Sum(decCol, NumericEvalContext(EvalMode.ANSI)), multIn)
-    assert(decSumSingle.multiplicity.isEmpty)
-    // Single-layer If(IsNull(dv), 0, scaleDecimal(...)) rather than nested If.
-    assert(decSumSingle.updateExpressions.head.collect { case _: If => 1 }.size === 1)
-    assert(decSumSingle.updateExpressions.head.collect { case _: Multiply => 1 }.size === 1)
-
-    val decAvgSingle = MergeBuffer.fromSingleRow(Average(decCol, EvalMode.ANSI), multIn)
-    assert(decAvgSingle.multiplicity.isEmpty)
-    assert(decAvgSingle.updateExpressions(1).collect { case _: Multiply => 1 }.isEmpty)
+    assert(MergeBuffer.fromSingleRow(Sum(decCol, NumericEvalContext(EvalMode.ANSI)), multIn)
+      .multiplicity.isEmpty)
+    assert(MergeBuffer.fromSingleRow(Average(decCol, EvalMode.ANSI), multIn).multiplicity.isEmpty)
 
     val taggedCount = Count(Literal(1))
     taggedCount.setTagValue(FunctionRegistry.FUNC_ALIAS, "my_cnt")

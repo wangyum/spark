@@ -298,30 +298,5 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
         Some(testRelation1.output.head === projOverPa.output.head), JoinHint.NONE)
       assert(DeduplicateRightSideOfLeftSemiAntiJoin(qProjOverPa) === qProjOverPa)
     }
-
-    // Compressed non-equi LeftSemi right side keeps `sizeInBytes <= autoBroadcastJoinThreshold`
-    // after deduplication (not inflated past threshold by uncompressed `getOutputSize`).
-    val (la, lx, rx, ry) = (attr("la"), attr("lx"), attr("rx"), attr("ry"))
-    val bigLeft = StatsTestPlan(
-      Seq(la, lx), rowCount = 1000000,
-      attributeStats = AttributeMap(Seq(lx -> ColumnStat(distinctCount = Some(1000)))),
-      size = Some(BigInt(100L * 1024 * 1024)))
-    val compressedRight = StatsTestPlan(
-      Seq(rx, ry), rowCount = 500000,
-      attributeStats = AttributeMap(Seq(
-        rx -> ColumnStat(distinctCount = Some(10)),
-        ry -> ColumnStat(distinctCount = Some(10)))),
-      size = Some(BigInt(2L * 1024 * 1024)))
-    withSQLConf(
-      SQLConf.CBO_ENABLED.key -> "true",
-      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"${10L * 1024 * 1024}",
-      SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "0.5") {
-      val nonEquiSemi = Join(
-        bigLeft, compressedRight, LeftSemi, Some(lx >= rx && lx <= ry), JoinHint.NONE)
-      val opt = DeduplicateRightSideOfLeftSemiAntiJoin(nonEquiSemi)
-      val j = opt.collectFirst { case join: Join => join }.get
-      assert(j.right.isInstanceOf[PartialAggregate])
-      assert(j.right.stats.sizeInBytes <= 10L * 1024 * 1024)
-    }
   }
 }

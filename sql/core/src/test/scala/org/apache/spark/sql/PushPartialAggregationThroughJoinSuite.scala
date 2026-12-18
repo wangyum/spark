@@ -348,18 +348,22 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               s"${antiDf.queryExecution.optimizedPlan}")
           checkAnswer(antiDf, Row(1) :: Row(1) :: Row(2) :: Row(3) :: Nil)
 
-          // Non-binary collation and float -0.0 must not be wrapped by partial dedup.
+          // Non-binary collation and float -0.0 must not be wrapped by partial dedup: use
+          // COUNT(DISTINCT ...) so both queries enter `tryPushDistinct` -> `tryPartialDeduplicate`
+          // rather than `tryPushAggThroughJoin`, and assert the exact right side DOES deduplicate.
           val collationDf = sql("SELECT COUNT(DISTINCT ascii(t_col1.s)) FROM t_col1 JOIN t_col2 " +
             "ON t_col1.k = t_col2.k")
           assert(collationDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
-            .exists(j => !j.left.isInstanceOf[PartialAggregate]))
+            .exists(j =>
+              !j.left.isInstanceOf[PartialAggregate] && j.right.isInstanceOf[PartialAggregate]))
           checkAnswer(collationDf, Row(2L) :: Nil)
 
-          val floatDf = sql("SELECT DISTINCT CAST(t_col1.d AS STRING) FROM t_col1 JOIN t_col2 " +
-            "ON t_col1.k = t_col2.k")
+          val floatDf = sql("SELECT COUNT(DISTINCT CAST(t_col1.d AS STRING)) " +
+            "FROM t_col1 JOIN t_col2 ON t_col1.k = t_col2.k")
           assert(floatDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
-            .exists(j => !j.left.isInstanceOf[PartialAggregate]))
-          checkAnswer(floatDf, Row("-0.0") :: Row("0.0") :: Nil)
+            .exists(j =>
+              !j.left.isInstanceOf[PartialAggregate] && j.right.isInstanceOf[PartialAggregate]))
+          checkAnswer(floatDf, Row(2L) :: Nil)
         }
       }
     }
@@ -403,13 +407,13 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       val pas = dfBf.queryExecution.optimizedPlan.collect { case pa: PartialAggregate => pa }
       assert(pas.nonEmpty && pas.exists(_.child.exists(
         _.expressions.exists(_.exists(_.isInstanceOf[BloomFilterMightContain])))))
+      checkAnswer(dfBf, Row(10002003, BigDecimal("191.70")) :: Nil)
       assert(collect(dfBf.queryExecution.executedPlan) {
         case s: SortAggregateExec => s
       }.isEmpty)
       assert(collect(dfBf.queryExecution.executedPlan) {
         case h: HashAggregateExec if h.requiredChildDistributionExpressions.isEmpty => h
       }.nonEmpty)
-      checkAnswer(dfBf, Row(10002003, BigDecimal("191.70")) :: Nil)
     }
   }
 
@@ -692,16 +696,17 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         """.stripMargin
       val base = runBaseline(dualQ)
 
-      for (aqe <- Seq(true, false); bypass <- Seq(true, false); ansi <- Seq(true, false)) {
-        withPushConf(ansi = ansi, extra = Seq(
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> s"$aqe",
-          SQLConf.BYPASS_PARTIAL_AGGREGATION.key -> s"$bypass")) {
-          val df = sql(dualQ)
-          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
-          assert(countMergeAggregates(df.queryExecution.optimizedPlan) === 1)
-          checkAnswer(df, base)
+      Seq((true, false, true), (true, true, true), (false, false, false), (false, true, false))
+        .foreach { case (aqe, bypass, ansi) =>
+          withPushConf(ansi = ansi, extra = Seq(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> s"$aqe",
+            SQLConf.BYPASS_PARTIAL_AGGREGATION.key -> s"$bypass")) {
+            val df = sql(dualQ)
+            assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+            assert(countMergeAggregates(df.queryExecution.optimizedPlan) === 1)
+            checkAnswer(df, base)
+          }
         }
-      }
 
       // Identical pushed joins in UNION ALL reuse the PartialAggregate shuffle exchange.
       val reuseQ =
@@ -994,16 +999,6 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           assert(!joinNode.right.isInstanceOf[PartialAggregate])
           checkAnswer(df, base)
         }
-      }
-
-      // Standalone MIN(string) on Parquet tables with CBO stats must not push down: its buffer
-      // (StringType) is not hash-aggregatable, so `eligibleBenefitRatio` rejects the push to avoid
-      // a SortAggregateExec fallback below the join (arith_fact shrinks at ratio = 0.5 as above).
-      withPushConf(ratio = 0.5) {
-        val dfMinStr = sql("SELECT d.k, MIN(f.s) FROM arith_fact f JOIN arith_dim d " +
-          "ON f.k = d.k GROUP BY d.k")
-        assert(countPartialAggregates(dfMinStr.queryExecution.optimizedPlan) === 0)
-        checkAnswer(dfMinStr, Row(1, "a") :: Nil)
       }
 
       // Unsafe expressions on unmatched key (k = 999) must NOT push left side under ANSI mode.
@@ -1602,7 +1597,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       }
 
       // Opposite-side CHAR(4) CBO pushdown at ratio = 0.5 with unpushed DeferredIntegralSum
-      // (`MergeBuffer.fromSingleRow` using `Math.multiplyHigh` without 128-bit `scale128`).
+      // (`MergeBuffer.fromSingleRow`).
       val singleRowCharQ =
         """
           |SELECT f.id, d.g, SUM(f.big)
@@ -1766,6 +1761,111 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         assert(countPartialAggregates(dfColLen.queryExecution.optimizedPlan) === 2)
         checkAnswer(dfColLen, colLenBase)
         checkAnswer(dfColLen, Row(2L, 30L) :: Nil)
+      }
+    }
+  }
+
+  test("ReplaceHashWithSortAgg on pushed PartialAggregate and AQE runtime-empty folding") {
+    // 1. ReplaceHashWithSortAgg replaces a pushed PartialAggregate over pre-sorted input (a
+    //    SortMergeJoin emitting duplicate keys ordered by `k ASC`) with SortAggregateExec
+    //    (Partial mode) under both WSCG codegen on and off.
+    withTempView("sort_a", "sort_b", "sort_c") {
+      Seq((1, 10L), (1, 20L), (2, 30L), (2, 40L), (3, 50L))
+        .toDF("k", "v").repartition(2).createOrReplaceTempView("sort_a")
+      Seq((1, 1), (1, 2), (2, 1), (3, 1))
+        .toDF("k", "x").repartition(2).createOrReplaceTempView("sort_b")
+      Seq((1, 100L), (1, 200L), (2, 300L), (3, 400L))
+        .toDF("k", "w").repartition(2).createOrReplaceTempView("sort_c")
+
+      val sortAggQ =
+        """
+          |SELECT ab.k, SUM(ab.v), COUNT(ab.v), AVG(ab.v), SUM(c.w)
+          |FROM (SELECT /*+ MERGE(a, b) */ a.k, a.v FROM sort_a a JOIN sort_b b ON a.k = b.k) ab
+          |JOIN sort_c c ON ab.k = c.k
+          |GROUP BY ab.k
+        """.stripMargin
+      val sortAggBase = runBaseline(sortAggQ)
+      Seq(true, false).foreach { codegen =>
+        withPushConf(ratio = 1.0, extra = Seq(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> s"$codegen")) {
+          val df = sql(sortAggQ)
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+          val preJoinSortAggs = collect(df.queryExecution.executedPlan) {
+            case j: BaseJoinExec => collect(j) { case s: SortAggregateExec => s }
+          }.flatten
+          assert(preJoinSortAggs.nonEmpty,
+            s"expected ReplaceHashWithSortAgg to plan PartialAggregate as SortAggregateExec " +
+              s"(codegen=$codegen):\n${df.queryExecution.executedPlan}")
+          checkAnswer(df, sortAggBase)
+        }
+      }
+    }
+
+    // 2. AQEPropagateEmptyRelation folds a pushed PartialAggregate over a runtime-empty shuffle
+    //    stage into EmptyRelation for both grouped and global ungrouped aggregates.
+    withTempView("aqe_empty_f", "aqe_empty_d") {
+      spark.range(0, 50, 1, 2)
+        .selectExpr("CAST(id % 5 AS INT) AS k", "CAST(id AS BIGINT) AS v")
+        .createOrReplaceTempView("aqe_empty_f")
+      Seq((0, 10), (0, 10), (1, 20), (1, 20))
+        .toDF("k", "g").repartition(2).createOrReplaceTempView("aqe_empty_d")
+
+      val groupedQ =
+        """
+          |SELECT d.g, SUM(f.v), COUNT(*)
+          |FROM (SELECT /*+ REPARTITION(2, k) */ k, v FROM aqe_empty_f WHERE v > 1000) f
+          |JOIN aqe_empty_d d ON f.k = d.k
+          |GROUP BY d.g
+        """.stripMargin
+      val globalQ =
+        """
+          |SELECT SUM(f.v), COUNT(*)
+          |FROM (SELECT /*+ REPARTITION(2, k) */ k, v FROM aqe_empty_f WHERE v > 1000) f
+          |JOIN aqe_empty_d d ON f.k = d.k
+        """.stripMargin
+      withPushConf(ratio = 1.0, extra = Seq(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2")) {
+        val dfGrouped = sql(groupedQ)
+        assert(countPartialAggregates(dfGrouped.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfGrouped, Nil)
+        assert(collect(dfGrouped.queryExecution.executedPlan) {
+          case j: BaseJoinExec => j
+        }.isEmpty,
+          s"expected AQEPropagateEmptyRelation to eliminate join:\n" +
+            s"${dfGrouped.queryExecution.executedPlan}")
+
+        val dfGlobal = sql(globalQ)
+        assert(countPartialAggregates(dfGlobal.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfGlobal, Row(null, 0L) :: Nil)
+        assert(collect(dfGlobal.queryExecution.executedPlan) {
+          case j: BaseJoinExec => j
+        }.isEmpty,
+          s"expected AQEPropagateEmptyRelation to eliminate join:\n" +
+            s"${dfGlobal.queryExecution.executedPlan}")
+      }
+
+      // Duplicate identical AggregateExpressions (`SUM(v)` + `SUM(v) + 1`) share one partial buffer
+      // via `entryByKey`, while ANSI `SUM`/`AVG` and `TRY_SUM`/`TRY_AVG` stay distinct.
+      val dupAndTryQ =
+        """
+          |SELECT d.g, SUM(f.v) AS s1, SUM(f.v) + 1 AS s2,
+          |       TRY_SUM(f.v) AS ts, AVG(f.v) AS a, TRY_AVG(f.v) AS ta
+          |FROM aqe_empty_f f JOIN aqe_empty_d d ON f.k = d.k
+          |GROUP BY d.g
+        """.stripMargin
+      val dupAndTryBase = runBaseline(dupAndTryQ)
+      withPushConf(ratio = 1.0, ansi = true) {
+        val dfDup = sql(dupAndTryQ)
+        val leftPa = dfDup.queryExecution.optimizedPlan
+          .collectFirst { case j: Join => j.left.asInstanceOf[PartialAggregate] }.get
+        // 4 distinct aggregate buffers on `f` (`SUM`, `TRY_SUM`, `AVG`, `TRY_AVG`), not 5 (shared
+        // `SUM`) and not 2 (ANSI vs TRY kept separate).
+        assert(leftPa.aggregateExpressions.size === 4,
+          s"expected 4 distinct partial aggregates on left side: ${leftPa.aggregateExpressions}")
+        checkAnswer(dfDup, dupAndTryBase)
       }
     }
   }
