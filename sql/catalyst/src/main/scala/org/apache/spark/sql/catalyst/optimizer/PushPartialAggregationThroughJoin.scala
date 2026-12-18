@@ -609,28 +609,38 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   /**
    * Whether `expr` is safe to evaluate on every row of a pushed join side before the inner join
-   * filters any rows out. `UnscaledValue` (inserted by `DecimalAggregates`), CHAR read-side
-   * padding, and `If`/`CaseWhen` do not throw on their own (they only throw if a sub-expression
-   * does), so they are traversed recursively alongside `ExprUtils.isTotalOperator`.
+   * filters any rows out. Delegates to [[ExprUtils.canEvaluateUnconditionally]] after replacing
+   * rule-relevant total wrappers (`Alias`, CHAR read-side padding, `UnscaledValue(p <= 18)`,
+   * `If`/`CaseWhen`/`Upper`/`Lower`, and provably overflow-free Decimal/Double arithmetic) with
+   * typed stand-in attributes, following the same pattern as `InjectRuntimeFilter` and
+   * `V2ScanRelationPushDown`.
    */
   private def canPushUnconditionally(expr: Expression): Boolean = {
-    expr.deterministic && !expr.containsPattern(PLAN_EXPRESSION) &&
-      canPushUnconditionallyInternal(expr)
+    if (!expr.deterministic || expr.containsPattern(PLAN_EXPRESSION)) {
+      return false
+    }
+    ExprUtils.canEvaluateUnconditionally(expr) ||
+      ExprUtils.canEvaluateUnconditionally(expr.transformUp {
+        case Alias(child, _) => child
+        case CharVarcharUtils.ReadSidePadding(child, _) => child
+        case u: UnscaledValue => u.child.dataType match {
+          case DecimalType.Fixed(p, _) if p <= Decimal.MAX_LONG_DIGITS =>
+            standInIfChildrenTotal(u)
+          case _ => u
+        }
+        case e @ (_: If | _: CaseWhen | _: Upper | _: Lower) =>
+          standInIfChildrenTotal(e)
+        case e if isOverflowFreeArithmetic(e) =>
+          standInIfChildrenTotal(e)
+      })
   }
 
-  private def canPushUnconditionallyInternal(expr: Expression): Boolean = expr match {
-    case _: AttributeReference | _: Literal | _: ResolvedCollation => true
-    case CharVarcharUtils.ReadSidePadding(child, _) => canPushUnconditionallyInternal(child)
-    case u: UnscaledValue => u.child.dataType match {
-      case DecimalType.Fixed(p, _) if p <= Decimal.MAX_LONG_DIGITS =>
-        canPushUnconditionallyInternal(u.child)
-      case _ => false
+  private def standInIfChildrenTotal(e: Expression): Expression = {
+    if (e.children.forall(ExprUtils.canEvaluateUnconditionally)) {
+      AttributeReference("_total", e.dataType, e.nullable)()
+    } else {
+      e
     }
-    case _: Alias | _: If | _: CaseWhen | _: Upper | _: Lower =>
-      expr.children.forall(canPushUnconditionallyInternal)
-    case _ if ExprUtils.isTotalOperator(expr) || isOverflowFreeArithmetic(expr) =>
-      expr.children.forall(canPushUnconditionallyInternal)
-    case _ => false
   }
 
   // Under ANSI mode, Decimal Add/Subtract/Multiply and non-zero-literal Divide report
