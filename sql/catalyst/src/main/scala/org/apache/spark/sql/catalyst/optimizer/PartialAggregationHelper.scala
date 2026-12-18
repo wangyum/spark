@@ -130,6 +130,17 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * (`d_1 * d_2^(1/2) * d_3^(1/4) ...` for `d_1 >= d_2 >= ...`) to model intra-table correlation
    * (e.g. `(ca_zip, ca_country, ca_state)` on `customer_address`), while columns from distinct
    * leaf relations are multiplied independently.
+   *
+   * Walks each attribute through projections, joins, and filters that do not directly constrain it
+   * back to its unscaled leaf statistics and applies Yao's finite-population occupancy formula
+   * `D0 * (1 - (1 - n / N0)^(N0 / D0))`. This intentionally diverges from
+   * [[org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils.updateStat]],
+   * which scales `distinctCount` linearly with `rowCount` (keeping `distinctCount / rowCount`
+   * constant across selective filters on unrelated columns and falsely making filtered subtrees
+   * look just as reducible as the unfiltered table). Runtime filters (`BloomFilterMightContain`,
+   * [[DynamicPruning]], which this rule's own optimizer batch only ever sees in its logical
+   * `DynamicPruningSubquery` form) are not estimated by `FilterEstimation` and are traversed
+   * through like `IsNotNull`.
    */
   protected def estimatedReductionRatio(
       groupingAttrs: Seq[Attribute],
@@ -137,16 +148,61 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     plan.stats.rowCount.filter(_ > 0).map { rows =>
       val rowCount = rows.toDouble
       val perOriginNdvs = new IdentityHashMap[LogicalPlan, ArrayBuffer[Double]]()
-      val iter = groupingAttrs.iterator
-      while (iter.hasNext) {
-        expectedDistinctCount(iter.next(), plan, rowCount) match {
-          case Some((origin, d)) =>
+
+      def recordNdv(attr: Attribute, p: LogicalPlan): Boolean = p match {
+        case Project(projectList, child) =>
+          projectList.find(_.exprId == attr.exprId) match {
+            case Some(Alias(e, _)) if e.deterministic && e.references.isEmpty =>
+              // A reference-free deterministic alias (e.g. a literal branch tag) takes at most
+              // one distinct value, contributing factor 1.0 to the group count.
+              true
+            case Some(Alias(e, _)) if e.deterministic && e.references.size == 1 =>
+              // A deterministic function of a single column (e.g. CHAR read-side padding) has at
+              // most as many distinct values as the underlying column.
+              recordNdv(e.references.head, child)
+            case Some(_: Alias) =>
+              false
+            case _ =>
+              recordNdv(attr, child)
+          }
+        case Filter(cond, child)
+            if !splitConjunctivePredicates(cond).exists(pred =>
+              !pred.isInstanceOf[IsNotNull] &&
+                !pred.isInstanceOf[BloomFilterMightContain] &&
+                !pred.isInstanceOf[DynamicPruning] &&
+                pred.references.contains(attr)) =>
+          recordNdv(attr, child)
+        case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
+          recordNdv(attr, left)
+        case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
+          recordNdv(attr, right)
+        case _ =>
+          val ndvOpt = for {
+            originRows <- p.stats.rowCount if originRows > 0
+            stat <- p.stats.attributeStats.get(attr)
+            distinctCount <- stat.distinctCount
+          } yield {
+            val adjusted =
+              if (stat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
+            val n0 = originRows.toDouble
+            val d0 = adjusted.toDouble.min(n0)
+            val expected = if (rowCount < n0 && d0 > 1.0 && d0 < n0) {
+              d0 * (1.0 - math.pow(1.0 - rowCount / n0, n0 / d0))
+            } else {
+              d0.min(rowCount)
+            }
+            (findLeaf(p).getOrElse(p), expected)
+          }
+          ndvOpt.exists { case (origin, d) =>
             perOriginNdvs.computeIfAbsent(origin, _ => new ArrayBuffer[Double]()) += d
-          case None =>
-            // Any grouping column without distinctCount stats bounds the group count only by
-            // `rowCount`, so the combined ratio would always clamp to 1.0.
-            return 1.0
-        }
+            true
+          }
+      }
+
+      // Any grouping column without distinctCount stats bounds the group count only by `rowCount`,
+      // so the combined ratio would always clamp to 1.0.
+      if (!groupingAttrs.forall(recordNdv(_, plan))) {
+        return 1.0
       }
       val estimatedGroups = perOriginNdvs.values().asScala.foldLeft(1.0) { (acc, ndvs) =>
         val sorted = ndvs.sortBy(-_)
@@ -160,85 +216,6 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       }
       (estimatedGroups / rowCount).min(1.0)
     }.getOrElse(1.0)
-  }
-
-  /**
-   * Estimates the conditional distinct count of `attr` in a subtree of `rowCount` rows using
-   * Yao's finite-population occupancy formula `D0 * (1 - (1 - n / N0)^(N0 / D0))`.
-   */
-  private def expectedDistinctCount(
-      attr: Attribute,
-      plan: LogicalPlan,
-      rowCount: Double): Option[(LogicalPlan, Double)] = {
-    resolveOriginStats(attr, plan).flatMap { case (originPlan, originRows, columnStat) =>
-      columnStat.distinctCount.map { distinctCount =>
-        val adjusted =
-          if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
-        val n0 = originRows.toDouble
-        val d0 = adjusted.toDouble.min(n0)
-        val expected = if (rowCount < n0 && d0 > 1.0 && d0 < n0) {
-          d0 * (1.0 - math.pow(1.0 - rowCount / n0, n0 / d0))
-        } else {
-          d0.min(rowCount)
-        }
-        (originPlan, expected)
-      }
-    }
-  }
-
-  /**
-   * Resolves `attr` through projections, joins, and filters that do not directly constrain `attr`
-   * back to its unscaled `(leafPlan, originRowCount, columnStat)`.
-   *
-   * Note: this intentionally diverges from
-   * [[org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils.updateStat]],
-   * which scales every column's `distinctCount` linearly with `rowCount`. Linear scaling keeps
-   * `distinctCount / rowCount` constant across selective filters on unrelated columns, falsely
-   * making filtered subtrees look just as reducible as the unfiltered table. Walking back to
-   * unscaled leaf stats and applying Yao's occupancy formula models the actual conditional
-   * distinct count when `rowCount << N0`. Runtime filters (`BloomFilterMightContain`,
-   * [[DynamicPruning]], which this rule's own optimizer batch only ever sees in its logical
-   * `DynamicPruningSubquery` form, inserted well before physical planning rewrites it to
-   * `DynamicPruningExpression`) are not estimated by `FilterEstimation` and are traversed through
-   * like `IsNotNull`.
-   */
-  private def resolveOriginStats(
-      attr: Attribute,
-      plan: LogicalPlan): Option[(LogicalPlan, BigInt, ColumnStat)] = plan match {
-    case Project(projectList, child) =>
-      projectList.find(_.exprId == attr.exprId) match {
-        case Some(Alias(e, _)) if e.deterministic && e.references.isEmpty =>
-          // A reference-free deterministic expression (e.g. a literal branch tag) takes at most
-          // one distinct value.
-          Some((plan, BigInt(1), ColumnStat(distinctCount = Some(BigInt(1)))))
-        case Some(Alias(e, _)) if e.deterministic && e.references.size == 1 =>
-          // A deterministic function of a single column (including the column itself) can have at
-          // most as many distinct values as the column itself (e.g. the CHAR-type read-side padding
-          // Spark inserts for a CHAR(n) column materializes it through a separate Project like this
-          // one), so resolving through it to the underlying column's stats is a safe, if
-          // conservative, upper bound.
-          resolveOriginStats(e.references.head, child)
-        case Some(_: Alias) =>
-          None
-        case _ =>
-          resolveOriginStats(attr, child)
-      }
-    case Filter(cond, child)
-        if !splitConjunctivePredicates(cond).exists(p =>
-          !p.isInstanceOf[IsNotNull] &&
-            !p.isInstanceOf[BloomFilterMightContain] &&
-            !p.isInstanceOf[DynamicPruning] &&
-            p.references.contains(attr)) =>
-      resolveOriginStats(attr, child)
-    case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
-      resolveOriginStats(attr, left)
-    case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
-      resolveOriginStats(attr, right)
-    case _ =>
-      for {
-        rows <- plan.stats.rowCount if rows > 0
-        stat <- plan.stats.attributeStats.get(attr)
-      } yield (findLeaf(plan).getOrElse(plan), rows, stat)
   }
 
   private def findLeaf(plan: LogicalPlan): Option[LeafNode] = plan match {
