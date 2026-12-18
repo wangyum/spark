@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
@@ -351,21 +352,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     if (meetsBenefitRatio(ratio)) Some(ratio) else None
   }
 
-  /**
-   * Whether `plan` is already reduced with respect to `groupingExps`: either it is literally an
-   * [[Aggregate]] (conservatively avoiding stacking another aggregate on top, even if its output
-   * drops some grouping keys) or [[PartialAggregate]] (whose own grouping keys are only
-   * partition-local and therefore excluded from `distinctKeys`, see
-   * [[DistinctKeyVisitor.visitPartialAggregate]]), or one of `plan.distinctKeys` is a subset of
-   * `groupingExps` (so every input row already maps to a distinct group under `groupingExps`,
-   * e.g. a renamed/projected `Aggregate` or a `Distinct`).
-   */
-  private def isAlreadyReduced(plan: LogicalPlan, groupingExps: ExpressionSet): Boolean =
-    plan match {
-      case _: Aggregate | _: PartialAggregate => true
-      case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
-    }
-
   private def rewriteJoinSide(
       side: JoinSideInfo,
       sideAggs: Seq[AggregateExpression],
@@ -620,6 +606,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       deferred.copyTagsFrom(s)
       deferred
     case other: DeclarativeAggregate => other
+    case other =>
+      throw SparkException.internalError(
+        s"Unsupported non-declarative aggregate function in PushPartialAggregationThroughJoin: " +
+          s"$other")
   }
 
   /**

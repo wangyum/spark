@@ -72,9 +72,9 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * Requires:
    *  - hash aggregation is enabled (`conf.useHashAggregation`) so planning does not fall back to
    *    a local `SortAggregateExec` + `SortExec`;
-   *  - `plan` is not already deduplicated as [[isAlreadyDeduplicated]] defines it: an aggregate
-   *    operator, a [[Project]] directly over a [[PartialAggregate]], or a plan whose distinct keys
-   *    make its full output row unique;
+   *  - `plan` is not already reduced with respect to its full output row as [[isAlreadyReduced]]
+   *    defines it: an aggregate operator, a [[Project]] directly over a [[PartialAggregate]], or a
+   *    plan whose distinct keys make its full output row unique;
    *  - non-empty output (grouping by zero keys would compute one global aggregate row per
    *    partition, fabricating rows out of an empty input);
    *  - every output column is binary-stable (which also guarantees hash-aggregate grouping-key
@@ -86,7 +86,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    *    a `UserDefinedType` whose hidden `sqlType` could wrap floats or non-binary collations.
    */
   protected def tryPartialDeduplicate(plan: LogicalPlan): Option[PartialAggregate] = {
-    if (!conf.useHashAggregation || isAlreadyDeduplicated(plan)) {
+    if (!conf.useHashAggregation || isAlreadyReduced(plan, ExpressionSet(plan.output))) {
       return None
     }
     val output = plan.output.distinctBy(_.exprId)
@@ -104,19 +104,23 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
   }
 
   /**
-   * Whether `plan` is already deduplicated and should not be wrapped in another full-row dedup
-   * [[PartialAggregate]] (see [[tryPartialDeduplicate]]). Returns true for:
-   *  - an [[Aggregate]] or [[PartialAggregate]];
-   *  - a [[Project]] directly over a [[PartialAggregate]] (unique only within each partition, but
-   *    still not deduplicated again);
-   *  - a plan whose full output row is already globally unique (`plan.distinctKeys.nonEmpty`, since
-   *    every entry in `distinctKeys` is by construction a subset of `plan.output` -- including the
-   *    empty `ExpressionSet()` from a 0-key global aggregate).
+   * Whether `plan` is already reduced with respect to `groupingExps` and should not be wrapped in
+   * another [[PartialAggregate]]:
+   *  - an [[Aggregate]] (conservatively avoiding stacking another aggregate on top, even if its
+   *    output drops some grouping keys) or [[PartialAggregate]] (whose own grouping keys are only
+   *    partition-local and therefore excluded from `distinctKeys`, see
+   *    [[DistinctKeyVisitor.visitPartialAggregate]]);
+   *  - a [[Project]] directly over a [[PartialAggregate]];
+   *  - a plan one of whose `distinctKeys` is a subset of `groupingExps` (so every input row
+   *    already maps to a distinct group under `groupingExps`, e.g. a renamed/projected `Aggregate`
+   *    or a `Distinct`; for full-row dedup with `ExpressionSet(plan.output)`, this is equivalent to
+   *    `plan.distinctKeys.nonEmpty`).
    */
-  private def isAlreadyDeduplicated(plan: LogicalPlan): Boolean = plan match {
-    case _: Aggregate | _: PartialAggregate | Project(_, _: PartialAggregate) => true
-    case _ => plan.distinctKeys.nonEmpty
-  }
+  protected def isAlreadyReduced(plan: LogicalPlan, groupingExps: ExpressionSet): Boolean =
+    plan match {
+      case _: Aggregate | _: PartialAggregate | Project(_, _: PartialAggregate) => true
+      case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
+    }
 
   /**
    * Estimates the reduction ratio (estimated output groups / input rows, capped at 1.0) of
@@ -272,7 +276,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       case Filter(condition, _) if condition.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
         splitConjunctivePredicates(condition).foreach {
           case dpp: DynamicPruningSubquery =>
-            dppReusablePlans(dpp).foreach { p =>
+            dpp.reusablePlans.foreach { p =>
               dppCanonicalPlans += withoutDppFilters(p).canonicalized
             }
           case _ =>
@@ -305,12 +309,6 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       result.toSet
     }
   }
-
-  // The plans whose broadcast a DPP filter may reuse: its build plan, and for an `onlyInBroadcast`
-  // filter, the source plan of its broadcast value projection.
-  private def dppReusablePlans(dpp: DynamicPruningSubquery): Seq[LogicalPlan] =
-    dpp.buildQuery +: dpp.usableBroadcastValueProjection.filter(_ => dpp.onlyInBroadcast)
-      .map(_.sourcePlan).toSeq
 
   // `plan` with all DPP filter conjuncts stripped (traversing through `Project`/`Filter`/`Join`
   // so DPP filters pushed below a `Project` by `PushDownPredicates` still match frozen snapshots).
