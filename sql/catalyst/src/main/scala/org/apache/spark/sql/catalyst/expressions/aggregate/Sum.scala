@@ -287,8 +287,14 @@ case class DeferredIntegralSum(
   override lazy val updateExpressions: Seq[Expression] = {
     val base = if (child.nullable) KnownNotNull(child) else child
     val x = if (base.dataType == LongType) base else base.cast(LongType)
-    val xHi = ShiftRight(x, Literal(63))
-    val (addedLo, addedHi) = DeferredIntegralSum.add128(lo, hi, x, xHi)
+    val addedLo = Add(lo, x, DeferredIntegralSum.legacyEvalContext)
+    val addedHi = TryEval(StaticInvoke(
+      classOf[DeferredIntegralSum],
+      LongType,
+      "add128LongExact",
+      Seq(lo, hi, x),
+      Seq(LongType, LongType, LongType),
+      returnNullable = false))
     if (child.nullable) {
       Seq(
         If(child.isNull, lo, addedLo),
@@ -388,6 +394,14 @@ object DeferredIntegralSum {
       Seq(LongType, LongType),
       returnNullable = false)
   }
+
+  /**
+   * Signed high 64 bits of `(hi, lo) + signExtend128(x)`, throwing [[ArithmeticException]] on
+   * 128-bit overflow. Used by [[DeferredIntegralSum.updateExpressions]] so `x` is evaluated once
+   * instead of passing both `x` and `ShiftRight(x, 63)`.
+   */
+  def add128LongExact(lo: Long, hi: Long, x: Long): Long =
+    add128HighExact(lo, hi, x, x >> 63)
 
   /**
    * Signed high 64 bits of `(hi1, lo1) + (hi2, lo2)`, throwing [[ArithmeticException]] on 128-bit
