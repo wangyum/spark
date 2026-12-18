@@ -828,7 +828,7 @@ class PushPartialAggregationThroughJoinSuite
   test("GROUP BY expression of the pushed side is evaluated below the PartialAggregate") {
     withPushConf() {
       // `PullOutGroupingExpressions` turns `GROUP BY CAST(a AS LONG)` into an alias in a `Project`
-      // between the `Join` and the `Aggregate`; `buildSide` must still evaluate that
+      // between the `Join` and the `Aggregate`; `rewriteJoinSide` must still evaluate that
       // expression below the pushed `PartialAggregate` and group by it there, or the grouping
       // reference would dangle above a join side that no longer computes it. A deterministic
       // widening cast (rather than e.g. `a + 1`, which ANSI mode cannot prove overflow-free) keeps
@@ -858,7 +858,7 @@ class PushPartialAggregationThroughJoinSuite
       // itself, not the bare column `p`, or `{dk, p} subsetOf {dk, p}` would wrongly treat this
       // side as "already reduced" under the join key plus the *unwrapped* grouping column and
       // skip a push it should make, purely because the `YEAR(...)` wrapper was dropped (see the
-      // `unwrappedGroupExps` comment in `eligibleBenefitRatio`). `buildSide` must also
+      // `unwrappedGroupExps` comment in `eligibleBenefitRatio`). `rewriteJoinSide` must also
       // evaluate `YEAR(p)` below the pushed `PartialAggregate`, or its grouping reference would
       // dangle above a join side that no longer computes it.
       val fk = attr("fk")
@@ -993,15 +993,13 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("DPP protection: combined filters, BroadcastValueProjection, AQE NAAJ, and distinct") {
-    val (fk, dk, dg, rk, qk, ob) =
-      (attr("fk"), attr("dk"), attr("dg"), attr("rk"), attr("qk"), attr("ob"))
+  test("DPP protection: combined filters, BroadcastValueProjection, and distinct") {
+    val (fk, dk, dg, ob) = (attr("fk"), attr("dk"), attr("dg"), attr("ob"))
     val bigFact = statsPlan(1000000, 16, fk -> Some(colStat(1000)))
     val dppDim = StatsTestPlan(
       Seq(dk, dg), rowCount = 400000,
       attributeStats = AttributeMap(Seq(dk -> colStat(1000), dg -> colStat(10))),
       size = Some(6400000))
-    val qRel = statsPlan(rowCount, 16, qk -> Some(colStat(10)))
     val otherBuild = statsPlan(5, 8, ob -> None)
 
     withPushConf(ratio = 0.5, broadcastThreshold = 10L * 1024 * 1024) {
@@ -1028,22 +1026,7 @@ class PushPartialAggregationThroughJoinSuite
       assert(joinProj.left.isInstanceOf[PartialAggregate])
       assert(!joinProj.right.exists(_.isInstanceOf[PartialAggregate]))
 
-      // 3. Under AQE, a single-column null-aware anti join's build side is not DPP-reusable,
-      //    so it is left unprotected under AQE=true (while protected under AQE=false).
-      val naaLeft = statsPlan(rowCount, 16, rk -> Some(colStat(10)))
-      val naaBuild = naaLeft.join(qRel, Inner, Some(rk === qk)).select(rk).groupBy(rk)(rk)
-      val dppOnlyNaa = DynamicPruningSubquery(
-        fk, naaBuild, Seq(rk), Seq(0), onlyInBroadcast = true)()
-      val qOnlyNaa = bigFact.where(dppOnlyNaa).join(naaBuild, LeftAnti,
-        Some(Or(EqualTo(fk, rk), IsNull(EqualTo(fk, rk)))))
-      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
-        assert(partialAggs(Optimize.execute(qOnlyNaa)).nonEmpty)
-      }
-      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-        assert(partialAggs(Optimize.execute(qOnlyNaa)).isEmpty)
-      }
-
-      // 4. DPP-protected broadcast build side stays undeduplicated under group-only and
+      // 3. DPP-protected broadcast build side stays undeduplicated under group-only and
       //    all-DISTINCT aggregates (`tryPushDistinct`), while the probe side still deduplicates.
       val dppDist = DynamicPruningSubquery(fk, dppDim, Seq(dk), Seq(0), onlyInBroadcast = true)()
       val qDppGroupOnly = bigFact.where(dppDist).join(dppDim, Inner, Some(fk === dk))

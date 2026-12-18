@@ -172,7 +172,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       entryByKey: Map[Expression, (DeclarativeAggregate, Seq[Attribute])],
       multAttr: Option[Attribute])
 
-  private case class BuiltSide(
+  private case class PushedJoinSide(
       plan: LogicalPlan,
       joinKeys: Seq[Expression],
       spec: Option[PartialSideSpec])
@@ -265,13 +265,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val rightAggs = if (assignNoRefToLeft) rightColAggs else rightColAggs ++ noRefAggs
 
     // Stage 3: Build pushed PartialAggregate side(s) and verify broadcast join choice survives.
-    val builtLeft = buildSide(
+    val pushedLeft = rewriteJoinSide(
       leftSide, leftAggs, pushLeft, needMult = pushLeft && rightAggs.exists(needsMultiplicity))
-    val builtRight = buildSide(
+    val pushedRight = rewriteJoinSide(
       rightSide, rightAggs, pushRight, needMult = pushRight && leftAggs.exists(needsMultiplicity))
-    val newCond = builtLeft.joinKeys.zip(builtRight.joinKeys)
+    val newCond = pushedLeft.joinKeys.zip(pushedRight.joinKeys)
       .map { case (l, r) => EqualTo(l, r): Expression }.reduceLeftOption(And)
-    val newJoin = join.copy(left = builtLeft.plan, right = builtRight.plan, condition = newCond)
+    val newJoin = join.copy(left = pushedLeft.plan, right = pushedRight.plan, condition = newCond)
     if (!preservesBroadcastPlan(join, newJoin, dppProtected)) {
       return agg
     }
@@ -282,14 +282,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       noRefProjectList.nonEmpty ||
         (!pushLeft && leftProjectList.exists(_.isInstanceOf[Alias])) ||
         (!pushRight && rightProjectList.exists(_.isInstanceOf[Alias]))) {
-      ((if (pushLeft) builtLeft.plan.output else leftProjectList) ++
-        (if (pushRight) builtRight.plan.output else rightProjectList) ++
+      ((if (pushLeft) pushedLeft.plan.output else leftProjectList) ++
+        (if (pushRight) pushedRight.plan.output else rightProjectList) ++
         noRefProjectList).distinctBy(_.exprId)
     }
 
     // Stage 4: Rewrite the outer Aggregate to merge partial buffers via MergeBuffer.
     rewriteFinalAggregate(
-      agg, aggExprs, leftAggs, builtLeft, builtRight, newJoin, baseProjectListOpt)
+      agg, aggExprs, leftAggs, pushedLeft, pushedRight, newJoin, baseProjectListOpt)
   }
 
   private def eligibleBenefitRatio(
@@ -344,13 +344,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
     }
 
-  private def buildSide(
+  private def rewriteJoinSide(
       side: JoinSideInfo,
       sideAggs: Seq[AggregateExpression],
       push: Boolean,
-      needMult: Boolean): BuiltSide = {
+      needMult: Boolean): PushedJoinSide = {
     if (!push) {
-      BuiltSide(side.plan, side.joinKeys, None)
+      PushedJoinSide(side.plan, side.joinKeys, None)
     } else {
       val (newJoinKeys, complexJoinKeys) = pullOutJoinKeys(side)
       val spec = buildPartialSideSpec(sideAggs, needMult)
@@ -361,7 +361,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       val prunedList = rawProjectList.filter(e => required.contains(e.toAttribute))
       val partialChild = collapseTopProject(prunedList, side.plan)
       val pa = PartialAggregate(groupingAttrs, spec.partialAggExprs, spec.bufferAttrs, partialChild)
-      BuiltSide(pa, newJoinKeys, Some(spec))
+      PushedJoinSide(pa, newJoinKeys, Some(spec))
     }
   }
 
@@ -428,13 +428,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       agg: Aggregate,
       aggExprs: Seq[AggregateExpression],
       leftAggs: Seq[AggregateExpression],
-      builtLeft: BuiltSide,
-      builtRight: BuiltSide,
+      pushedLeft: PushedJoinSide,
+      pushedRight: PushedJoinSide,
       newJoin: Join,
       baseProjectListOpt: Option[Seq[NamedExpression]]): Aggregate = {
     val leftAggKeySet = leftAggs.map(_.canonicalized).toSet
-    val leftMultAttr = builtLeft.spec.flatMap(_.multAttr)
-    val rightMultAttr = builtRight.spec.flatMap(_.multAttr)
+    val leftMultAttr = pushedLeft.spec.flatMap(_.multAttr)
+    val rightMultAttr = pushedRight.spec.flatMap(_.multAttr)
     val failOnCountOverflow = conf.ansiEnabled
 
     // Materialize every unpushed, multiplicity-scaled aggregate's non-leaf child (e.g. ScalaUDF or
@@ -447,9 +447,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     def rewriteAggExpr(ae: AggregateExpression): AggregateExpression = {
       val key = ae.canonicalized
       val (sideSpecOpt, otherMultAttr) = if (leftAggKeySet.contains(key)) {
-        (builtLeft.spec, rightMultAttr)
+        (pushedLeft.spec, rightMultAttr)
       } else {
-        (builtRight.spec, leftMultAttr)
+        (pushedRight.spec, leftMultAttr)
       }
 
       sideSpecOpt match {

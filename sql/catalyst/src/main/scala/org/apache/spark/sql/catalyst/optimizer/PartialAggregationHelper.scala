@@ -25,7 +25,6 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.planning.ExtractSingleColumnNullAwareAntiJoin
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DYNAMIC_PRUNING_SUBQUERY, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.trees.TreePatternBits
@@ -279,10 +278,6 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
             }
           case _ =>
         }
-      // Under AQE, a DPP filter does not reuse a null-aware anti join's broadcast (degrading to
-      // `true` when `onlyInBroadcast` or a standalone SubqueryExec otherwise). Without AQE,
-      // physical planning keeps such a filter, though the filter builds its own broadcast.
-      case ExtractSingleColumnNullAwareAntiJoin(_, _) if conf.adaptiveExecutionEnabled =>
       case join: Join =>
         getBroadcastHashJoinBuildSide(join, conf).foreach {
           case BuildLeft => broadcastSides += join.left
