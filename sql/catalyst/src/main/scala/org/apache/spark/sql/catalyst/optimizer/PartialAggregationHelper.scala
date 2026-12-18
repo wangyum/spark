@@ -301,15 +301,26 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     if (dppCanonicalPlans.isEmpty) {
       Set.empty
     } else {
-      val dppSides = broadcastSides.flatMap { side =>
-        val strippedCanon = withoutDppFilters(side).canonicalized
-        if (dppCanonicalPlans.contains(strippedCanon)) {
-          Seq(side.canonicalized, strippedCanon)
-        } else {
-          Nil
+      // Close each matched broadcast build side over its descendants and embedded non-DPP
+      // subqueries locally (without walking or canonicalizing the rest of `plan`), since
+      // rewriting anything inside it would diverge from the frozen `DynamicPruningSubquery`.
+      val result = mutable.HashSet.empty[LogicalPlan]
+      def addTree(p: LogicalPlan): Unit = {
+        if (result.add(p.canonicalized)) {
+          forEachNonDppSubquery(p)(addTree)
+          p.children.foreach(addTree)
         }
-      }.toSet
-      dppSides ++ protectedDescendants(plan, dppSides)
+      }
+      broadcastSides.foreach { side =>
+        val stripped = withoutDppFilters(side)
+        if (dppCanonicalPlans.contains(stripped.canonicalized)) {
+          addTree(side)
+          if (stripped ne side) {
+            addTree(stripped)
+          }
+        }
+      }
+      result.toSet
     }
   }
 
@@ -337,29 +348,6 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
           }
       }
     }
-  }
-
-  // Closes `protectedSides` over every descendant of each of its members, including the plans of
-  // any non-DPP subquery expressions hosted on those descendants: rewriting a child or embedded
-  // subquery inside a DPP-protected broadcast build side would change its canonicalized form
-  // relative to the frozen `DynamicPruningSubquery` snapshot.
-  private def protectedDescendants(
-      root: LogicalPlan,
-      protectedSides: Set[LogicalPlan]): Set[LogicalPlan] = {
-    if (protectedSides.isEmpty) {
-      return protectedSides
-    }
-    val result = mutable.Set.empty[LogicalPlan]
-    def walk(plan: LogicalPlan, inherited: Boolean): Unit = {
-      val isProtected = inherited || protectedSides.contains(plan.canonicalized)
-      if (isProtected) {
-        result += plan.canonicalized
-      }
-      forEachNonDppSubquery(plan)(walk(_, isProtected))
-      plan.children.foreach(walk(_, isProtected))
-    }
-    walk(root, inherited = false)
-    result.toSet
   }
 
   /**
