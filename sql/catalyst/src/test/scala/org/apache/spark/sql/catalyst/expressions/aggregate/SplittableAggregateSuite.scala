@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.catalyst.expressions.aggregate
 
-import scala.collection.mutable.ArrayBuffer
-
 import org.apache.spark.{SparkArithmeticException, SparkFunSuite}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
@@ -35,33 +33,17 @@ class SplittableAggregateSuite extends SparkFunSuite with SQLHelper {
   private def mergePartial(
       fn: AggregateFunction,
       bufs: Seq[Attribute],
-      mults: Seq[Expression],
-      matFn: Expression => Attribute): MergeBuffer =
-    pushable(fn).mergeScaled(Some(bufs), mults, matFn, matFn).asInstanceOf[MergeBuffer]
+      mults: Seq[Expression]): MergeBuffer =
+    pushable(fn).mergeScaled(Some(bufs), mults).asInstanceOf[MergeBuffer]
 
   private def evalMergedPartial(
       mb: MergeBuffer,
-      materialized: Seq[(Attribute, Expression)],
       inputSchema: Seq[Attribute],
       leftBuf: Seq[Any],
       rightRow: Seq[Any]): Seq[Any] = {
-    val matVals = materialized.map { case (_, expr) =>
-      BindReferences.bindReference(expr, inputSchema).eval(InternalRow.fromSeq(rightRow))
-    }
-    val row = InternalRow.fromSeq(leftBuf ++ rightRow ++ matVals)
-    val fullSchema = mb.aggBufferAttributes ++ inputSchema ++ materialized.map(_._1)
+    val row = InternalRow.fromSeq(leftBuf ++ rightRow)
+    val fullSchema = mb.aggBufferAttributes ++ inputSchema
     mb.updateExpressions.map(BindReferences.bindReference(_, fullSchema).eval(row))
-  }
-
-  private def materializeCapture()
-      : (ArrayBuffer[(Attribute, Expression)], Expression => Attribute) = {
-    val buf = ArrayBuffer.empty[(Attribute, Expression)]
-    val fn: Expression => Attribute = { expr =>
-      val a = AttributeReference(s"_m${buf.size}", expr.dataType, expr.nullable)()
-      buf += (a -> expr)
-      a
-    }
-    (buf, fn)
   }
 
   test("try_avg(DECIMAL) count scaling follows session ANSI/LEGACY mode without null NPE") {
@@ -75,65 +57,65 @@ class SplittableAggregateSuite extends SparkFunSuite with SQLHelper {
     val addOverflowRow = Seq(Decimal(0L, 30, 2), 1L, 1L)
 
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      val (mats, matFn) = materializeCapture()
       val tryAvg = Average(Literal.create(null, decType), EvalMode.TRY)
-      val mb = mergePartial(tryAvg, Seq(sumIn, countIn), Seq(multIn), matFn)
+      val mb = mergePartial(tryAvg, Seq(sumIn, countIn), Seq(multIn))
       val eMul = intercept[SparkArithmeticException] {
-        evalMergedPartial(mb, mats.toSeq, inputSchema, Seq(Decimal(0L, 30, 2), 0L), overflowRow)
+        evalMergedPartial(mb, inputSchema, Seq(Decimal(0L, 30, 2), 0L), overflowRow)
       }
       assert(eMul.getCondition === "ARITHMETIC_OVERFLOW")
       val eAdd = intercept[SparkArithmeticException] {
-        evalMergedPartial(
-          mb, mats.toSeq, inputSchema, Seq(Decimal(0L, 30, 2), Long.MaxValue), addOverflowRow)
+        evalMergedPartial(mb, inputSchema, Seq(Decimal(0L, 30, 2), Long.MaxValue), addOverflowRow)
       }
       assert(eAdd.getCondition === "ARITHMETIC_OVERFLOW")
     }
 
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
-      val (mats, matFn) = materializeCapture()
       val tryAvg = Average(Literal.create(null, decType), EvalMode.TRY)
-      val mb = mergePartial(tryAvg, Seq(sumIn, countIn), Seq(multIn), matFn)
+      val mb = mergePartial(tryAvg, Seq(sumIn, countIn), Seq(multIn))
       val evalBound = BindReferences.bindReference(mb.evaluateExpression, mb.aggBufferAttributes)
       val updatedMulBuf =
-        evalMergedPartial(mb, mats.toSeq, inputSchema, Seq(Decimal(0L, 30, 2), 0L), overflowRow)
+        evalMergedPartial(mb, inputSchema, Seq(Decimal(0L, 30, 2), 0L), overflowRow)
       assert(evalBound.eval(InternalRow.fromSeq(updatedMulBuf)) === Decimal(0L, 24, 6))
-      val updatedAddBuf = evalMergedPartial(
-        mb, mats.toSeq, inputSchema, Seq(Decimal(0L, 30, 2), Long.MaxValue), addOverflowRow)
+      val updatedAddBuf =
+        evalMergedPartial(mb, inputSchema, Seq(Decimal(0L, 30, 2), Long.MaxValue), addOverflowRow)
       assert(updatedAddBuf(1) === Long.MinValue)
       assert(evalBound.eval(InternalRow.fromSeq(updatedAddBuf)) === Decimal(0L, 24, 6))
     }
   }
 
   test("DeferredIntegralSum scale128 overflow latching, cancellation, and chained mults") {
-    val loIn = AttributeReference("lo", LongType, nullable = false)()
+    val loIn = AttributeReference("lo", LongType, nullable = true)()
     val hiIn = AttributeReference("hi", LongType, nullable = true)()
-    val emptyIn = AttributeReference("isEmpty", BooleanType, nullable = false)()
     val multIn = AttributeReference("m", LongType, nullable = false)()
     val multIn2 = AttributeReference("m2", LongType, nullable = false)()
-    val inputSchema = Seq(loIn, hiIn, emptyIn, multIn)
+    val inputSchema = Seq(loIn, hiIn, multIn)
 
     Seq(EvalMode.ANSI, EvalMode.TRY).foreach { mode =>
-      val (mats, matFn) = materializeCapture()
       val sumFn = Sum(Literal.create(null, LongType), NumericEvalContext(mode))
-      val mb = mergePartial(sumFn, Seq(loIn, hiIn, emptyIn), Seq(multIn), matFn)
-      assert(mats.size === 1)
+      val mb = mergePartial(sumFn, Seq(loIn, hiIn), Seq(multIn))
       val evalBound = BindReferences.bindReference(mb.evaluateExpression, mb.aggBufferAttributes)
 
       val ovfPos = evalMergedPartial(
-        mb, mats.toSeq, inputSchema, Seq(0L, 0L, true), Seq(0L, Long.MaxValue, false, 2L))
-      assert(ovfPos(1) === null && ovfPos(2) === false)
+        mb, inputSchema, Seq(null, 0L), Seq(0L, Long.MaxValue, 2L))
+      assert(ovfPos(0) != null && ovfPos(1) == null)
       val ovfNeg = evalMergedPartial(
-        mb, mats.toSeq, inputSchema, Seq(0L, 0L, true), Seq(0L, Long.MinValue, false, 2L))
-      assert(ovfNeg(1) === null && ovfNeg(2) === false)
+        mb, inputSchema, Seq(null, 0L), Seq(0L, Long.MinValue, 2L))
+      assert(ovfNeg(0) != null && ovfNeg(1) == null)
 
       val boundaryM = (1L << 62) + 1L
       val afterNeg = evalMergedPartial(
-        mb, mats.toSeq, inputSchema, Seq(0L, 0L, true), Seq(-1L, -2L, false, boundaryM))
-      assert(afterNeg === Seq(-boundaryM, -boundaryM - 1L, false))
+        mb, inputSchema, Seq(null, 0L), Seq(-1L, -2L, boundaryM))
+      assert(afterNeg === Seq(-boundaryM, -boundaryM - 1L))
       val afterCancel = evalMergedPartial(
-        mb, mats.toSeq, inputSchema, afterNeg, Seq(1L, 1L, false, boundaryM))
-      assert(afterCancel === Seq(0L, 0L, false))
+        mb, inputSchema, afterNeg, Seq(1L, 1L, boundaryM))
+      assert(afterCancel === Seq(0L, 0L))
       assert(evalBound.eval(InternalRow.fromSeq(afterCancel)) === 0L)
+
+      // Scaling an empty buffer `(null, 0L)` and merging with a normal buffer preserves normal sum.
+      val afterEmpty = evalMergedPartial(mb, inputSchema, Seq(null, 0L), Seq(null, 0L, 7L))
+      assert(afterEmpty === Seq(null, 0L))
+      val afterReal = evalMergedPartial(mb, inputSchema, afterEmpty, Seq(10L, 0L, 3L))
+      assert(evalBound.eval(InternalRow.fromSeq(afterReal)) === 30L)
 
       Seq(ovfPos, ovfNeg).foreach { buf =>
         if (mode == EvalMode.ANSI) {
@@ -147,17 +129,16 @@ class SplittableAggregateSuite extends SparkFunSuite with SQLHelper {
       }
     }
 
-    val (mats2, matFn2) = materializeCapture()
     val sumAnsi = Sum(Literal.create(null, LongType), NumericEvalContext(EvalMode.ANSI))
-    val mbChain = mergePartial(sumAnsi, Seq(loIn, hiIn, emptyIn), Seq(multIn, multIn2), matFn2)
+    val mbChain = mergePartial(sumAnsi, Seq(loIn, hiIn), Seq(multIn, multIn2))
+    assert(mbChain.toString.contains("mult=[m#"))
     val evalChain =
       BindReferences.bindReference(mbChain.evaluateExpression, mbChain.aggBufferAttributes)
-    val chainSchema = Seq(loIn, hiIn, emptyIn, multIn, multIn2)
+    val chainSchema = Seq(loIn, hiIn, multIn, multIn2)
     val c1 = evalMergedPartial(
-      mbChain, mats2.toSeq, chainSchema, Seq(0L, 0L, true),
-      Seq(Long.MaxValue, 0L, false, 3L, 5L))
+      mbChain, chainSchema, Seq(null, 0L), Seq(Long.MaxValue, 0L, 3L, 5L))
     val c2 = evalMergedPartial(
-      mbChain, mats2.toSeq, chainSchema, c1, Seq(-Long.MaxValue, -1L, false, 3L, 5L))
+      mbChain, chainSchema, c1, Seq(-Long.MaxValue, -1L, 3L, 5L))
     assert(evalChain.eval(InternalRow.fromSeq(c2)) === 0L)
   }
 
@@ -171,13 +152,11 @@ class SplittableAggregateSuite extends SparkFunSuite with SQLHelper {
 
     // 1. scaleDecimal p<38 overflow latches null in update and throws only in ANSI evaluate.
     Seq(EvalMode.ANSI, EvalMode.TRY, EvalMode.LEGACY).foreach { mode =>
-      val (mats, matFn) = materializeCapture()
       val sumFn = Sum(Literal.create(null, dec10), NumericEvalContext(mode))
-      val mb = mergePartial(sumFn, Seq(sumIn, emptyIn), Seq(multIn), matFn)
-      assert(mats.size === 1)
+      val mb = mergePartial(sumFn, Seq(sumIn, emptyIn), Seq(multIn))
       val evalBound = BindReferences.bindReference(mb.evaluateExpression, mb.aggBufferAttributes)
       val updated = evalMergedPartial(
-        mb, mats.toSeq, Seq(sumIn, emptyIn, multIn),
+        mb, Seq(sumIn, emptyIn, multIn),
         Seq(Decimal(0L, 20, 2), true), Seq(bigSum20, false, 10L))
       assert(updated === Seq(null, false))
       if (mode == EvalMode.ANSI) {
@@ -191,53 +170,54 @@ class SplittableAggregateSuite extends SparkFunSuite with SQLHelper {
     // 2. Count multiplicity scaling & add overflow: ANSI throws ARITHMETIC_OVERFLOW, LEGACY wraps.
     val cntIn = AttributeReference("cnt", LongType, nullable = false)()
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      val (mats, matFn) = materializeCapture()
-      val mb = mergePartial(Count(Literal(1)), Seq(cntIn), Seq(multIn), matFn)
+      val mb = mergePartial(Count(Literal(1)), Seq(cntIn), Seq(multIn))
       val eMul = intercept[SparkArithmeticException] {
-        evalMergedPartial(
-          mb, mats.toSeq, Seq(cntIn, multIn), Seq(0L), Seq(4000000000L, 4000000000L))
+        evalMergedPartial(mb, Seq(cntIn, multIn), Seq(0L), Seq(4000000000L, 4000000000L))
       }
       assert(eMul.getCondition === "ARITHMETIC_OVERFLOW")
       val eAdd = intercept[SparkArithmeticException] {
-        evalMergedPartial(mb, mats.toSeq, Seq(cntIn, multIn), Seq(Long.MaxValue), Seq(1L, 1L))
+        evalMergedPartial(mb, Seq(cntIn, multIn), Seq(Long.MaxValue), Seq(1L, 1L))
       }
       assert(eAdd.getCondition === "ARITHMETIC_OVERFLOW")
     }
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
-      val (mats, matFn) = materializeCapture()
-      val mb = mergePartial(Count(Literal(1)), Seq(cntIn), Seq(multIn), matFn)
+      val mb = mergePartial(Count(Literal(1)), Seq(cntIn), Seq(multIn))
       assert(evalMergedPartial(
-        mb, mats.toSeq, Seq(cntIn, multIn), Seq(0L), Seq(4000000000L, 4000000000L)) ===
+        mb, Seq(cntIn, multIn), Seq(0L), Seq(4000000000L, 4000000000L)) ===
         Seq(4000000000L * 4000000000L))
       assert(evalMergedPartial(
-        mb, mats.toSeq, Seq(cntIn, multIn), Seq(Long.MaxValue), Seq(1L, 1L)) ===
+        mb, Seq(cntIn, multIn), Seq(Long.MaxValue), Seq(1L, 1L)) ===
         Seq(Long.MinValue))
     }
 
     // 3. Unified N-semimodule single-row lift via mergeScaled(None, ...), bitwise pushability,
-    //    and tag preservation.
+    //    scaleCount(1L, m) simplification, and tag preservation.
     val longCol = AttributeReference("lv", LongType, nullable = true)()
     val doubleCol = AttributeReference("dv", DoubleType, nullable = true)()
-    val (inMats, inMat) = materializeCapture()
-    val (bufMats, bufMat) = materializeCapture()
     val disSingle = pushable(Sum(longCol, NumericEvalContext(EvalMode.ANSI)))
-      .mergeScaled(None, Seq(multIn), inMat, bufMat).asInstanceOf[MergeBuffer]
-    assert(inMats.isEmpty)
-    assert(disSingle.aggFunc.isInstanceOf[DeferredIntegralSum])
+      .mergeScaled(None, Seq(multIn)).asInstanceOf[MergeBuffer]
+    assert(disSingle.fromSingleRow && disSingle.mults == Seq(multIn))
+    assert(disSingle.aggBufferAttributes.size === 2)
     val evalDisSingle = BindReferences.bindReference(
       disSingle.evaluateExpression, disSingle.aggBufferAttributes)
     val s1 = evalMergedPartial(
-      disSingle, bufMats.toSeq, Seq(longCol, multIn), Seq(0L, 0L, true), Seq(Long.MaxValue, 4L))
+      disSingle, Seq(longCol, multIn), Seq(null, 0L), Seq(Long.MaxValue, 4L))
     val s2 = evalMergedPartial(
-      disSingle, bufMats.toSeq, Seq(longCol, multIn), s1, Seq(-Long.MaxValue, 4L))
+      disSingle, Seq(longCol, multIn), s1, Seq(-Long.MaxValue, 4L))
     val s3 = evalMergedPartial(
-      disSingle, bufMats.toSeq, Seq(longCol, multIn), s2, Seq(null, 4L))
+      disSingle, Seq(longCol, multIn), s2, Seq(null, 4L))
     assert(evalDisSingle.eval(InternalRow.fromSeq(s3)) === 0L)
 
+    // Count(1) lifted with 1 mult simplifies `1L * m -> m` (no Multiply in updateExpressions).
+    val cntSingle = pushable(Count(Literal(1)))
+      .mergeScaled(None, Seq(multIn)).asInstanceOf[MergeBuffer]
+    assert(!cntSingle.updateExpressions.head.exists(_.isInstanceOf[Multiply]))
+    assert(evalMergedPartial(cntSingle, Seq(multIn), Seq(10L), Seq(5L)) === Seq(15L))
+
     assert(pushable(Sum(longCol, NumericEvalContext(EvalMode.LEGACY)))
-      .mergeScaled(None, Seq(multIn), inMat, bufMat).isInstanceOf[MergeBuffer])
+      .mergeScaled(None, Seq(multIn)).isInstanceOf[MergeBuffer])
     assert(pushable(Sum(doubleCol, NumericEvalContext(EvalMode.ANSI)))
-      .mergeScaled(None, Seq(multIn), inMat, bufMat).isInstanceOf[MergeBuffer])
+      .mergeScaled(None, Seq(multIn)).isInstanceOf[MergeBuffer])
     assert(!pushable(BitAndAgg(longCol)).needsMultiplicity)
     assert(!pushable(BitOrAgg(longCol)).needsMultiplicity)
     assert(SplittableAggregate.unapply(
@@ -245,7 +225,7 @@ class SplittableAggregateSuite extends SparkFunSuite with SQLHelper {
 
     val taggedCount = Count(Literal(1))
     taggedCount.setTagValue(FunctionRegistry.FUNC_ALIAS, "my_cnt")
-    val mbTagged = mergePartial(taggedCount, Seq(cntIn), Seq(multIn), bufMat)
+    val mbTagged = mergePartial(taggedCount, Seq(cntIn), Seq(multIn))
     val scaledMul = mbTagged.updateExpressions.head.collectFirst { case m: Multiply => m }.get
     assert(scaledMul.getTagValue(FunctionRegistry.FUNC_ALIAS) === Some("my_cnt"))
   }

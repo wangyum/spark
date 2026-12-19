@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, AttributeSet, BindReferences, Cast, EvalMode, ExpressionEvalHelper, Literal, NumericEvalContext}
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
-import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType}
+import org.apache.spark.sql.types.{IntegerType, LongType}
 
 class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
@@ -175,11 +175,10 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     scaleCases.foreach { case (lo, hi, m) =>
       val expected = signed128(lo, hi) * BigInt(m)
       assert(expected >= min128 && expected <= max128)
-      val Seq(prodLo, prodHi, prodEmpty) =
-        DeferredIntegralSum.scale128(Literal(lo), Literal(hi), Literal(false), Literal(m))
+      val Seq(prodLo, prodHi) =
+        DeferredIntegralSum.scale128(Literal(lo), Literal(hi), Literal(m))
       checkEvaluation(prodLo, expected.toLong)
       checkEvaluation(prodHi, (expected >> 64).toLong)
-      checkEvaluation(prodEmpty, false)
     }
     Seq(
       (0L, Long.MaxValue, 2L),
@@ -187,12 +186,18 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       (-1L, 1L, Long.MaxValue),
       (-1L, Long.MinValue / 2 - 1L, 2L)
     ).foreach { case (lo, hi, m) =>
-      val Seq(_, prodHi, _) =
-        DeferredIntegralSum.scale128(Literal(lo), Literal(hi), Literal(false), Literal(m))
+      val Seq(_, prodHi) =
+        DeferredIntegralSum.scale128(Literal(lo), Literal(hi), Literal(m))
       checkEvaluation(prodHi, null)
     }
-    val Seq(_, nullScaleHi, _) = DeferredIntegralSum.scale128(
-      Literal(1L), Literal.create(null, LongType), Literal(false), Literal(2L))
+    // Empty group `(null, 0L) * m` must stay `(null, 0L)` (not `(null, null)`).
+    val Seq(emptyScaleLo, emptyScaleHi) = DeferredIntegralSum.scale128(
+      Literal.create(null, LongType), Literal(0L), Literal(5L))
+    checkEvaluation(emptyScaleLo, null)
+    checkEvaluation(emptyScaleHi, 0L)
+    // Overflowed group `(1L, null) * m` stays overflowed (`hi = null`).
+    val Seq(_, nullScaleHi) = DeferredIntegralSum.scale128(
+      Literal(1L), Literal.create(null, LongType), Literal(2L))
     checkEvaluation(nullScaleHi, null)
 
     // 2. DeferredIntegralSum.add128 on boundary, carry, overflow, and null inputs.
@@ -247,30 +252,36 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       DeferredIntegralSum(Literal(1L), NumericEvalContext(EvalMode.LEGACY))
     }
 
-    val loIn = AttributeReference("lo", LongType, nullable = false)()
+    val loIn = AttributeReference("lo", LongType, nullable = true)()
     val hiIn = AttributeReference("hi", LongType, nullable = true)()
-    val emptyIn = AttributeReference("isEmpty", BooleanType, nullable = false)()
 
     Seq(EvalMode.ANSI, EvalMode.TRY).foreach { mode =>
       val dis = DeferredIntegralSum(
         Literal.create(null, LongType), NumericEvalContext(mode))
-      val mb = MergeBuffer.of(dis, Seq(loIn, hiIn, emptyIn))
+      val mb = MergeBuffer.of(dis, Seq(loIn, hiIn))
       val mergeBound = mb.mergeExpressions.map(
         BindReferences.bindReference(_, mb.aggBufferAttributes ++ mb.inputAggBufferAttributes))
       val evalBound = BindReferences.bindReference(mb.evaluateExpression, mb.aggBufferAttributes)
 
       // 1. add128 128-bit positive overflow: (hi=Long.MaxValue, lo=-1) + (hi=0, lo=1) -> hi=null,
       //    and hi=null must stay latched even after merging a cancelling negative value.
-      val ovfAdd = mergeBound.map(_.eval(InternalRow(-1L, Long.MaxValue, false, 1L, 0L, false)))
-      assert(ovfAdd(1) === null && ovfAdd(2) === false)
+      val ovfAdd = mergeBound.map(_.eval(InternalRow(-1L, Long.MaxValue, 1L, 0L)))
+      assert(ovfAdd(0) != null && ovfAdd(1) == null)
       val afterCancel = mergeBound.map(_.eval(
-        InternalRow(ovfAdd(0), ovfAdd(1), ovfAdd(2), 0L, Long.MinValue, false)))
-      assert(afterCancel(1) === null && afterCancel(2) === false)
+        InternalRow(ovfAdd(0), ovfAdd(1), 0L, Long.MinValue)))
+      assert(afterCancel(0) != null && afterCancel(1) == null)
 
-      // 2. Signed high-word boundary: (hi1 = Long.MinValue, lo1 = 1) + (hi2 = -1, lo2 = -1)
+      // 2. Empty group `(null, 0L)` merges cleanly as identity with empty, normal, and overflow.
+      assert(mergeBound.map(_.eval(InternalRow(null, 0L, null, 0L))) === Seq(null, 0L))
+      assert(evalBound.eval(InternalRow(null, 0L)) === null)
+      assert(mergeBound.map(_.eval(InternalRow(null, 0L, 42L, 0L))) === Seq(42L, 0L))
+      assert(mergeBound.map(_.eval(InternalRow(42L, 0L, null, 0L))) === Seq(42L, 0L))
+      assert(mergeBound.map(_.eval(InternalRow(null, 0L, 1L, null))) === Seq(1L, null))
+
+      // 3. Signed high-word boundary: (hi1 = Long.MinValue, lo1 = 1) + (hi2 = -1, lo2 = -1)
       //    equals -2^127.
-      assert(mergeBound.map(_.eval(InternalRow(1L, Long.MinValue, false, -1L, -1L, false))) ===
-        Seq(0L, Long.MinValue, false))
+      assert(mergeBound.map(_.eval(InternalRow(1L, Long.MinValue, -1L, -1L))) ===
+        Seq(0L, Long.MinValue))
 
       if (mode == EvalMode.ANSI) {
         val err = intercept[SparkArithmeticException] {
@@ -284,11 +295,17 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-38506: pure monoid MergeBuffer type checks, resolved, canonicalized & formatting") {
-    // 1. checkInputDataTypes failures: wrong type and wrong arity.
+    // 1. checkInputDataTypes failures: wrong type, wrong arity, non-Long mult, non-splittable mult.
     assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1))).checkInputDataTypes().isFailure)
     assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L), Literal(2L)))
       .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L)), Seq(Literal(1)))
+      .checkInputDataTypes().isFailure)
+    assert(MergeBuffer(BitXorAgg(Literal(1L)), Seq(Literal(1L)), Seq(Literal(2L)))
+      .checkInputDataTypes().isFailure)
     assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L))).checkInputDataTypes().isSuccess)
+    assert(MergeBuffer(Count(Literal(1)), Seq(Literal(1L)), Seq(Literal(2L)))
+      .checkInputDataTypes().isSuccess)
 
     // 2. resolved, canonicalized, prettyName, and toString contracts.
     val unresolvedMb = MergeBuffer(Sum(UnresolvedAttribute("x")), Seq(Literal(1L)))
@@ -297,27 +314,28 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val a1 = AttributeReference("a", IntegerType)()
     val b2 = AttributeReference("b", IntegerType)()
     val bufRef = AttributeReference("buf", LongType)()
+    val multRef = AttributeReference("m", LongType, nullable = false)()
     val mb1 = MergeBuffer(
       Sum(a1, NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)),
-      Seq(bufRef))
+      Seq(bufRef), Seq(multRef))
     val mb2 = MergeBuffer(
       Sum(b2, NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)),
-      Seq(bufRef))
+      Seq(bufRef), Seq(multRef))
     assert(mb1.semanticEquals(mb2))
+    assert(mb1.toString.contains("mult=[m#"))
 
     // DeferredIntegralSum preserves FUNC_ALIAS (e.g. "try_sum"), and MergeBuffer.of strips
-    // original children so references contain only bufferExprs.
+    // original children so references contain only bufferInputs ++ mults.
     val disDefault = DeferredIntegralSum(Literal(1L), NumericEvalContext(EvalMode.TRY))
     assert(disDefault.prettyName === "sum")
     val disTry = DeferredIntegralSum(a1, NumericEvalContext(EvalMode.TRY))
     disTry.setTagValue(FunctionRegistry.FUNC_ALIAS, "try_sum")
     assert(disTry.prettyName === "try_sum")
-    val loRef = AttributeReference("lo", LongType, nullable = false)()
+    val loRef = AttributeReference("lo", LongType, nullable = true)()
     val hiRef = AttributeReference("hi", LongType, nullable = true)()
-    val emptyRef = AttributeReference("isEmpty", BooleanType, nullable = false)()
-    val mbTry = MergeBuffer.of(disTry, Seq(loRef, hiRef, emptyRef))
+    val mbTry = MergeBuffer.of(disTry, Seq(loRef, hiRef))
     assert(mbTry.toString.startsWith("merge_try_sum("))
-    assert(mbTry.references === AttributeSet(Seq(loRef, hiRef, emptyRef)))
+    assert(mbTry.references === AttributeSet(Seq(loRef, hiRef)))
 
     // No redundant Long -> Long Cast in DeferredIntegralSum.updateExpressions.
     val longCol = AttributeReference("lv", LongType, nullable = true)()

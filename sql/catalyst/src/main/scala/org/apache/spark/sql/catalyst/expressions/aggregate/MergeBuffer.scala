@@ -21,33 +21,41 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, LongType}
 
 /**
- * Generic [[DeclarativeAggregate]] monoid adapter that merges and finalizes pre-built aggregation
- * buffers inside a standard `Aggregate` (typically separated from an upstream `PartialAggregate`
- * by a `Join`).
+ * Generic [[DeclarativeAggregate]] N-semimodule / monoid adapter that merges and finalizes
+ * pre-built aggregation buffers (or lifted single-row inputs when `fromSingleRow` is true) inside
+ * a standard `Aggregate` (typically separated from upstream `PartialAggregate`s by a `Join`).
  *
- * Unlike a normal `DeclarativeAggregate` whose `updateExpressions` consume raw input columns,
- * `MergeBuffer` binds `bufferExprs` directly into `aggFunc.mergeExpressions` for its update phase
- * while delegating `initialValues`, `mergeExpressions`, and `evaluateExpression` verbatim to
- * `aggFunc`. Construct via [[MergeBuffer.of]] so `aggFunc`'s original children are stripped to
- * typed null placeholders and `MergeBuffer.references` contains only `bufferExprs`.
+ * Multiplicity scaling (`mults`) and single-row lifting (`fromSingleRow`) are encapsulated inside
+ * `updateExpressions` by delegating to [[SplittableAggregate.scaleBuffer]] and
+ * [[SplittableAggregate.liftSingleRow]], keeping `MergeBuffer` function-agnostic and keeping
+ * logical plans / `EXPLAIN` output free of synthetic buffer projections or internal scaling calls.
+ * Construct via [[MergeBuffer.of]] so `aggFunc`'s original children are stripped to typed null
+ * placeholders and `MergeBuffer.references` contains only `bufferInputs ++ mults`.
  */
 case class MergeBuffer(
     aggFunc: DeclarativeAggregate,
-    bufferExprs: Seq[Expression])
+    bufferInputs: Seq[Expression],
+    mults: Seq[Expression] = Nil,
+    fromSingleRow: Boolean = false)
   extends DeclarativeAggregate {
 
-  override def children: Seq[Expression] = bufferExprs
+  private lazy val targetFn: DeclarativeAggregate = aggFunc match {
+    case sa: SplittableAggregate => sa.partialAggregateFunction
+    case other => other
+  }
 
-  override def prettyName: String = s"merge_${aggFunc.prettyName}"
+  override def children: Seq[Expression] = bufferInputs ++ mults
 
-  override def dataType: DataType = aggFunc.dataType
+  override def prettyName: String = s"merge_${targetFn.prettyName}"
 
-  override def nullable: Boolean = aggFunc.nullable
+  override def dataType: DataType = targetFn.dataType
 
-  override def defaultResult: Option[Literal] = aggFunc.defaultResult
+  override def nullable: Boolean = targetFn.nullable
+
+  override def defaultResult: Option[Literal] = targetFn.defaultResult
 
   override lazy val resolved: Boolean =
     aggFunc.resolved && childrenResolved && checkInputDataTypes().isSuccess
@@ -60,42 +68,70 @@ case class MergeBuffer(
   }
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    val expected = aggFunc.aggBufferAttributes.map(_.dataType)
-    val buffersMatch = bufferExprs.length == expected.length &&
-      bufferExprs.zip(expected).forall { case (c, dt) =>
+    if ((mults.nonEmpty || fromSingleRow) && !aggFunc.isInstanceOf[SplittableAggregate]) {
+      return TypeCheckResult.TypeCheckFailure(
+        s"MergeBuffer with mults/fromSingleRow requires SplittableAggregate, " +
+          s"got ${aggFunc.prettyName}")
+    }
+    val expected = if (fromSingleRow) {
+      aggFunc.children.map(_.dataType)
+    } else {
+      targetFn.aggBufferAttributes.map(_.dataType)
+    }
+    val inputsMatch = bufferInputs.length == expected.length &&
+      bufferInputs.zip(expected).forall { case (c, dt) =>
         DataTypeUtils.equalsIgnoreNullability(c.dataType, dt)
       }
-    if (buffersMatch) {
+    val multsMatch = mults.forall(_.dataType == LongType)
+    if (inputsMatch && multsMatch) {
       TypeCheckResult.TypeCheckSuccess
+    } else if (!inputsMatch) {
+      TypeCheckResult.TypeCheckFailure(
+        s"MergeBuffer invalid inputs for ${targetFn.prettyName}: expected types " +
+          s"(${expected.map(_.simpleString).mkString(", ")}) " +
+          s"but got (${bufferInputs.map(_.dataType.simpleString).mkString(", ")})")
     } else {
       TypeCheckResult.TypeCheckFailure(
-        s"MergeBuffer invalid inputs for ${aggFunc.prettyName}: expected buffer types " +
-          s"(${expected.map(_.simpleString).mkString(", ")}) " +
-          s"but got (${bufferExprs.map(_.dataType.simpleString).mkString(", ")})")
+        s"MergeBuffer multiplicities must be LongType, got " +
+          s"(${mults.map(_.dataType.simpleString).mkString(", ")})")
     }
   }
 
   override lazy val aggBufferAttributes: Seq[AttributeReference] =
-    aggFunc.aggBufferAttributes.map(_.newInstance())
+    targetFn.aggBufferAttributes.map(_.newInstance())
 
-  override lazy val initialValues: Seq[Expression] = aggFunc.initialValues
+  override lazy val initialValues: Seq[Expression] = targetFn.initialValues
 
   private lazy val leftBufferMap: AttributeMap[AttributeReference] =
-    AttributeMap(aggFunc.aggBufferAttributes.zip(aggBufferAttributes))
+    AttributeMap(targetFn.aggBufferAttributes.zip(aggBufferAttributes))
 
   private def bindBuffers(rightInputs: Seq[Expression]): Seq[Expression] = {
-    val rightMap = AttributeMap(aggFunc.inputAggBufferAttributes.zip(rightInputs))
-    aggFunc.mergeExpressions.map(_.transform {
+    val rightMap = AttributeMap(targetFn.inputAggBufferAttributes.zip(rightInputs))
+    targetFn.mergeExpressions.map(_.transform {
       case a: Attribute => leftBufferMap.getOrElse(a, rightMap.getOrElse(a, a))
     })
   }
 
-  override lazy val updateExpressions: Seq[Expression] = bindBuffers(bufferExprs)
+  override lazy val updateExpressions: Seq[Expression] = {
+    val initialBufs: Seq[Expression] = if (fromSingleRow) {
+      val rebound = targetFn.withNewChildren(bufferInputs).asInstanceOf[DeclarativeAggregate]
+      SplittableAggregate.liftSingleRow(rebound)
+    } else {
+      bufferInputs
+    }
+    val scaledBufs: Seq[Expression] = aggFunc match {
+      case sa: SplittableAggregate if sa.needsMultiplicity && mults.nonEmpty =>
+        mults.foldLeft(initialBufs)(sa.scaleBuffer)
+      case _ =>
+        initialBufs
+    }
+    bindBuffers(scaledBufs)
+  }
 
   override lazy val mergeExpressions: Seq[Expression] = bindBuffers(inputAggBufferAttributes)
 
   override lazy val evaluateExpression: Expression =
-    aggFunc.evaluateExpression.transform {
+    targetFn.evaluateExpression.transform {
       case a: Attribute => leftBufferMap.getOrElse(a, a)
     }
 
@@ -105,32 +141,39 @@ case class MergeBuffer(
 
   override def toAggString(isDistinct: Boolean): String = {
     val start = if (isDistinct) "(distinct " else "("
-    s"$prettyName$start${bufferExprs.mkString(", ")})"
+    val multStr = if (mults.isEmpty) "" else s", mult=[${mults.mkString(", ")}]"
+    s"$prettyName$start${bufferInputs.mkString(", ")}$multStr)"
   }
 
   override protected def withNewChildrenInternal(
-      newChildren: IndexedSeq[Expression]): MergeBuffer =
-    copy(bufferExprs = newChildren)
+      newChildren: IndexedSeq[Expression]): MergeBuffer = {
+    val (newBufs, newMults) = newChildren.splitAt(bufferInputs.length)
+    copy(bufferInputs = newBufs, mults = newMults)
+  }
 }
 
 object MergeBuffer {
 
   /**
-   * Builds a [[MergeBuffer]] with a child-free template of `targetFn` so its `references` come
-   * solely from `bufferExprs` while preserving `targetFn`'s types, eval mode, origin, and tags.
+   * Builds a [[MergeBuffer]] with a child-free template of `fn` so its `references` come solely
+   * from `bufferInputs ++ mults` while preserving `fn`'s types, eval mode, origin, and tags.
    */
-  def of(targetFn: DeclarativeAggregate, bufferExprs: Seq[Expression]): MergeBuffer = {
-    val templateFn = CurrentOrigin.withOrigin(targetFn.origin) {
-      targetFn match {
-        case _: Count => Count(Literal(1))
+  def of(
+      fn: DeclarativeAggregate,
+      bufferInputs: Seq[Expression],
+      mults: Seq[Expression] = Nil,
+      fromSingleRow: Boolean = false): MergeBuffer = {
+    val templateFn = CurrentOrigin.withOrigin(fn.origin) {
+      fn match {
+        case _: Count if !fromSingleRow => Count(Literal(1))
         case other =>
           val placeholderChildren = other.children.map(c => Literal.create(null, c.dataType))
           other.withNewChildren(placeholderChildren).asInstanceOf[DeclarativeAggregate]
       }
     }
-    templateFn.copyTagsFrom(targetFn)
-    CurrentOrigin.withOrigin(targetFn.origin) {
-      MergeBuffer(templateFn, bufferExprs)
+    templateFn.copyTagsFrom(fn)
+    CurrentOrigin.withOrigin(fn.origin) {
+      MergeBuffer(templateFn, bufferInputs, mults, fromSingleRow)
     }
   }
 }

@@ -1293,8 +1293,10 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         }
       }
 
-      // EXPLAIN observability: integral TRY_SUM preserves "try_sum" alias in PartialAggregate
-      // and MergeBuffer renders "merge_try_sum(" with visible 128-bit scaling in EXPLAIN FORMATTED.
+      // EXPLAIN observability: integral TRY_SUM preserves "try_sum" alias in PartialAggregate,
+      // DeferredIntegralSum uses 2 buffer slots `(sumLo, sumHi)` with no `isEmpty`, and
+      // MergeBuffer renders clean `merge_try_sum(..., mult=[...])` without leaking internal
+      // scaling expressions (`scale128HighExact`) or synthetic `_merged_buf` projections.
       withPushConf(ratio = 1.0, ansi = true) {
         val tryDf = sql(
           """
@@ -1304,8 +1306,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           """.stripMargin)
         val explained = tryDf.queryExecution.explainString(FormattedMode)
         assert(explained.contains("partial_try_sum"), explained)
-        assert(explained.contains("merge_try_sum(") && explained.contains("scale128HighExact"),
-          explained)
+        assert(explained.contains("merge_try_sum(") && explained.contains("mult=["), explained)
+        assert(!explained.contains("scale128HighExact") && !explained.contains("_merged_buf") &&
+          !explained.contains("isEmpty"), explained)
       }
     }
   }
@@ -1442,7 +1445,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         """
           |SELECT ab.k, SUM(ab.v), COUNT(ab.v), AVG(ab.v), SUM(c.w)
           |FROM (SELECT /*+ MERGE(a, b) */ a.k, a.v
-          |      FROM sort_a a LEFT OUTER JOIN sort_b b ON a.k = b.k) ab
+          |      FROM sort_a a LEFT OUTER JOIN sort_b b ON a.k = b.k AND a.v > b.x) ab
           |JOIN sort_c c ON ab.k = c.k
           |GROUP BY ab.k
         """.stripMargin
@@ -1621,6 +1624,80 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
             val df = sql(chainedSingleRowQ)
             // `f` is already an Aggregate (skipped by isAlreadyReduced); d1 and d2 both push!
             assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+            checkAnswer(df, base)
+          }
+        }
+      }
+    }
+  }
+
+  test("Preserved-side pushdown end-to-end: LeftOuter, RightOuter, LeftSemi, LeftAnti & Q95") {
+    // Use Parquet tables rather than `.repartition(2)` on LocalRelation so
+    // `PushDownLeftSemiAntiJoin` does not push `LeftSemi`/`LeftAnti` below `Repartition` and
+    // separate it from `Aggregate`.
+    withTable("po_l", "po_r", "po_r2") {
+      Seq(
+        (Some(1), "g1", Some(10L)), (Some(1), "g1", Some(20L)), (Some(1), "g2", None),
+        (Some(2), "g1", Some(30L)), (Some(2), "g1", Some(40L)), // unmatched in Right
+        (None: Option[Int], "g3", Some(50L)), (None: Option[Int], "g3", Some(60L))
+      ).toDF("k", "g", "v").repartition(2).write.saveAsTable("po_l")
+      Seq(
+        (Some(1), "r1", Some(100L)), (Some(1), "r1", Some(200L)),
+        (Some(3), "r2", Some(300L)), (Some(3), "r2", Some(400L)), // unmatched in Left
+        (None: Option[Int], "r3", Some(500L))
+      ).toDF("k", "rg", "w").repartition(2).write.saveAsTable("po_r")
+      Seq((1, 1), (1, 2), (3, 1), (3, 2))
+        .toDF("k", "wh").repartition(2).write.saveAsTable("po_r2")
+
+      val queries = Seq(
+        // LeftOuter: matched, unmatched NULL-padded, NULL join keys, COALESCE on null-supplied side
+        (1,
+          """
+            |SELECT r.rg, SUM(l.v), SUM(r.w), SUM(COALESCE(r.w, 10L)), COUNT(*), COUNT(r.w)
+            |FROM po_l l LEFT OUTER JOIN po_r r ON l.k = r.k
+            |GROUP BY r.rg
+          """.stripMargin),
+        // RightOuter: symmetric preserved right side pushdown
+        (1,
+          """
+            |SELECT l.g, SUM(r.w), SUM(l.v), SUM(COALESCE(l.v, 5L)), COUNT(*), COUNT(l.v)
+            |FROM po_l l RIGHT OUTER JOIN po_r r ON l.k = r.k
+            |GROUP BY l.g
+          """.stripMargin),
+        // LeftSemi: left pushed with SUM/COUNT + right deduplicated simultaneously
+        (2,
+          """
+            |SELECT l.g, SUM(l.v), COUNT(*)
+            |FROM po_l l LEFT SEMI JOIN po_r r ON l.k = r.k
+            |GROUP BY l.g
+          """.stripMargin),
+        // LeftAnti: left pushed with SUM/COUNT (including NULL keys) + right deduplicated
+        (2,
+          """
+            |SELECT l.g, SUM(l.v), COUNT(*)
+            |FROM po_l l LEFT ANTI JOIN po_r r ON l.k = r.k
+            |GROUP BY l.g
+          """.stripMargin),
+        // Q95-style LeftSemi whose right subtree is an inner join: left pushed with SUM + both
+        // inner leaves deduplicated in one single pass
+        (3,
+          """
+            |SELECT l.g, SUM(l.v), COUNT(*)
+            |FROM po_l l LEFT SEMI JOIN (
+            |  SELECT r1.k FROM po_r r1 JOIN po_r2 r2 ON r1.k = r2.k
+            |) sub ON l.k = sub.k
+            |GROUP BY l.g
+          """.stripMargin)
+      )
+
+      Seq(true, false).foreach { ansi =>
+        queries.foreach { case (expectedPas, q) =>
+          val base = runBaseline(q, ansi = ansi)
+          withPushConf(ratio = 1.0, ansi = ansi) {
+            val df = sql(q)
+            assert(countPartialAggregates(df.queryExecution.optimizedPlan) === expectedPas,
+              s"expected $expectedPas PartialAggregates (ansi=$ansi) for:\n$q\n" +
+                s"plan:\n${df.queryExecution.optimizedPlan}")
             checkAnswer(df, base)
           }
         }

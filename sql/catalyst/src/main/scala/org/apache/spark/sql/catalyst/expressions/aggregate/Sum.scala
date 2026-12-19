@@ -155,17 +155,25 @@ case class Sum(
    * means we have seen at least a value that was not null.
    */
   override lazy val mergeExpressions: Seq[Expression] = if (shouldTrackIsEmpty) {
-    val bufferOverflow = !isEmpty.left && sum.left.isNull
-    val inputOverflow = !isEmpty.right && sum.right.isNull
-    Seq(
-      If(
-        bufferOverflow || inputOverflow,
-        Literal.create(null, resultType),
-        // If both the buffer and the input do not overflow, just add them, as they can't be
-        // null. See the comments inside `updateExpressions`: `sum` can only be null if
-        // overflow happens.
-        add(KnownNotNull(sum.left), KnownNotNull(sum.right))),
-      isEmpty.left && isEmpty.right)
+    resultType match {
+      case _: DecimalType =>
+        // `sum` is initialized to 0 (non-null) and becomes null iff overflow occurred;
+        // `DecimalAddNoOverflowCheck` is null-intolerant, so merging directly evaluates
+        // `sum.right` exactly once while preserving overflow latching.
+        Seq(add(sum.left, sum.right), isEmpty.left && isEmpty.right)
+      case _ =>
+        val bufferOverflow = !isEmpty.left && sum.left.isNull
+        val inputOverflow = !isEmpty.right && sum.right.isNull
+        Seq(
+          If(
+            bufferOverflow || inputOverflow,
+            Literal.create(null, resultType),
+            // If both the buffer and the input do not overflow, just add them, as they can't be
+            // null. See the comments inside `updateExpressions`: `sum` can only be null if
+            // overflow happens.
+            add(KnownNotNull(sum.left), KnownNotNull(sum.right))),
+          isEmpty.left && isEmpty.right)
+    }
   } else {
     Seq(coalesce(
       add(coalesce(sum.left, zero), sum.right),
@@ -208,8 +216,8 @@ case class Sum(
   override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] =
     partialAggregateFunction match {
       case _: DeferredIntegralSum =>
-        val Seq(loBuf, hiBuf, isEmptyBuf) = bufferExprs
-        DeferredIntegralSum.scale128(loBuf, hiBuf, isEmptyBuf, mult)
+        val Seq(loBuf, hiBuf) = bufferExprs
+        DeferredIntegralSum.scale128(loBuf, hiBuf, mult)
       case _ => resultType match {
         case dt: DecimalType =>
           val Seq(sumBuf, isEmptyBuf) = bufferExprs
@@ -271,11 +279,16 @@ object TrySumExpressionBuilder extends ExpressionBuilder {
 
 /**
  * An internal 128-bit variant of ANSI/TRY integral [[Sum]] used when pushing a
- * [[org.apache.spark.sql.catalyst.plans.logical.PartialAggregate]] below an inner join.
+ * [[org.apache.spark.sql.catalyst.plans.logical.PartialAggregate]] below a join.
  *
- * It accumulates exact signed 128-bit sums in three fixed-width primitive buffer columns
- * `(lo: Long, hi: Long, isEmpty: Boolean)` representing `hi * 2^64 + unsigned(lo)` (range
- * `[-2^127, 2^127 - 1]`, keeping `HashAggregateExec` and `FastHashMap` eligibility).
+ * It accumulates exact signed 128-bit sums in two fixed-width primitive buffer columns
+ * `(sumLo: Long, sumHi: Long)` representing `hi * 2^64 + unsigned(lo)` (range
+ * `[-2^127, 2^127 - 1]`, 16 bytes in UnsafeRow / `FastHashMap`), encoding three states via null
+ * bits without an `isEmpty` column:
+ *  - empty group:     `(sumLo = null, sumHi = 0L)`
+ *  - normal 128-bit:  `(sumLo != null, sumHi != null)`
+ *  - 128-bit overflow:`(sumLo != null, sumHi = null)`
+ *
  * Because 128-bit addition and multiplication by positive 64-bit join multiplicities are exact
  * across any grouping or merge order, intermediate partial sums or `sum * m` never trigger false
  * 64-bit overflows when positive and negative values cancel out, and unmatched rows dropped by
@@ -304,42 +317,39 @@ case class DeferredIntegralSum(
 
   override def inputTypes: Seq[AbstractDataType] = Seq(IntegralType)
 
-  private lazy val lo = AttributeReference("sumLo", LongType, nullable = false)()
+  // Null iff no non-null input has been accumulated (empty group).
+  private lazy val lo = AttributeReference("sumLo", LongType, nullable = true)()
 
   // Null only on 128-bit overflow, when the sum is outside [-2^127, 2^127 - 1].
   private lazy val hi = AttributeReference("sumHi", LongType, nullable = true)()
 
-  private lazy val isEmpty = AttributeReference("isEmpty", BooleanType, nullable = false)()
-
-  override lazy val aggBufferAttributes: Seq[AttributeReference] = lo :: hi :: isEmpty :: Nil
+  override lazy val aggBufferAttributes: Seq[AttributeReference] = lo :: hi :: Nil
 
   override lazy val initialValues: Seq[Expression] =
-    Seq(Literal(0L, LongType), Literal(0L, LongType), Literal(true, BooleanType))
+    Seq(Literal.create(null, LongType), Literal(0L, LongType))
 
   override lazy val updateExpressions: Seq[Expression] = {
     val base = if (child.nullable) KnownNotNull(child) else child
     val x = if (base.dataType == LongType) base else base.cast(LongType)
-    val addedLo = Add(lo, x, DeferredIntegralSum.legacyEvalContext)
+    val curLo = Coalesce(Seq(lo, Literal(0L, LongType)))
+    val addedLo = Add(curLo, x, DeferredIntegralSum.legacyEvalContext)
     val addedHi = TryEval(StaticInvoke(
       classOf[DeferredIntegralSum],
       LongType,
       "add128LongExact",
-      Seq(lo, hi, x),
+      Seq(curLo, hi, x),
       Seq(LongType, LongType, LongType),
       returnNullable = false))
     if (child.nullable) {
-      Seq(
-        If(child.isNull, lo, addedLo),
-        If(child.isNull, hi, addedHi),
-        isEmpty && child.isNull)
+      Seq(If(child.isNull, lo, addedLo), If(child.isNull, hi, addedHi))
     } else {
-      Seq(addedLo, addedHi, Literal(false, BooleanType))
+      Seq(addedLo, addedHi)
     }
   }
 
   override lazy val mergeExpressions: Seq[Expression] = {
     val (mergedLo, mergedHi) = DeferredIntegralSum.add128(lo.left, hi.left, lo.right, hi.right)
-    Seq(mergedLo, mergedHi, isEmpty.left && isEmpty.right)
+    Seq(mergedLo, mergedHi)
   }
 
   override lazy val evaluateExpression: Expression = {
@@ -356,7 +366,7 @@ case class DeferredIntegralSum(
     } else {
       Literal.create(null, LongType)
     }
-    If(isEmpty, Literal.create(null, LongType), If(fitsInLong, lo, onOverflow))
+    If(lo.isNull, Literal.create(null, LongType), If(fitsInLong, lo, onOverflow))
   }
 
   override def flatArguments: Iterator[Any] = Iterator(child)
@@ -373,43 +383,44 @@ object DeferredIntegralSum {
     NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)
 
   /**
-   * Exact signed 128-bit addition `(hi1, lo1) + (hi2, lo2)`, setting `hi = null` on 128-bit
-   * overflow. Delegates high-word addition and carry to [[add128HighExact]] via `StaticInvoke` so
-   * each input expression appears once rather than expanding across nested `If`/bitwise trees.
+   * Exact signed 128-bit addition `(hi1, lo1) + (hi2, lo2)` over nullable `(sumLo, sumHi)` slots,
+   * preserving empty `(null, 0L)` and latching `hi = null` on 128-bit overflow.
    */
   private[aggregate] def add128(
       lo1: Expression,
       hi1: Expression,
       lo2: Expression,
       hi2: Expression): (Expression, Expression) = {
+    val cLo1 = Coalesce(Seq(lo1, Literal(0L, LongType)))
+    val cLo2 = Coalesce(Seq(lo2, Literal(0L, LongType)))
     val hi = TryEval(StaticInvoke(
       classOf[DeferredIntegralSum],
       LongType,
       "add128HighExact",
-      Seq(lo1, hi1, lo2, hi2),
+      Seq(cLo1, hi1, cLo2, hi2),
       Seq(LongType, LongType, LongType, LongType),
       returnNullable = false))
-    (Add(lo1, lo2, legacyEvalContext), hi)
+    (Coalesce(Seq(Add(lo1, lo2, legacyEvalContext), lo1, lo2)), hi)
   }
 
   /**
    * Exact signed 128-bit `(hiBuf, loBuf)` multiplied by a non-null positive 64-bit `Long`
-   * multiplicity `m >= 1`. Delegates high-word multiplication and overflow detection to
-   * [[scale128HighExact]] via `StaticInvoke` so each operand is evaluated once.
+   * multiplicity `m >= 1`. Coalesces `loBuf` to `0L` for `scale128HighExact` so an empty group
+   * `(null, 0L)` remains `(null, 0L)` instead of latching `hi = null` via null propagation.
    */
   private[aggregate] def scale128(
       loBuf: Expression,
       hiBuf: Expression,
-      isEmptyBuf: Expression,
       m: Expression): Seq[Expression] = {
+    val cLo = Coalesce(Seq(loBuf, Literal(0L, LongType)))
     val prodHi = TryEval(StaticInvoke(
       classOf[DeferredIntegralSum],
       LongType,
       "scale128HighExact",
-      Seq(loBuf, hiBuf, m),
+      Seq(cLo, hiBuf, m),
       Seq(LongType, LongType, LongType),
       returnNullable = false))
-    Seq(Multiply(loBuf, m, legacyEvalContext), prodHi, isEmptyBuf)
+    Seq(Multiply(loBuf, m, legacyEvalContext), prodHi)
   }
 
   /**

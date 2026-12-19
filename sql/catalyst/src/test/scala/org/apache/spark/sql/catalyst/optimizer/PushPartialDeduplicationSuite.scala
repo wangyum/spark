@@ -49,7 +49,7 @@ class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTes
         ResolveTimeZone,
         SimplifyCasts) ::
       Batch("Partial Aggregation Optimization", Once,
-        PushPartialDeduplication) :: Nil
+        PushPartialAggregationThroughJoin) :: Nil
   }
 
   private val testRelation1 = LocalRelation($"a".int, $"b".int, $"c".int)
@@ -69,7 +69,7 @@ class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTes
 
         val optimized = Optimize.execute(originalQuery)
         comparePlans(optimized, correctAnswer)
-        comparePlans(PushPartialDeduplication(optimized), optimized)
+        comparePlans(PushPartialAggregationThroughJoin(optimized), optimized)
       }
     }
   }
@@ -83,7 +83,7 @@ class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTes
         val opt = Optimize.execute(q)
         val pas = opt.collect { case pa: PartialAggregate => pa }
         assert(pas.size === 2 && pas.forall(_.aggregateExpressions.isEmpty))
-        comparePlans(PushPartialDeduplication(opt), opt)
+        comparePlans(PushPartialAggregationThroughJoin(opt), opt)
       }
 
       // Cross join with empty right output: only left side is deduplicated.
@@ -108,7 +108,7 @@ class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTes
       val treePas = optTree.collect { case pa: PartialAggregate => pa }
       assert(treePas.size === 2 && treePas.forall(_.child.collectLeaves().size === 1),
         s"expected both inner leaves deduplicated before inner join:\n$optTree")
-      comparePlans(PushPartialDeduplication(optTree), optTree)
+      comparePlans(PushPartialAggregationThroughJoin(optTree), optTree)
     }
   }
 
@@ -187,7 +187,7 @@ class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTes
           testRelation1, testRelation2, joinType,
           Some((a === x) && (Rand(1L) > 0.5)), JoinHint.NONE)
 
-        assert(PushPartialDeduplication(originalQuery) === originalQuery)
+        assert(PushPartialAggregationThroughJoin(originalQuery) === originalQuery)
       }
     }
   }
@@ -296,20 +296,21 @@ class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTes
         .join(testRelation2.select($"x"), LeftSemi, Some($"a" === $"x")).analyze
 
       val wrapped = Subquery(semiJoin, correlated = false)
-      assert(PushPartialDeduplication(wrapped) === wrapped)
+      assert(PushPartialAggregationThroughJoin(wrapped) === wrapped)
 
-      val direct = PushPartialDeduplication(semiJoin)
+      val direct = PushPartialAggregationThroughJoin(semiJoin)
       assert(direct.exists(_.isInstanceOf[PartialAggregate]))
 
       val subAgg = semiJoin.groupBy()(count(1).as("c")).analyze
       val outer = Filter(ScalarSubquery(subAgg) > 0L, LocalRelation($"k".int))
-      val optOuter = PushPartialDeduplication(outer)
+      val optOuter = PushPartialAggregationThroughJoin(outer)
       assert(optOuter.subqueriesAll.exists(_.exists(_.isInstanceOf[PartialAggregate])))
 
       val distinctRight = Distinct(testRelation2.select($"x"))
       val qDistinctRight = testRelation1
         .join(distinctRight, LeftSemi, Some($"a" === $"x")).analyze
-      assert(!PushPartialDeduplication(qDistinctRight).exists(_.isInstanceOf[PartialAggregate]))
+      assert(!PushPartialAggregationThroughJoin(qDistinctRight)
+        .exists(_.isInstanceOf[PartialAggregate]))
 
       val xAttr = testRelation2.output.head
       val projOverPa = Project(Seq(xAttr.as("x2")),
@@ -317,7 +318,7 @@ class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTes
       val qProjOverPa = Join(
         testRelation1, projOverPa, LeftSemi,
         Some(testRelation1.output.head === projOverPa.output.head), JoinHint.NONE)
-      assert(PushPartialDeduplication(qProjOverPa) === qProjOverPa)
+      assert(PushPartialAggregationThroughJoin(qProjOverPa) === qProjOverPa)
     }
   }
 }

@@ -77,8 +77,7 @@ class PushPartialAggregationThroughJoinSuite
       Batch("Decimal Optimizations", FixedPoint(10),
         DecimalAggregates) ::
       Batch("Partial Aggregation Optimization", Once,
-        PushPartialAggregationThroughJoin,
-        PushPartialDeduplication) :: Nil
+        PushPartialAggregationThroughJoin) :: Nil
   }
 
   private val rowCount = BigInt(1000)
@@ -431,11 +430,13 @@ class PushPartialAggregationThroughJoinSuite
       val leftPa = joinNode.left.asInstanceOf[PartialAggregate]
       val rightPa = joinNode.right.asInstanceOf[PartialAggregate]
       val countMb = mergeAggs(opt).head.aggregateExpressions.flatMap(_.collect {
-        case mb @ MergeBuffer(_: Count, _) => mb
+        case mb @ MergeBuffer(_: Count, _, _, _) => mb
       }).head
-      val Multiply(leftMult: Attribute, rightMult: Attribute, _) = countMb.bufferExprs.head
+      assert(countMb.fromSingleRow && countMb.mults.size === 2)
+      val Seq(leftMult: Attribute, rightMult: Attribute) = countMb.mults
       assert(leftPa.bufferAttributes.contains(leftMult))
       assert(rightPa.bufferAttributes.contains(rightMult))
+      assert(countMb.toString.contains("mult=["))
 
       // DeduplicateRelations must renew PartialAggregate.bufferAttributes on cloned plans.
       val cloned = DeduplicateRelations.deduplicateRight(opt, opt)
@@ -505,23 +506,30 @@ class PushPartialAggregationThroughJoinSuite
       assert(joinQ24.right.isInstanceOf[PartialAggregate])
       assertValidOptimized(q24Like, optQ24)
 
-      // Non-leaf unpushed aggregate child (`f_v + 1`) is extracted once before MergeBuffer.
+      // Non-leaf unpushed aggregate child (`f_v + 1`) is encapsulated directly in MergeBuffer
+      // with `fromSingleRow = true` and `mults` (no synthetic `_merged_buf` / `_single_row_input`
+      // projections leaked into the logical plan).
       val qNonLeaf = factUnique.join(customerAddress, Inner, q24Cond)
         .groupBy($"f_v", $"ca_state")(sum($"f_v" + 1).as("netpaid")).analyze
-      val mb = mergeAggs(Optimize.execute(qNonLeaf)).head.aggregateExpressions.flatMap(_.collect {
+      val optNonLeaf = Optimize.execute(qNonLeaf)
+      val mb = mergeAggs(optNonLeaf).head.aggregateExpressions.flatMap(_.collect {
         case m: MergeBuffer => m
       }).head
-      assert(!mb.exists(_.isInstanceOf[Add]),
-        s"Expected non-leaf extracted before MergeBuffer: $mb")
+      assert(mb.fromSingleRow && mb.mults.size === 1)
+      assert(!optNonLeaf.exists {
+        case Project(pl, _) => pl.exists(ne =>
+          ne.name.startsWith("_merged_buf") || ne.name.startsWith("_single_row_input"))
+        case _ => false
+      }, s"Unexpected synthetic buffer projection in plan:\n$optNonLeaf")
     }
   }
 
   test("CBO benefit check: 3-way join traverses through Join children for origin stats") {
-    // 1. Unsplit inner LeftOuter join: `estimateGroupReductionRatio` traverses `Join` children so
+    // 1. Unsplit inner FullOuter join: `estimateGroupReductionRatio` traverses `Join` children so
     //    `(a, b)` combine via same-leaf backoff (`100 * 10^0.5 ~= 316.2`) and multiply
     //    independently by `y` (100) from `testRelation2` -> ratio ~= 0.316 (rejected at 0.2,
     //    pushed as 1 subtree PartialAggregate at 0.4).
-    val threeWayOuterInner = testRelation1.join(testRelation2, LeftOuter, Some($"a" === $"x"))
+    val threeWayOuterInner = testRelation1.join(testRelation2, FullOuter, Some($"a" === $"x"))
       .join(testRelationUnique, Inner, Some($"a" === $"p"))
       .groupBy($"b", $"y")(sum($"c").as("s")).analyze
     withPushConf(ratio = 0.2) {
@@ -548,7 +556,6 @@ class PushPartialAggregationThroughJoinSuite
       assertValidOptimized(threeWayInner, optInner)
       // Once-batch idempotence on a 3-way tree with pushed leaves below an inner join.
       comparePlans(PushPartialAggregationThroughJoin(optInner), optInner)
-      comparePlans(PushPartialDeduplication(optInner), optInner)
     }
   }
 
@@ -655,7 +662,7 @@ class PushPartialAggregationThroughJoinSuite
 
     withPushConf(broadcastThreshold = 10L * 1024 * 1024) {
       // 1. Dual-sided candidate: pushing DeferredIntegralSum + count widens dim from 6.4 MB to
-      //    14.8 MB (> 10 MB), which would demote BroadcastHashJoin; fall back to pushing only
+      //    14.4 MB (> 10 MB), which would demote BroadcastHashJoin; fall back to pushing only
       //    the probe side (fact) so BHJ survives while still shrinking fact 100M -> 1000 rows.
       val q = fact.join(dim, Inner, Some(fk === dk))
         .groupBy(fk)(sum(fv).as("sf"), sum(dv).as("sd")).analyze
@@ -746,11 +753,10 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("LazyList aggregateExpressions does not drop the _single_row_input alias") {
+  test("LazyList aggregateExpressions rewrites cleanly with MergeBuffer single-row lift") {
     val (fk, fv, dk, dp) = (attr("fk"), attr("fv"), attr("dk"), attr("dp"))
     // `fact` (low NDV `fk`) benefits from pushdown; `dim` (unique `dk`) does not, and its own
-    // aggregate wraps a non-trivial expression (`dp + 1`) over a column from the unpushed side,
-    // which must be materialized once, above the join, via a `_single_row_input` alias.
+    // aggregate wraps a non-trivial expression (`dp + 1`) lifted inside `MergeBuffer`.
     val fact = statsPlan(rowCount, 16, fk -> Some(colStat(10)), fv -> None)
     val dim = statsPlan(rowCount, 16, dk -> Some(colStat(rowCount)), dp -> None)
 
@@ -886,7 +892,7 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     // 2. Subquery inside a DPP-protected broadcast build side must not be rewritten by either
-    //    PushPartialAggregationThroughJoin or PushPartialDeduplication.
+    //    PushPartialAggregationThroughJoin.
     val (rk, rv, qk, sk, lk) = (attr("rk"), attr("rv"), attr("qk"), attr("sk"), attr("lk"))
     val rRel = statsPlan(rowCount, 16, rk -> Some(colStat(10)), rv -> None)
     val qRel = statsPlan(rowCount, 16, qk -> Some(colStat(10)))
@@ -911,7 +917,7 @@ class PushPartialAggregationThroughJoinSuite
 
       // LeftSemi join inside a subquery on a DPP-protected broadcast build side. `sRel` is
       // larger than the 10 MB broadcast threshold (while `filteredSemiBuild` stays broadcastable)
-      // so `PushPartialDeduplication` would otherwise deduplicate `sRel` if DPP
+      // so `PushPartialAggregationThroughJoin` would otherwise deduplicate `sRel` if DPP
       // protection did not block it.
       val plainSemi = lRel.join(sRel, LeftSemi, Some(lk === sk))
       assert(partialAggs(Optimize.execute(plainSemi)).size === 1)
@@ -999,10 +1005,10 @@ class PushPartialAggregationThroughJoinSuite
         .groupBy($"y")(sum($"c").as("s")).analyze
       assert(partialAggs(Optimize.execute(qResidual)).isEmpty)
 
-      // 2. Outer equi-join with non-distinct aggregate (`LeftOuter` + `SUM`).
-      val qLeftOuter = testRelation1.join(testRelation2, LeftOuter, Some($"a" === $"x"))
+      // 2. FullOuter equi-join with non-distinct aggregate is not pushed.
+      val qFullOuter = testRelation1.join(testRelation2, FullOuter, Some($"a" === $"x"))
         .groupBy($"y")(sum($"c").as("s")).analyze
-      assert(partialAggs(Optimize.execute(qLeftOuter)).isEmpty)
+      assert(partialAggs(Optimize.execute(qFullOuter)).isEmpty)
 
       // 3. Non-deterministic aggregate argument and non-deterministic intermediate projection.
       val qNonDetAgg = Aggregate(
@@ -1428,16 +1434,16 @@ class PushPartialAggregationThroughJoinSuite
         "pushing probe side into a static BHJ build side must not preempt AQE DPP build side")
     }
 
-    // 5. PushPartialDeduplication respects AQE DPP protection too.
+    // 5. LeftSemi deduplication respects AQE DPP protection too.
     val semiQ = bigFact.where(dpp).join(largeDim, LeftSemi, Some(fk === dk))
     withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
         extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
-      assert(partialAggs(PushPartialDeduplication(semiQ)).isEmpty,
+      assert(partialAggs(PushPartialAggregationThroughJoin(semiQ)).isEmpty,
         "LeftSemi right side eligible for AQE broadcast DPP reuse must stay undeduplicated")
     }
     withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
         extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
-      assert(partialAggs(PushPartialDeduplication(semiQ)).size === 1,
+      assert(partialAggs(PushPartialAggregationThroughJoin(semiQ)).size === 1,
         "LeftSemi right side with AQE off and size > threshold should deduplicate")
     }
   }
@@ -1546,7 +1552,7 @@ class PushPartialAggregationThroughJoinSuite
     withPushConf(ratio = 0.05) {
       val dupRight = Project(Seq(dk, dk), dim)
       val semi = Join(fact, dupRight, LeftSemi, Some(fk === dk), JoinHint.NONE)
-      val optSemi = PushPartialDeduplication(semi)
+      val optSemi = PushPartialAggregationThroughJoin(semi)
       val pa = optSemi.collectFirst { case p: PartialAggregate => p }
       assert(pa.isDefined && pa.get.groupingExpressions.size === 1,
         s"expected single-key PartialAggregate over duplicate ExprId output: $optSemi")
@@ -1685,6 +1691,43 @@ class PushPartialAggregationThroughJoinSuite
       assert(partialAggs(opt).size === 3, s"expected all 3 leaves pushed:\n$opt")
       assertValidOptimized(all3Q, opt)
       comparePlans(PushPartialAggregationThroughJoin(opt), opt)
+    }
+  }
+
+  test("Preserved-side pushdown through LeftOuter, RightOuter, LeftSemi, and LeftAnti equi-joins") {
+    withPushConf(ratio = 1.0) {
+      // 1. LeftOuter: pushes preserved left side only, never null-supplied right side.
+      val qLo = testRelation1.join(testRelation2, LeftOuter, Some($"a" === $"x"))
+        .groupBy($"y")(sum($"c").as("sc"), sum($"z").as("sz"), count(1).as("cnt")).analyze
+      val optLo = Optimize.execute(qLo)
+      val jLo = optLo.collectFirst { case j: Join => j }.get
+      assert(jLo.left.isInstanceOf[PartialAggregate] && !jLo.right.isInstanceOf[PartialAggregate])
+      assertValidOptimized(qLo, optLo)
+      comparePlans(PushPartialAggregationThroughJoin(optLo), optLo)
+
+      // 2. RightOuter: pushes preserved right side only, never null-supplied left side.
+      val qRo = testRelation1.join(testRelation2, RightOuter, Some($"a" === $"x"))
+        .groupBy($"b")(sum($"c").as("sc"), sum($"z").as("sz"), count(1).as("cnt")).analyze
+      val optRo = Optimize.execute(qRo)
+      val jRo = optRo.collectFirst { case j: Join => j }.get
+      assert(!jRo.left.isInstanceOf[PartialAggregate] && jRo.right.isInstanceOf[PartialAggregate])
+      assertValidOptimized(qRo, optRo)
+      comparePlans(PushPartialAggregationThroughJoin(optRo), optRo)
+
+      // 3. LeftSemi and LeftAnti: single pass pushes SUM/COUNT onto left preserved side AND
+      //    deduplicates right side simultaneously, and is strictly idempotent.
+      Seq(LeftSemi, LeftAnti).foreach { jt =>
+        val qSemi = testRelation1.join(testRelation2, jt, Some($"a" === $"x"))
+          .groupBy($"b")(sum($"c").as("sc"), count(1).as("cnt")).analyze
+        val optSemi = Optimize.execute(qSemi)
+        val jSemi = optSemi.collectFirst { case j: Join => j }.get
+        assert(jSemi.left.isInstanceOf[PartialAggregate] &&
+          jSemi.right.isInstanceOf[PartialAggregate],
+          s"expected both left (agg) and right (dedup) pushed for $jt:\n$optSemi")
+        assert(jSemi.right.asInstanceOf[PartialAggregate].aggregateExpressions.isEmpty)
+        assertValidOptimized(qSemi, optSemi)
+        comparePlans(PushPartialAggregationThroughJoin(optSemi), optSemi)
+      }
     }
   }
 }

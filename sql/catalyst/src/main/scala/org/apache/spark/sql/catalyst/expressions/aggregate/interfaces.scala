@@ -479,29 +479,18 @@ private[sql] trait SplittableAggregate extends DeclarativeAggregate {
 
   /**
    * Builds the merge `AggregateFunction` consuming either pre-aggregated `bufferAttrs` (`Some`)
-   * or a lifted unaggregated single row (`None`), scaled by zero or more positive `Long`
-   * multiplicities `mults`.
+   * or raw child expressions lifted from an unaggregated single row (`None`), scaled by zero or
+   * more positive `Long` multiplicities `mults`.
    */
   final def mergeScaled(
       bufferAttrsOpt: Option[Seq[Attribute]],
-      mults: Seq[Expression],
-      materializeInput: Expression => Attribute,
-      materializeBuffer: Expression => Attribute): AggregateFunction = {
-    if (bufferAttrsOpt.isEmpty && (!needsMultiplicity || mults.isEmpty)) {
-      return this
+      mults: Seq[Expression]): AggregateFunction = {
+    val effectiveMults = if (needsMultiplicity) mults else Nil
+    bufferAttrsOpt match {
+      case None if effectiveMults.isEmpty => this
+      case None => MergeBuffer.of(this, children, effectiveMults, fromSingleRow = true)
+      case Some(bufs) => MergeBuffer.of(this, bufs, effectiveMults, fromSingleRow = false)
     }
-    val targetFn = partialAggregateFunction
-    val initialBufs: Seq[Expression] = bufferAttrsOpt.getOrElse {
-      SplittableAggregate.liftSingleRow(targetFn, materializeInput)
-    }
-    val scaled = if (needsMultiplicity && mults.nonEmpty) {
-      mults.foldLeft(initialBufs)(scaleBuffer)
-    } else {
-      initialBufs
-    }
-    MergeBuffer.of(
-      targetFn,
-      SplittableAggregate.materializeSharedBuffers(targetFn, scaled, materializeBuffer))
   }
 }
 
@@ -516,9 +505,6 @@ private[sql] object SplittableAggregate {
       Some(fn)
     case _ => None
   }
-
-  def isLeafInput(e: Expression): Boolean =
-    e.isInstanceOf[Attribute] || e.isInstanceOf[Literal]
 
   def scaleDouble(value: Expression, m: Expression): Expression =
     Multiply(value, Cast(m, DoubleType), legacyEvalContext)
@@ -549,28 +535,10 @@ private[sql] object SplittableAggregate {
   /**
    * Lifts a single unaggregated row into a 1-row partial buffer by substituting `initialValues`
    * for `aggBufferAttributes` in `targetFn.updateExpressions` and simplifying zero identities.
-   * Any non-leaf child referenced more than once in `updateExpressions` is materialized once.
    */
-  private def liftSingleRow(
-      targetFn: DeclarativeAggregate,
-      materializeInput: Expression => Attribute): Seq[Expression] = {
-    val newChildren = targetFn.children.map { c =>
-      if (isLeafInput(c)) {
-        c
-      } else {
-        val uses = targetFn.updateExpressions.map(_.collect {
-          case e if e.semanticEquals(c) => 1
-        }.sum).sum
-        if (uses > 1) materializeInput(c) else c
-      }
-    }
-    val liftedFn = if (newChildren == targetFn.children) {
-      targetFn
-    } else {
-      targetFn.withNewChildren(newChildren).asInstanceOf[DeclarativeAggregate]
-    }
-    val initMap = AttributeMap(liftedFn.aggBufferAttributes.zip(liftedFn.initialValues))
-    liftedFn.updateExpressions.map { expr =>
+  private[aggregate] def liftSingleRow(targetFn: DeclarativeAggregate): Seq[Expression] = {
+    val initMap = AttributeMap(targetFn.aggBufferAttributes.zip(targetFn.initialValues))
+    targetFn.updateExpressions.map { expr =>
       simplifyZeroInit(expr.transform { case a: Attribute => initMap.getOrElse(a, a) })
     }
   }
@@ -586,28 +554,12 @@ private[sql] object SplittableAggregate {
         if d.isZero && r.dataType == dt => r
     case If(Literal(false, BooleanType), _, f) => f
     case If(Literal(true, BooleanType), t, _) => t
-  }
-
-  /**
-   * Materializes any non-leaf buffer expression whose slot is referenced more than once in
-   * `targetFn.mergeExpressions`, avoiding duplicate evaluation while keeping [[MergeBuffer]]
-   * completely function-agnostic.
-   */
-  def materializeSharedBuffers(
-      targetFn: DeclarativeAggregate,
-      bufferExprs: Seq[Expression],
-      materializeBuffer: Expression => Attribute): Seq[Expression] = {
-    val refCounts = targetFn.mergeExpressions
-      .flatMap(_.collect { case a: Attribute => a.exprId })
-      .groupBy(identity)
-      .view.mapValues(_.size)
-    targetFn.inputAggBufferAttributes.zip(bufferExprs).map { case (inputAttr, expr) =>
-      if (!isLeafInput(expr) && refCounts.getOrElse(inputAttr.exprId, 0) > 1) {
-        materializeBuffer(expr)
-      } else {
-        expr
-      }
-    }
+    case TryEval(s: objects.StaticInvoke)
+        if s.functionName == "add128LongExact" &&
+          s.arguments.length == 3 &&
+          s.arguments.head == Literal(0L, LongType) &&
+          s.arguments(1) == Literal(0L, LongType) =>
+      ShiftRight(s.arguments(2), Literal(63))
   }
 }
 
