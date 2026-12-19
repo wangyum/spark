@@ -1,52 +1,54 @@
 == Physical Plan ==
-* Sort (48)
-+- Exchange (47)
-   +- * Filter (46)
-      +- * HashAggregate (45)
-         +- Exchange (44)
-            +- * HashAggregate (43)
-               +- * HashAggregate (42)
-                  +- Exchange (41)
-                     +- * HashAggregate (40)
-                        +- * Project (39)
-                           +- * SortMergeJoin Inner (38)
-                              :- * Sort (31)
-                              :  +- Exchange (30)
-                              :     +- * Project (29)
-                              :        +- * BroadcastHashJoin Inner BuildRight (28)
-                              :           :- * Project (23)
-                              :           :  +- * BroadcastHashJoin Inner BuildLeft (22)
-                              :           :     :- BroadcastExchange (17)
-                              :           :     :  +- * Project (16)
-                              :           :     :     +- * BroadcastHashJoin Inner BuildLeft (15)
-                              :           :     :        :- BroadcastExchange (11)
-                              :           :     :        :  +- * Project (10)
-                              :           :     :        :     +- * BroadcastHashJoin Inner BuildLeft (9)
-                              :           :     :        :        :- BroadcastExchange (5)
-                              :           :     :        :        :  +- * Project (4)
-                              :           :     :        :        :     +- * Filter (3)
-                              :           :     :        :        :        +- * ColumnarToRow (2)
-                              :           :     :        :        :           +- Scan parquet spark_catalog.default.store (1)
-                              :           :     :        :        +- * Filter (8)
-                              :           :     :        :           +- * ColumnarToRow (7)
-                              :           :     :        :              +- Scan parquet spark_catalog.default.customer_address (6)
-                              :           :     :        +- * Filter (14)
-                              :           :     :           +- * ColumnarToRow (13)
-                              :           :     :              +- Scan parquet spark_catalog.default.customer (12)
-                              :           :     +- * Project (21)
-                              :           :        +- * Filter (20)
-                              :           :           +- * ColumnarToRow (19)
-                              :           :              +- Scan parquet spark_catalog.default.store_sales (18)
-                              :           +- BroadcastExchange (27)
-                              :              +- * Filter (26)
-                              :                 +- * ColumnarToRow (25)
-                              :                    +- Scan parquet spark_catalog.default.item (24)
-                              +- * Sort (37)
-                                 +- Exchange (36)
-                                    +- * Project (35)
-                                       +- * Filter (34)
-                                          +- * ColumnarToRow (33)
-                                             +- Scan parquet spark_catalog.default.store_returns (32)
+* Sort (50)
++- Exchange (49)
+   +- * Filter (48)
+      +- * HashAggregate (47)
+         +- Exchange (46)
+            +- * HashAggregate (45)
+               +- * HashAggregate (44)
+                  +- Exchange (43)
+                     +- * HashAggregate (42)
+                        +- * Project (41)
+                           +- * SortMergeJoin Inner (40)
+                              :- * Sort (32)
+                              :  +- Exchange (31)
+                              :     +- * HashAggregate (30)
+                              :        +- * Project (29)
+                              :           +- * BroadcastHashJoin Inner BuildRight (28)
+                              :              :- * Project (23)
+                              :              :  +- * BroadcastHashJoin Inner BuildLeft (22)
+                              :              :     :- BroadcastExchange (17)
+                              :              :     :  +- * Project (16)
+                              :              :     :     +- * BroadcastHashJoin Inner BuildLeft (15)
+                              :              :     :        :- BroadcastExchange (11)
+                              :              :     :        :  +- * Project (10)
+                              :              :     :        :     +- * BroadcastHashJoin Inner BuildLeft (9)
+                              :              :     :        :        :- BroadcastExchange (5)
+                              :              :     :        :        :  +- * Project (4)
+                              :              :     :        :        :     +- * Filter (3)
+                              :              :     :        :        :        +- * ColumnarToRow (2)
+                              :              :     :        :        :           +- Scan parquet spark_catalog.default.store (1)
+                              :              :     :        :        +- * Filter (8)
+                              :              :     :        :           +- * ColumnarToRow (7)
+                              :              :     :        :              +- Scan parquet spark_catalog.default.customer_address (6)
+                              :              :     :        +- * Filter (14)
+                              :              :     :           +- * ColumnarToRow (13)
+                              :              :     :              +- Scan parquet spark_catalog.default.customer (12)
+                              :              :     +- * Project (21)
+                              :              :        +- * Filter (20)
+                              :              :           +- * ColumnarToRow (19)
+                              :              :              +- Scan parquet spark_catalog.default.store_sales (18)
+                              :              +- BroadcastExchange (27)
+                              :                 +- * Filter (26)
+                              :                    +- * ColumnarToRow (25)
+                              :                       +- Scan parquet spark_catalog.default.item (24)
+                              +- * Sort (39)
+                                 +- Exchange (38)
+                                    +- * HashAggregate (37)
+                                       +- * Project (36)
+                                          +- * Filter (35)
+                                             +- * ColumnarToRow (34)
+                                                +- Scan parquet spark_catalog.default.store_returns (33)
 
 
 (1) Scan parquet spark_catalog.default.store
@@ -180,264 +182,286 @@ Join type: Inner
 Join condition: None
 
 (29) Project [codegen id : 5]
-Output [13]: [s_store_name#2, s_state#4, ca_state#7, c_first_name#12, c_last_name#13, ss_item_sk#15, ss_ticket_number#18, ss_net_paid#19, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26]
+Output [13]: [ss_item_sk#15, ss_ticket_number#18, ss_net_paid#19, s_store_name#2, s_state#4, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26, c_first_name#12, c_last_name#13, ca_state#7]
 Input [14]: [s_store_name#2, s_state#4, ca_state#7, c_first_name#12, c_last_name#13, ss_item_sk#15, ss_ticket_number#18, ss_net_paid#19, i_item_sk#21, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26]
 
-(30) Exchange
-Input [13]: [s_store_name#2, s_state#4, ca_state#7, c_first_name#12, c_last_name#13, ss_item_sk#15, ss_ticket_number#18, ss_net_paid#19, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26]
+(30) HashAggregate [codegen id : 5]
+Input [13]: [ss_item_sk#15, ss_ticket_number#18, ss_net_paid#19, s_store_name#2, s_state#4, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26, c_first_name#12, c_last_name#13, ca_state#7]
+Keys [12]: [ss_ticket_number#18, ss_item_sk#15, c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23]
+Functions [1]: [partial_sum(UnscaledValue(ss_net_paid#19))]
+Aggregate Attributes [3]: [sumLo#27, sumHi#28, isEmpty#29]
+Results [15]: [ss_ticket_number#18, ss_item_sk#15, c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#30, sumHi#31, isEmpty#32]
+
+(31) Exchange
+Input [15]: [ss_ticket_number#18, ss_item_sk#15, c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#30, sumHi#31, isEmpty#32]
 Arguments: hashpartitioning(ss_ticket_number#18, ss_item_sk#15, 5), ENSURE_REQUIREMENTS, [plan_id=5]
 
-(31) Sort [codegen id : 6]
-Input [13]: [s_store_name#2, s_state#4, ca_state#7, c_first_name#12, c_last_name#13, ss_item_sk#15, ss_ticket_number#18, ss_net_paid#19, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26]
+(32) Sort [codegen id : 6]
+Input [15]: [ss_ticket_number#18, ss_item_sk#15, c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#30, sumHi#31, isEmpty#32]
 Arguments: [ss_ticket_number#18 ASC NULLS FIRST, ss_item_sk#15 ASC NULLS FIRST], false, 0
 
-(32) Scan parquet spark_catalog.default.store_returns
-Output [3]: [sr_item_sk#27, sr_ticket_number#28, sr_returned_date_sk#29]
+(33) Scan parquet spark_catalog.default.store_returns
+Output [3]: [sr_item_sk#33, sr_ticket_number#34, sr_returned_date_sk#35]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/store_returns]
 PushedFilters: [IsNotNull(sr_ticket_number), IsNotNull(sr_item_sk)]
 ReadSchema: struct<sr_item_sk:bigint,sr_ticket_number:bigint>
 
-(33) ColumnarToRow [codegen id : 7]
-Input [3]: [sr_item_sk#27, sr_ticket_number#28, sr_returned_date_sk#29]
+(34) ColumnarToRow [codegen id : 7]
+Input [3]: [sr_item_sk#33, sr_ticket_number#34, sr_returned_date_sk#35]
 
-(34) Filter [codegen id : 7]
-Input [3]: [sr_item_sk#27, sr_ticket_number#28, sr_returned_date_sk#29]
-Condition : (isnotnull(sr_ticket_number#28) AND isnotnull(sr_item_sk#27))
+(35) Filter [codegen id : 7]
+Input [3]: [sr_item_sk#33, sr_ticket_number#34, sr_returned_date_sk#35]
+Condition : (isnotnull(sr_ticket_number#34) AND isnotnull(sr_item_sk#33))
 
-(35) Project [codegen id : 7]
-Output [2]: [sr_item_sk#27, sr_ticket_number#28]
-Input [3]: [sr_item_sk#27, sr_ticket_number#28, sr_returned_date_sk#29]
+(36) Project [codegen id : 7]
+Output [2]: [sr_item_sk#33, sr_ticket_number#34]
+Input [3]: [sr_item_sk#33, sr_ticket_number#34, sr_returned_date_sk#35]
 
-(36) Exchange
-Input [2]: [sr_item_sk#27, sr_ticket_number#28]
-Arguments: hashpartitioning(sr_ticket_number#28, sr_item_sk#27, 5), ENSURE_REQUIREMENTS, [plan_id=6]
+(37) HashAggregate [codegen id : 7]
+Input [2]: [sr_item_sk#33, sr_ticket_number#34]
+Keys [2]: [sr_ticket_number#34, sr_item_sk#33]
+Functions [1]: [partial_count(1)]
+Aggregate Attributes [1]: [count#36]
+Results [3]: [sr_ticket_number#34, sr_item_sk#33, count#37]
 
-(37) Sort [codegen id : 8]
-Input [2]: [sr_item_sk#27, sr_ticket_number#28]
-Arguments: [sr_ticket_number#28 ASC NULLS FIRST, sr_item_sk#27 ASC NULLS FIRST], false, 0
+(38) Exchange
+Input [3]: [sr_ticket_number#34, sr_item_sk#33, count#37]
+Arguments: hashpartitioning(sr_ticket_number#34, sr_item_sk#33, 5), ENSURE_REQUIREMENTS, [plan_id=6]
 
-(38) SortMergeJoin [codegen id : 9]
+(39) Sort [codegen id : 8]
+Input [3]: [sr_ticket_number#34, sr_item_sk#33, count#37]
+Arguments: [sr_ticket_number#34 ASC NULLS FIRST, sr_item_sk#33 ASC NULLS FIRST], false, 0
+
+(40) SortMergeJoin [codegen id : 9]
 Left keys [2]: [ss_ticket_number#18, ss_item_sk#15]
-Right keys [2]: [sr_ticket_number#28, sr_item_sk#27]
+Right keys [2]: [sr_ticket_number#34, sr_item_sk#33]
 Join type: Inner
 Join condition: None
 
-(39) Project [codegen id : 9]
-Output [11]: [ss_net_paid#19, s_store_name#2, s_state#4, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26, c_first_name#12, c_last_name#13, ca_state#7]
-Input [15]: [s_store_name#2, s_state#4, ca_state#7, c_first_name#12, c_last_name#13, ss_item_sk#15, ss_ticket_number#18, ss_net_paid#19, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26, sr_item_sk#27, sr_ticket_number#28]
+(41) Project [codegen id : 9]
+Output [14]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#30, sumHi#31, isEmpty#32, count#37]
+Input [18]: [ss_ticket_number#18, ss_item_sk#15, c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#30, sumHi#31, isEmpty#32, sr_ticket_number#34, sr_item_sk#33, count#37]
 
-(40) HashAggregate [codegen id : 9]
-Input [11]: [ss_net_paid#19, s_store_name#2, s_state#4, i_current_price#22, i_size#23, i_color#24, i_units#25, i_manager_id#26, c_first_name#12, c_last_name#13, ca_state#7]
+(42) HashAggregate [codegen id : 9]
+Input [14]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#30, sumHi#31, isEmpty#32, count#37]
 Keys [10]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23]
-Functions [1]: [partial_sum(UnscaledValue(ss_net_paid#19))]
-Aggregate Attributes [1]: [sum#30]
-Results [11]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sum#31]
+Functions [1]: [partial_merge_sum(sumLo#30, sumHi#31, isEmpty#32; mult=count#37)]
+Aggregate Attributes [3]: [sumLo#38, sumHi#39, isEmpty#40]
+Results [13]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#41, sumHi#42, isEmpty#43]
 
-(41) Exchange
-Input [11]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sum#31]
+(43) Exchange
+Input [13]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#41, sumHi#42, isEmpty#43]
 Arguments: hashpartitioning(c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, 5), ENSURE_REQUIREMENTS, [plan_id=7]
 
-(42) HashAggregate [codegen id : 10]
-Input [11]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sum#31]
+(44) HashAggregate [codegen id : 10]
+Input [13]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23, sumLo#41, sumHi#42, isEmpty#43]
 Keys [10]: [c_last_name#13, c_first_name#12, s_store_name#2, ca_state#7, s_state#4, i_color#24, i_current_price#22, i_manager_id#26, i_units#25, i_size#23]
-Functions [1]: [sum(UnscaledValue(ss_net_paid#19))]
-Aggregate Attributes [1]: [sum(UnscaledValue(ss_net_paid#19))#32]
-Results [4]: [c_last_name#13, c_first_name#12, s_store_name#2, MakeDecimal(sum(UnscaledValue(ss_net_paid#19))#32,17,2) AS netpaid#33]
+Functions [1]: [merge_sum(sumLo#30, sumHi#31, isEmpty#32; mult=count#37)]
+Aggregate Attributes [1]: [merge_sum(sumLo#30, sumHi#31, isEmpty#32, count#37)#44]
+Results [4]: [c_last_name#13, c_first_name#12, s_store_name#2, MakeDecimal(merge_sum(sumLo#30, sumHi#31, isEmpty#32, count#37)#44,17,2) AS netpaid#45]
 
-(43) HashAggregate [codegen id : 10]
-Input [4]: [c_last_name#13, c_first_name#12, s_store_name#2, netpaid#33]
+(45) HashAggregate [codegen id : 10]
+Input [4]: [c_last_name#13, c_first_name#12, s_store_name#2, netpaid#45]
 Keys [3]: [c_last_name#13, c_first_name#12, s_store_name#2]
-Functions [1]: [partial_sum(netpaid#33)]
-Aggregate Attributes [2]: [sum#34, isEmpty#35]
-Results [5]: [c_last_name#13, c_first_name#12, s_store_name#2, sum#36, isEmpty#37]
+Functions [1]: [partial_sum(netpaid#45)]
+Aggregate Attributes [2]: [sum#46, isEmpty#47]
+Results [5]: [c_last_name#13, c_first_name#12, s_store_name#2, sum#48, isEmpty#49]
 
-(44) Exchange
-Input [5]: [c_last_name#13, c_first_name#12, s_store_name#2, sum#36, isEmpty#37]
+(46) Exchange
+Input [5]: [c_last_name#13, c_first_name#12, s_store_name#2, sum#48, isEmpty#49]
 Arguments: hashpartitioning(c_last_name#13, c_first_name#12, s_store_name#2, 5), ENSURE_REQUIREMENTS, [plan_id=8]
 
-(45) HashAggregate [codegen id : 11]
-Input [5]: [c_last_name#13, c_first_name#12, s_store_name#2, sum#36, isEmpty#37]
+(47) HashAggregate [codegen id : 11]
+Input [5]: [c_last_name#13, c_first_name#12, s_store_name#2, sum#48, isEmpty#49]
 Keys [3]: [c_last_name#13, c_first_name#12, s_store_name#2]
-Functions [1]: [sum(netpaid#33)]
-Aggregate Attributes [1]: [sum(netpaid#33)#38]
-Results [4]: [c_last_name#13, c_first_name#12, s_store_name#2, sum(netpaid#33)#38 AS paid#39]
+Functions [1]: [sum(netpaid#45)]
+Aggregate Attributes [1]: [sum(netpaid#45)#50]
+Results [4]: [c_last_name#13, c_first_name#12, s_store_name#2, sum(netpaid#45)#50 AS paid#51]
 
-(46) Filter [codegen id : 11]
-Input [4]: [c_last_name#13, c_first_name#12, s_store_name#2, paid#39]
-Condition : (isnotnull(paid#39) AND (cast(paid#39 as decimal(33,8)) > cast(Subquery scalar-subquery#40, [id=#9] as decimal(33,8))))
+(48) Filter [codegen id : 11]
+Input [4]: [c_last_name#13, c_first_name#12, s_store_name#2, paid#51]
+Condition : (isnotnull(paid#51) AND (cast(paid#51 as decimal(33,8)) > cast(Subquery scalar-subquery#52, [id=#9] as decimal(33,8))))
 
-(47) Exchange
-Input [4]: [c_last_name#13, c_first_name#12, s_store_name#2, paid#39]
+(49) Exchange
+Input [4]: [c_last_name#13, c_first_name#12, s_store_name#2, paid#51]
 Arguments: rangepartitioning(c_last_name#13 ASC NULLS FIRST, c_first_name#12 ASC NULLS FIRST, s_store_name#2 ASC NULLS FIRST, 5), ENSURE_REQUIREMENTS, [plan_id=10]
 
-(48) Sort [codegen id : 12]
-Input [4]: [c_last_name#13, c_first_name#12, s_store_name#2, paid#39]
+(50) Sort [codegen id : 12]
+Input [4]: [c_last_name#13, c_first_name#12, s_store_name#2, paid#51]
 Arguments: [c_last_name#13 ASC NULLS FIRST, c_first_name#12 ASC NULLS FIRST, s_store_name#2 ASC NULLS FIRST], true, 0
 
 ===== Subqueries =====
 
-Subquery:1 Hosting operator id = 46 Hosting Expression = Subquery scalar-subquery#40, [id=#9]
-* HashAggregate (76)
-+- Exchange (75)
-   +- * HashAggregate (74)
-      +- * HashAggregate (73)
-         +- Exchange (72)
-            +- * HashAggregate (71)
-               +- * Project (70)
-                  +- * SortMergeJoin Inner (69)
-                     :- * Sort (66)
-                     :  +- Exchange (65)
-                     :     +- * Project (64)
-                     :        +- * SortMergeJoin Inner (63)
-                     :           :- * Sort (57)
-                     :           :  +- Exchange (56)
-                     :           :     +- * Project (55)
-                     :           :        +- * BroadcastHashJoin Inner BuildLeft (54)
-                     :           :           :- ReusedExchange (49)
-                     :           :           +- * Project (53)
-                     :           :              +- * Filter (52)
-                     :           :                 +- * ColumnarToRow (51)
-                     :           :                    +- Scan parquet spark_catalog.default.store_sales (50)
-                     :           +- * Sort (62)
-                     :              +- Exchange (61)
-                     :                 +- * Filter (60)
-                     :                    +- * ColumnarToRow (59)
-                     :                       +- Scan parquet spark_catalog.default.item (58)
-                     +- * Sort (68)
-                        +- ReusedExchange (67)
+Subquery:1 Hosting operator id = 48 Hosting Expression = Subquery scalar-subquery#52, [id=#9]
+* HashAggregate (79)
++- Exchange (78)
+   +- * HashAggregate (77)
+      +- * HashAggregate (76)
+         +- Exchange (75)
+            +- * HashAggregate (74)
+               +- * Project (73)
+                  +- * SortMergeJoin Inner (72)
+                     :- * Sort (69)
+                     :  +- Exchange (68)
+                     :     +- * HashAggregate (67)
+                     :        +- * Project (66)
+                     :           +- * SortMergeJoin Inner (65)
+                     :              :- * Sort (59)
+                     :              :  +- Exchange (58)
+                     :              :     +- * Project (57)
+                     :              :        +- * BroadcastHashJoin Inner BuildLeft (56)
+                     :              :           :- ReusedExchange (51)
+                     :              :           +- * Project (55)
+                     :              :              +- * Filter (54)
+                     :              :                 +- * ColumnarToRow (53)
+                     :              :                    +- Scan parquet spark_catalog.default.store_sales (52)
+                     :              +- * Sort (64)
+                     :                 +- Exchange (63)
+                     :                    +- * Filter (62)
+                     :                       +- * ColumnarToRow (61)
+                     :                          +- Scan parquet spark_catalog.default.item (60)
+                     +- * Sort (71)
+                        +- ReusedExchange (70)
 
 
-(49) ReusedExchange [Reuses operator id: 17]
-Output [7]: [s_store_sk#41, s_store_name#42, s_state#43, ca_state#44, c_customer_sk#45, c_first_name#46, c_last_name#47]
+(51) ReusedExchange [Reuses operator id: 17]
+Output [7]: [s_store_sk#53, s_store_name#54, s_state#55, ca_state#56, c_customer_sk#57, c_first_name#58, c_last_name#59]
 
-(50) Scan parquet spark_catalog.default.store_sales
-Output [6]: [ss_item_sk#48, ss_customer_sk#49, ss_store_sk#50, ss_ticket_number#51, ss_net_paid#52, ss_sold_date_sk#53]
+(52) Scan parquet spark_catalog.default.store_sales
+Output [6]: [ss_item_sk#60, ss_customer_sk#61, ss_store_sk#62, ss_ticket_number#63, ss_net_paid#64, ss_sold_date_sk#65]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/store_sales]
 PushedFilters: [IsNotNull(ss_ticket_number), IsNotNull(ss_item_sk), IsNotNull(ss_store_sk), IsNotNull(ss_customer_sk)]
 ReadSchema: struct<ss_item_sk:bigint,ss_customer_sk:bigint,ss_store_sk:bigint,ss_ticket_number:bigint,ss_net_paid:decimal(7,2)>
 
-(51) ColumnarToRow
-Input [6]: [ss_item_sk#48, ss_customer_sk#49, ss_store_sk#50, ss_ticket_number#51, ss_net_paid#52, ss_sold_date_sk#53]
+(53) ColumnarToRow
+Input [6]: [ss_item_sk#60, ss_customer_sk#61, ss_store_sk#62, ss_ticket_number#63, ss_net_paid#64, ss_sold_date_sk#65]
 
-(52) Filter
-Input [6]: [ss_item_sk#48, ss_customer_sk#49, ss_store_sk#50, ss_ticket_number#51, ss_net_paid#52, ss_sold_date_sk#53]
-Condition : (((isnotnull(ss_ticket_number#51) AND isnotnull(ss_item_sk#48)) AND isnotnull(ss_store_sk#50)) AND isnotnull(ss_customer_sk#49))
+(54) Filter
+Input [6]: [ss_item_sk#60, ss_customer_sk#61, ss_store_sk#62, ss_ticket_number#63, ss_net_paid#64, ss_sold_date_sk#65]
+Condition : (((isnotnull(ss_ticket_number#63) AND isnotnull(ss_item_sk#60)) AND isnotnull(ss_store_sk#62)) AND isnotnull(ss_customer_sk#61))
 
-(53) Project
-Output [5]: [ss_item_sk#48, ss_customer_sk#49, ss_store_sk#50, ss_ticket_number#51, ss_net_paid#52]
-Input [6]: [ss_item_sk#48, ss_customer_sk#49, ss_store_sk#50, ss_ticket_number#51, ss_net_paid#52, ss_sold_date_sk#53]
+(55) Project
+Output [5]: [ss_item_sk#60, ss_customer_sk#61, ss_store_sk#62, ss_ticket_number#63, ss_net_paid#64]
+Input [6]: [ss_item_sk#60, ss_customer_sk#61, ss_store_sk#62, ss_ticket_number#63, ss_net_paid#64, ss_sold_date_sk#65]
 
-(54) BroadcastHashJoin [codegen id : 4]
-Left keys [2]: [s_store_sk#41, c_customer_sk#45]
-Right keys [2]: [ss_store_sk#50, ss_customer_sk#49]
+(56) BroadcastHashJoin [codegen id : 4]
+Left keys [2]: [s_store_sk#53, c_customer_sk#57]
+Right keys [2]: [ss_store_sk#62, ss_customer_sk#61]
 Join type: Inner
 Join condition: None
 
-(55) Project [codegen id : 4]
-Output [8]: [s_store_name#42, s_state#43, ca_state#44, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_ticket_number#51, ss_net_paid#52]
-Input [12]: [s_store_sk#41, s_store_name#42, s_state#43, ca_state#44, c_customer_sk#45, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_customer_sk#49, ss_store_sk#50, ss_ticket_number#51, ss_net_paid#52]
+(57) Project [codegen id : 4]
+Output [8]: [s_store_name#54, s_state#55, ca_state#56, c_first_name#58, c_last_name#59, ss_item_sk#60, ss_ticket_number#63, ss_net_paid#64]
+Input [12]: [s_store_sk#53, s_store_name#54, s_state#55, ca_state#56, c_customer_sk#57, c_first_name#58, c_last_name#59, ss_item_sk#60, ss_customer_sk#61, ss_store_sk#62, ss_ticket_number#63, ss_net_paid#64]
 
-(56) Exchange
-Input [8]: [s_store_name#42, s_state#43, ca_state#44, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_ticket_number#51, ss_net_paid#52]
-Arguments: hashpartitioning(ss_item_sk#48, 5), ENSURE_REQUIREMENTS, [plan_id=11]
+(58) Exchange
+Input [8]: [s_store_name#54, s_state#55, ca_state#56, c_first_name#58, c_last_name#59, ss_item_sk#60, ss_ticket_number#63, ss_net_paid#64]
+Arguments: hashpartitioning(ss_item_sk#60, 5), ENSURE_REQUIREMENTS, [plan_id=11]
 
-(57) Sort [codegen id : 5]
-Input [8]: [s_store_name#42, s_state#43, ca_state#44, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_ticket_number#51, ss_net_paid#52]
-Arguments: [ss_item_sk#48 ASC NULLS FIRST], false, 0
+(59) Sort [codegen id : 5]
+Input [8]: [s_store_name#54, s_state#55, ca_state#56, c_first_name#58, c_last_name#59, ss_item_sk#60, ss_ticket_number#63, ss_net_paid#64]
+Arguments: [ss_item_sk#60 ASC NULLS FIRST], false, 0
 
-(58) Scan parquet spark_catalog.default.item
-Output [6]: [i_item_sk#54, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
+(60) Scan parquet spark_catalog.default.item
+Output [6]: [i_item_sk#66, i_current_price#67, i_size#68, i_color#69, i_units#70, i_manager_id#71]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/item]
 PushedFilters: [IsNotNull(i_item_sk)]
 ReadSchema: struct<i_item_sk:bigint,i_current_price:decimal(7,2),i_size:string,i_color:string,i_units:string,i_manager_id:int>
 
-(59) ColumnarToRow [codegen id : 6]
-Input [6]: [i_item_sk#54, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
+(61) ColumnarToRow [codegen id : 6]
+Input [6]: [i_item_sk#66, i_current_price#67, i_size#68, i_color#69, i_units#70, i_manager_id#71]
 
-(60) Filter [codegen id : 6]
-Input [6]: [i_item_sk#54, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
-Condition : isnotnull(i_item_sk#54)
+(62) Filter [codegen id : 6]
+Input [6]: [i_item_sk#66, i_current_price#67, i_size#68, i_color#69, i_units#70, i_manager_id#71]
+Condition : isnotnull(i_item_sk#66)
 
-(61) Exchange
-Input [6]: [i_item_sk#54, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
-Arguments: hashpartitioning(i_item_sk#54, 5), ENSURE_REQUIREMENTS, [plan_id=12]
+(63) Exchange
+Input [6]: [i_item_sk#66, i_current_price#67, i_size#68, i_color#69, i_units#70, i_manager_id#71]
+Arguments: hashpartitioning(i_item_sk#66, 5), ENSURE_REQUIREMENTS, [plan_id=12]
 
-(62) Sort [codegen id : 7]
-Input [6]: [i_item_sk#54, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
-Arguments: [i_item_sk#54 ASC NULLS FIRST], false, 0
+(64) Sort [codegen id : 7]
+Input [6]: [i_item_sk#66, i_current_price#67, i_size#68, i_color#69, i_units#70, i_manager_id#71]
+Arguments: [i_item_sk#66 ASC NULLS FIRST], false, 0
 
-(63) SortMergeJoin [codegen id : 8]
-Left keys [1]: [ss_item_sk#48]
-Right keys [1]: [i_item_sk#54]
+(65) SortMergeJoin [codegen id : 8]
+Left keys [1]: [ss_item_sk#60]
+Right keys [1]: [i_item_sk#66]
 Join type: Inner
 Join condition: None
 
-(64) Project [codegen id : 8]
-Output [13]: [s_store_name#42, s_state#43, ca_state#44, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_ticket_number#51, ss_net_paid#52, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
-Input [14]: [s_store_name#42, s_state#43, ca_state#44, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_ticket_number#51, ss_net_paid#52, i_item_sk#54, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
+(66) Project [codegen id : 8]
+Output [13]: [ss_item_sk#60, ss_ticket_number#63, ss_net_paid#64, s_store_name#54, s_state#55, i_current_price#67, i_size#68, i_color#69, i_units#70, i_manager_id#71, c_first_name#58, c_last_name#59, ca_state#56]
+Input [14]: [s_store_name#54, s_state#55, ca_state#56, c_first_name#58, c_last_name#59, ss_item_sk#60, ss_ticket_number#63, ss_net_paid#64, i_item_sk#66, i_current_price#67, i_size#68, i_color#69, i_units#70, i_manager_id#71]
 
-(65) Exchange
-Input [13]: [s_store_name#42, s_state#43, ca_state#44, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_ticket_number#51, ss_net_paid#52, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
-Arguments: hashpartitioning(ss_ticket_number#51, ss_item_sk#48, 5), ENSURE_REQUIREMENTS, [plan_id=13]
+(67) HashAggregate [codegen id : 8]
+Input [13]: [ss_item_sk#60, ss_ticket_number#63, ss_net_paid#64, s_store_name#54, s_state#55, i_current_price#67, i_size#68, i_color#69, i_units#70, i_manager_id#71, c_first_name#58, c_last_name#59, ca_state#56]
+Keys [12]: [ss_ticket_number#63, ss_item_sk#60, c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68]
+Functions [1]: [partial_sum(UnscaledValue(ss_net_paid#64))]
+Aggregate Attributes [3]: [sumLo#72, sumHi#73, isEmpty#74]
+Results [15]: [ss_ticket_number#63, ss_item_sk#60, c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#75, sumHi#76, isEmpty#77]
 
-(66) Sort [codegen id : 9]
-Input [13]: [s_store_name#42, s_state#43, ca_state#44, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_ticket_number#51, ss_net_paid#52, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59]
-Arguments: [ss_ticket_number#51 ASC NULLS FIRST, ss_item_sk#48 ASC NULLS FIRST], false, 0
+(68) Exchange
+Input [15]: [ss_ticket_number#63, ss_item_sk#60, c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#75, sumHi#76, isEmpty#77]
+Arguments: hashpartitioning(ss_ticket_number#63, ss_item_sk#60, 5), ENSURE_REQUIREMENTS, [plan_id=13]
 
-(67) ReusedExchange [Reuses operator id: 36]
-Output [2]: [sr_item_sk#60, sr_ticket_number#61]
+(69) Sort [codegen id : 9]
+Input [15]: [ss_ticket_number#63, ss_item_sk#60, c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#75, sumHi#76, isEmpty#77]
+Arguments: [ss_ticket_number#63 ASC NULLS FIRST, ss_item_sk#60 ASC NULLS FIRST], false, 0
 
-(68) Sort [codegen id : 11]
-Input [2]: [sr_item_sk#60, sr_ticket_number#61]
-Arguments: [sr_ticket_number#61 ASC NULLS FIRST, sr_item_sk#60 ASC NULLS FIRST], false, 0
+(70) ReusedExchange [Reuses operator id: 38]
+Output [3]: [sr_ticket_number#78, sr_item_sk#79, count#80]
 
-(69) SortMergeJoin [codegen id : 12]
-Left keys [2]: [ss_ticket_number#51, ss_item_sk#48]
-Right keys [2]: [sr_ticket_number#61, sr_item_sk#60]
+(71) Sort [codegen id : 11]
+Input [3]: [sr_ticket_number#78, sr_item_sk#79, count#80]
+Arguments: [sr_ticket_number#78 ASC NULLS FIRST, sr_item_sk#79 ASC NULLS FIRST], false, 0
+
+(72) SortMergeJoin [codegen id : 12]
+Left keys [2]: [ss_ticket_number#63, ss_item_sk#60]
+Right keys [2]: [sr_ticket_number#78, sr_item_sk#79]
 Join type: Inner
 Join condition: None
 
-(70) Project [codegen id : 12]
-Output [11]: [ss_net_paid#52, s_store_name#42, s_state#43, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59, c_first_name#46, c_last_name#47, ca_state#44]
-Input [15]: [s_store_name#42, s_state#43, ca_state#44, c_first_name#46, c_last_name#47, ss_item_sk#48, ss_ticket_number#51, ss_net_paid#52, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59, sr_item_sk#60, sr_ticket_number#61]
+(73) Project [codegen id : 12]
+Output [14]: [c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#75, sumHi#76, isEmpty#77, count#80]
+Input [18]: [ss_ticket_number#63, ss_item_sk#60, c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#75, sumHi#76, isEmpty#77, sr_ticket_number#78, sr_item_sk#79, count#80]
 
-(71) HashAggregate [codegen id : 12]
-Input [11]: [ss_net_paid#52, s_store_name#42, s_state#43, i_current_price#55, i_size#56, i_color#57, i_units#58, i_manager_id#59, c_first_name#46, c_last_name#47, ca_state#44]
-Keys [10]: [c_last_name#47, c_first_name#46, s_store_name#42, ca_state#44, s_state#43, i_color#57, i_current_price#55, i_manager_id#59, i_units#58, i_size#56]
-Functions [1]: [partial_sum(UnscaledValue(ss_net_paid#52))]
-Aggregate Attributes [1]: [sum#62]
-Results [11]: [c_last_name#47, c_first_name#46, s_store_name#42, ca_state#44, s_state#43, i_color#57, i_current_price#55, i_manager_id#59, i_units#58, i_size#56, sum#63]
-
-(72) Exchange
-Input [11]: [c_last_name#47, c_first_name#46, s_store_name#42, ca_state#44, s_state#43, i_color#57, i_current_price#55, i_manager_id#59, i_units#58, i_size#56, sum#63]
-Arguments: hashpartitioning(c_last_name#47, c_first_name#46, s_store_name#42, ca_state#44, s_state#43, i_color#57, i_current_price#55, i_manager_id#59, i_units#58, i_size#56, 5), ENSURE_REQUIREMENTS, [plan_id=14]
-
-(73) HashAggregate [codegen id : 13]
-Input [11]: [c_last_name#47, c_first_name#46, s_store_name#42, ca_state#44, s_state#43, i_color#57, i_current_price#55, i_manager_id#59, i_units#58, i_size#56, sum#63]
-Keys [10]: [c_last_name#47, c_first_name#46, s_store_name#42, ca_state#44, s_state#43, i_color#57, i_current_price#55, i_manager_id#59, i_units#58, i_size#56]
-Functions [1]: [sum(UnscaledValue(ss_net_paid#52))]
-Aggregate Attributes [1]: [sum(UnscaledValue(ss_net_paid#52))#32]
-Results [1]: [MakeDecimal(sum(UnscaledValue(ss_net_paid#52))#32,17,2) AS netpaid#64]
-
-(74) HashAggregate [codegen id : 13]
-Input [1]: [netpaid#64]
-Keys: []
-Functions [1]: [partial_avg(netpaid#64)]
-Aggregate Attributes [2]: [sum#65, count#66]
-Results [2]: [sum#67, count#68]
+(74) HashAggregate [codegen id : 12]
+Input [14]: [c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#75, sumHi#76, isEmpty#77, count#80]
+Keys [10]: [c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68]
+Functions [1]: [partial_merge_sum(sumLo#75, sumHi#76, isEmpty#77; mult=count#80)]
+Aggregate Attributes [3]: [sumLo#81, sumHi#82, isEmpty#83]
+Results [13]: [c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#84, sumHi#85, isEmpty#86]
 
 (75) Exchange
-Input [2]: [sum#67, count#68]
+Input [13]: [c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#84, sumHi#85, isEmpty#86]
+Arguments: hashpartitioning(c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, 5), ENSURE_REQUIREMENTS, [plan_id=14]
+
+(76) HashAggregate [codegen id : 13]
+Input [13]: [c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68, sumLo#84, sumHi#85, isEmpty#86]
+Keys [10]: [c_last_name#59, c_first_name#58, s_store_name#54, ca_state#56, s_state#55, i_color#69, i_current_price#67, i_manager_id#71, i_units#70, i_size#68]
+Functions [1]: [merge_sum(sumLo#75, sumHi#76, isEmpty#77; mult=count#80)]
+Aggregate Attributes [1]: [merge_sum(sumLo#75, sumHi#76, isEmpty#77, count#80)#44]
+Results [1]: [MakeDecimal(merge_sum(sumLo#75, sumHi#76, isEmpty#77, count#80)#44,17,2) AS netpaid#87]
+
+(77) HashAggregate [codegen id : 13]
+Input [1]: [netpaid#87]
+Keys: []
+Functions [1]: [partial_avg(netpaid#87)]
+Aggregate Attributes [2]: [sum#88, count#89]
+Results [2]: [sum#90, count#91]
+
+(78) Exchange
+Input [2]: [sum#90, count#91]
 Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=15]
 
-(76) HashAggregate [codegen id : 14]
-Input [2]: [sum#67, count#68]
+(79) HashAggregate [codegen id : 14]
+Input [2]: [sum#90, count#91]
 Keys: []
-Functions [1]: [avg(netpaid#64)]
-Aggregate Attributes [1]: [avg(netpaid#64)#69]
-Results [1]: [(0.05 * avg(netpaid#64)#69) AS (0.05 * avg(netpaid))#70]
+Functions [1]: [avg(netpaid#87)]
+Aggregate Attributes [1]: [avg(netpaid#87)#92]
+Results [1]: [(0.05 * avg(netpaid#87)#92) AS (0.05 * avg(netpaid))#93]
 
 

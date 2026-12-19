@@ -1,16 +1,16 @@
 == Physical Plan ==
-* HashAggregate (58)
-+- Exchange (57)
-   +- * HashAggregate (56)
-      +- * SortAggregate (55)
-         +- * SortAggregate (54)
-            +- * Project (53)
-               +- * BroadcastHashJoin Inner BuildRight (52)
-                  :- * Project (46)
-                  :  +- * BroadcastHashJoin Inner BuildRight (45)
-                  :     :- * Project (39)
-                  :     :  +- * BroadcastHashJoin Inner BuildRight (38)
-                  :     :     :- * SortMergeJoin LeftSemi (32)
+* HashAggregate (59)
++- Exchange (58)
+   +- * HashAggregate (57)
+      +- * SortAggregate (56)
+         +- * SortAggregate (55)
+            +- * Project (54)
+               +- * BroadcastHashJoin Inner BuildRight (53)
+                  :- * Project (47)
+                  :  +- * BroadcastHashJoin Inner BuildRight (46)
+                  :     :- * Project (40)
+                  :     :  +- * BroadcastHashJoin Inner BuildRight (39)
+                  :     :     :- * SortMergeJoin LeftSemi (33)
                   :     :     :  :- * SortMergeJoin LeftSemi (17)
                   :     :     :  :  :- * Sort (6)
                   :     :     :  :  :  +- Exchange (5)
@@ -28,35 +28,36 @@
                   :     :     :  :        :              +- Scan parquet spark_catalog.default.web_sales (7)
                   :     :     :  :        +- * Sort (14)
                   :     :     :  :           +- ReusedExchange (13)
-                  :     :     :  +- * Project (31)
-                  :     :     :     +- * SortMergeJoin Inner (30)
-                  :     :     :        :- * Sort (23)
-                  :     :     :        :  +- Exchange (22)
-                  :     :     :        :     +- * Project (21)
-                  :     :     :        :        +- * Filter (20)
-                  :     :     :        :           +- * ColumnarToRow (19)
-                  :     :     :        :              +- Scan parquet spark_catalog.default.web_returns (18)
-                  :     :     :        +- * Project (29)
-                  :     :     :           +- * SortMergeJoin Inner (28)
-                  :     :     :              :- * Sort (25)
-                  :     :     :              :  +- ReusedExchange (24)
-                  :     :     :              +- * Sort (27)
-                  :     :     :                 +- ReusedExchange (26)
-                  :     :     +- BroadcastExchange (37)
-                  :     :        +- * Project (36)
-                  :     :           +- * Filter (35)
-                  :     :              +- * ColumnarToRow (34)
-                  :     :                 +- Scan parquet spark_catalog.default.date_dim (33)
-                  :     +- BroadcastExchange (44)
-                  :        +- * Project (43)
-                  :           +- * Filter (42)
-                  :              +- * ColumnarToRow (41)
-                  :                 +- Scan parquet spark_catalog.default.customer_address (40)
-                  +- BroadcastExchange (51)
-                     +- * Project (50)
-                        +- * Filter (49)
-                           +- * ColumnarToRow (48)
-                              +- Scan parquet spark_catalog.default.web_site (47)
+                  :     :     :  +- * SortAggregate (32)
+                  :     :     :     +- * Project (31)
+                  :     :     :        +- * SortMergeJoin Inner (30)
+                  :     :     :           :- * Sort (23)
+                  :     :     :           :  +- Exchange (22)
+                  :     :     :           :     +- * Project (21)
+                  :     :     :           :        +- * Filter (20)
+                  :     :     :           :           +- * ColumnarToRow (19)
+                  :     :     :           :              +- Scan parquet spark_catalog.default.web_returns (18)
+                  :     :     :           +- * Project (29)
+                  :     :     :              +- * SortMergeJoin Inner (28)
+                  :     :     :                 :- * Sort (25)
+                  :     :     :                 :  +- ReusedExchange (24)
+                  :     :     :                 +- * Sort (27)
+                  :     :     :                    +- ReusedExchange (26)
+                  :     :     +- BroadcastExchange (38)
+                  :     :        +- * Project (37)
+                  :     :           +- * Filter (36)
+                  :     :              +- * ColumnarToRow (35)
+                  :     :                 +- Scan parquet spark_catalog.default.date_dim (34)
+                  :     +- BroadcastExchange (45)
+                  :        +- * Project (44)
+                  :           +- * Filter (43)
+                  :              +- * ColumnarToRow (42)
+                  :                 +- Scan parquet spark_catalog.default.customer_address (41)
+                  +- BroadcastExchange (52)
+                     +- * Project (51)
+                        +- * Filter (50)
+                           +- * ColumnarToRow (49)
+                              +- Scan parquet spark_catalog.default.web_site (48)
 
 
 (1) Scan parquet spark_catalog.default.web_sales
@@ -194,134 +195,141 @@ Join condition: None
 Output [1]: [wr_order_number#13]
 Input [2]: [wr_order_number#13, ws_order_number#16]
 
-(32) SortMergeJoin [codegen id : 20]
+(32) SortAggregate [codegen id : 16]
+Input [1]: [wr_order_number#13]
+Keys [1]: [wr_order_number#13]
+Functions: []
+Aggregate Attributes: []
+Results [1]: [wr_order_number#13]
+
+(33) SortMergeJoin [codegen id : 20]
 Left keys [1]: [ws_order_number#4]
 Right keys [1]: [wr_order_number#13]
 Join type: LeftSemi
 Join condition: None
 
-(33) Scan parquet spark_catalog.default.date_dim
+(34) Scan parquet spark_catalog.default.date_dim
 Output [2]: [d_date_sk#19, d_date#20]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/date_dim]
 PushedFilters: [IsNotNull(d_date), GreaterThanOrEqual(d_date,1999-02-01), LessThanOrEqual(d_date,1999-04-02), IsNotNull(d_date_sk)]
 ReadSchema: struct<d_date_sk:bigint,d_date:date>
 
-(34) ColumnarToRow [codegen id : 17]
+(35) ColumnarToRow [codegen id : 17]
 Input [2]: [d_date_sk#19, d_date#20]
 
-(35) Filter [codegen id : 17]
+(36) Filter [codegen id : 17]
 Input [2]: [d_date_sk#19, d_date#20]
 Condition : (((isnotnull(d_date#20) AND (d_date#20 >= 1999-02-01)) AND (d_date#20 <= 1999-04-02)) AND isnotnull(d_date_sk#19))
 
-(36) Project [codegen id : 17]
+(37) Project [codegen id : 17]
 Output [1]: [d_date_sk#19]
 Input [2]: [d_date_sk#19, d_date#20]
 
-(37) BroadcastExchange
+(38) BroadcastExchange
 Input [1]: [d_date_sk#19]
 Arguments: HashedRelationBroadcastMode(List(input[0, bigint, true]),false), [plan_id=4]
 
-(38) BroadcastHashJoin [codegen id : 20]
+(39) BroadcastHashJoin [codegen id : 20]
 Left keys [1]: [ws_ship_date_sk#1]
 Right keys [1]: [d_date_sk#19]
 Join type: Inner
 Join condition: None
 
-(39) Project [codegen id : 20]
+(40) Project [codegen id : 20]
 Output [5]: [ws_ship_addr_sk#2, ws_web_site_sk#3, ws_order_number#4, ws_ext_ship_cost#5, ws_net_profit#6]
 Input [7]: [ws_ship_date_sk#1, ws_ship_addr_sk#2, ws_web_site_sk#3, ws_order_number#4, ws_ext_ship_cost#5, ws_net_profit#6, d_date_sk#19]
 
-(40) Scan parquet spark_catalog.default.customer_address
+(41) Scan parquet spark_catalog.default.customer_address
 Output [2]: [ca_address_sk#21, ca_state#22]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/customer_address]
 PushedFilters: [IsNotNull(ca_state), EqualTo(ca_state,IL), IsNotNull(ca_address_sk)]
 ReadSchema: struct<ca_address_sk:bigint,ca_state:string>
 
-(41) ColumnarToRow [codegen id : 18]
+(42) ColumnarToRow [codegen id : 18]
 Input [2]: [ca_address_sk#21, ca_state#22]
 
-(42) Filter [codegen id : 18]
+(43) Filter [codegen id : 18]
 Input [2]: [ca_address_sk#21, ca_state#22]
 Condition : ((isnotnull(ca_state#22) AND (ca_state#22 = IL)) AND isnotnull(ca_address_sk#21))
 
-(43) Project [codegen id : 18]
+(44) Project [codegen id : 18]
 Output [1]: [ca_address_sk#21]
 Input [2]: [ca_address_sk#21, ca_state#22]
 
-(44) BroadcastExchange
+(45) BroadcastExchange
 Input [1]: [ca_address_sk#21]
 Arguments: HashedRelationBroadcastMode(List(input[0, bigint, true]),false), [plan_id=5]
 
-(45) BroadcastHashJoin [codegen id : 20]
+(46) BroadcastHashJoin [codegen id : 20]
 Left keys [1]: [ws_ship_addr_sk#2]
 Right keys [1]: [ca_address_sk#21]
 Join type: Inner
 Join condition: None
 
-(46) Project [codegen id : 20]
+(47) Project [codegen id : 20]
 Output [4]: [ws_web_site_sk#3, ws_order_number#4, ws_ext_ship_cost#5, ws_net_profit#6]
 Input [6]: [ws_ship_addr_sk#2, ws_web_site_sk#3, ws_order_number#4, ws_ext_ship_cost#5, ws_net_profit#6, ca_address_sk#21]
 
-(47) Scan parquet spark_catalog.default.web_site
+(48) Scan parquet spark_catalog.default.web_site
 Output [2]: [web_site_sk#23, web_company_name#24]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/web_site]
 PushedFilters: [IsNotNull(web_company_name), EqualTo(web_company_name,pri                                               ), IsNotNull(web_site_sk)]
 ReadSchema: struct<web_site_sk:bigint,web_company_name:string>
 
-(48) ColumnarToRow [codegen id : 19]
+(49) ColumnarToRow [codegen id : 19]
 Input [2]: [web_site_sk#23, web_company_name#24]
 
-(49) Filter [codegen id : 19]
+(50) Filter [codegen id : 19]
 Input [2]: [web_site_sk#23, web_company_name#24]
 Condition : ((isnotnull(web_company_name#24) AND (web_company_name#24 = pri                                               )) AND isnotnull(web_site_sk#23))
 
-(50) Project [codegen id : 19]
+(51) Project [codegen id : 19]
 Output [1]: [web_site_sk#23]
 Input [2]: [web_site_sk#23, web_company_name#24]
 
-(51) BroadcastExchange
+(52) BroadcastExchange
 Input [1]: [web_site_sk#23]
 Arguments: HashedRelationBroadcastMode(List(input[0, bigint, true]),false), [plan_id=6]
 
-(52) BroadcastHashJoin [codegen id : 20]
+(53) BroadcastHashJoin [codegen id : 20]
 Left keys [1]: [ws_web_site_sk#3]
 Right keys [1]: [web_site_sk#23]
 Join type: Inner
 Join condition: None
 
-(53) Project [codegen id : 20]
+(54) Project [codegen id : 20]
 Output [3]: [ws_order_number#4, ws_ext_ship_cost#5, ws_net_profit#6]
 Input [5]: [ws_web_site_sk#3, ws_order_number#4, ws_ext_ship_cost#5, ws_net_profit#6, web_site_sk#23]
 
-(54) SortAggregate [codegen id : 20]
+(55) SortAggregate [codegen id : 20]
 Input [3]: [ws_order_number#4, ws_ext_ship_cost#5, ws_net_profit#6]
 Keys [1]: [ws_order_number#4]
 Functions [2]: [partial_sum(UnscaledValue(ws_ext_ship_cost#5)), partial_sum(UnscaledValue(ws_net_profit#6))]
 Aggregate Attributes [2]: [sum(UnscaledValue(ws_ext_ship_cost#5))#25, sum(UnscaledValue(ws_net_profit#6))#26]
 Results [3]: [ws_order_number#4, sum#27, sum#28]
 
-(55) SortAggregate [codegen id : 20]
+(56) SortAggregate [codegen id : 20]
 Input [3]: [ws_order_number#4, sum#27, sum#28]
 Keys [1]: [ws_order_number#4]
 Functions [2]: [merge_sum(UnscaledValue(ws_ext_ship_cost#5)), merge_sum(UnscaledValue(ws_net_profit#6))]
 Aggregate Attributes [2]: [sum(UnscaledValue(ws_ext_ship_cost#5))#25, sum(UnscaledValue(ws_net_profit#6))#26]
 Results [3]: [ws_order_number#4, sum#27, sum#28]
 
-(56) HashAggregate [codegen id : 20]
+(57) HashAggregate [codegen id : 20]
 Input [3]: [ws_order_number#4, sum#27, sum#28]
 Keys: []
 Functions [3]: [merge_sum(UnscaledValue(ws_ext_ship_cost#5)), merge_sum(UnscaledValue(ws_net_profit#6)), partial_count(distinct ws_order_number#4)]
 Aggregate Attributes [3]: [sum(UnscaledValue(ws_ext_ship_cost#5))#25, sum(UnscaledValue(ws_net_profit#6))#26, count(ws_order_number#4)#29]
 Results [3]: [sum#27, sum#28, count#30]
 
-(57) Exchange
+(58) Exchange
 Input [3]: [sum#27, sum#28, count#30]
 Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=7]
 
-(58) HashAggregate [codegen id : 21]
+(59) HashAggregate [codegen id : 21]
 Input [3]: [sum#27, sum#28, count#30]
 Keys: []
 Functions [3]: [sum(UnscaledValue(ws_ext_ship_cost#5)), sum(UnscaledValue(ws_net_profit#6)), count(distinct ws_order_number#4)]

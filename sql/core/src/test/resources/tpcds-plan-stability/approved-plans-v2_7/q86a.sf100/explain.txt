@@ -1,41 +1,43 @@
 == Physical Plan ==
-TakeOrderedAndProject (37)
-+- * Project (36)
-   +- Window (35)
-      +- * Sort (34)
-         +- Exchange (33)
-            +- * HashAggregate (32)
-               +- Exchange (31)
-                  +- * HashAggregate (30)
-                     +- Union (29)
-                        :- * HashAggregate (18)
-                        :  +- Exchange (17)
-                        :     +- * HashAggregate (16)
-                        :        +- * Project (15)
-                        :           +- * SortMergeJoin Inner (14)
-                        :              :- * Sort (8)
-                        :              :  +- Exchange (7)
-                        :              :     +- * Project (6)
-                        :              :        +- * BroadcastHashJoin Inner BuildRight (5)
-                        :              :           :- * Filter (3)
-                        :              :           :  +- * ColumnarToRow (2)
-                        :              :           :     +- Scan parquet spark_catalog.default.web_sales (1)
-                        :              :           +- ReusedExchange (4)
-                        :              +- * Sort (13)
-                        :                 +- Exchange (12)
-                        :                    +- * Filter (11)
-                        :                       +- * ColumnarToRow (10)
-                        :                          +- Scan parquet spark_catalog.default.item (9)
-                        :- * HashAggregate (23)
-                        :  +- Exchange (22)
-                        :     +- * HashAggregate (21)
-                        :        +- * HashAggregate (20)
-                        :           +- ReusedExchange (19)
-                        +- * HashAggregate (28)
-                           +- Exchange (27)
-                              +- * HashAggregate (26)
-                                 +- * HashAggregate (25)
-                                    +- ReusedExchange (24)
+TakeOrderedAndProject (39)
++- * Project (38)
+   +- Window (37)
+      +- * Sort (36)
+         +- Exchange (35)
+            +- * HashAggregate (34)
+               +- Exchange (33)
+                  +- * HashAggregate (32)
+                     +- Union (31)
+                        :- * HashAggregate (20)
+                        :  +- Exchange (19)
+                        :     +- * HashAggregate (18)
+                        :        +- * Project (17)
+                        :           +- * SortMergeJoin Inner (16)
+                        :              :- * Sort (9)
+                        :              :  +- Exchange (8)
+                        :              :     +- * HashAggregate (7)
+                        :              :        +- * Project (6)
+                        :              :           +- * BroadcastHashJoin Inner BuildRight (5)
+                        :              :              :- * Filter (3)
+                        :              :              :  +- * ColumnarToRow (2)
+                        :              :              :     +- Scan parquet spark_catalog.default.web_sales (1)
+                        :              :              +- ReusedExchange (4)
+                        :              +- * Sort (15)
+                        :                 +- Exchange (14)
+                        :                    +- * HashAggregate (13)
+                        :                       +- * Filter (12)
+                        :                          +- * ColumnarToRow (11)
+                        :                             +- Scan parquet spark_catalog.default.item (10)
+                        :- * HashAggregate (25)
+                        :  +- Exchange (24)
+                        :     +- * HashAggregate (23)
+                        :        +- * HashAggregate (22)
+                        :           +- ReusedExchange (21)
+                        +- * HashAggregate (30)
+                           +- Exchange (29)
+                              +- * HashAggregate (28)
+                                 +- * HashAggregate (27)
+                                    +- ReusedExchange (26)
 
 
 (1) Scan parquet spark_catalog.default.web_sales
@@ -53,7 +55,7 @@ Input [3]: [ws_item_sk#1, ws_net_paid#2, ws_sold_date_sk#3]
 Input [3]: [ws_item_sk#1, ws_net_paid#2, ws_sold_date_sk#3]
 Condition : isnotnull(ws_item_sk#1)
 
-(4) ReusedExchange [Reuses operator id: 42]
+(4) ReusedExchange [Reuses operator id: 44]
 Output [1]: [d_date_sk#5]
 
 (5) BroadcastHashJoin [codegen id : 2]
@@ -66,189 +68,203 @@ Join condition: None
 Output [2]: [ws_item_sk#1, ws_net_paid#2]
 Input [4]: [ws_item_sk#1, ws_net_paid#2, ws_sold_date_sk#3, d_date_sk#5]
 
-(7) Exchange
+(7) HashAggregate [codegen id : 2]
 Input [2]: [ws_item_sk#1, ws_net_paid#2]
+Keys [1]: [ws_item_sk#1]
+Functions [1]: [partial_sum(UnscaledValue(ws_net_paid#2))]
+Aggregate Attributes [3]: [sumLo#6, sumHi#7, isEmpty#8]
+Results [4]: [ws_item_sk#1, sumLo#9, sumHi#10, isEmpty#11]
+
+(8) Exchange
+Input [4]: [ws_item_sk#1, sumLo#9, sumHi#10, isEmpty#11]
 Arguments: hashpartitioning(ws_item_sk#1, 5), ENSURE_REQUIREMENTS, [plan_id=1]
 
-(8) Sort [codegen id : 3]
-Input [2]: [ws_item_sk#1, ws_net_paid#2]
+(9) Sort [codegen id : 3]
+Input [4]: [ws_item_sk#1, sumLo#9, sumHi#10, isEmpty#11]
 Arguments: [ws_item_sk#1 ASC NULLS FIRST], false, 0
 
-(9) Scan parquet spark_catalog.default.item
-Output [3]: [i_item_sk#6, i_class#7, i_category#8]
+(10) Scan parquet spark_catalog.default.item
+Output [3]: [i_item_sk#12, i_class#13, i_category#14]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/item]
 PushedFilters: [IsNotNull(i_item_sk)]
 ReadSchema: struct<i_item_sk:bigint,i_class:string,i_category:string>
 
-(10) ColumnarToRow [codegen id : 4]
-Input [3]: [i_item_sk#6, i_class#7, i_category#8]
+(11) ColumnarToRow [codegen id : 4]
+Input [3]: [i_item_sk#12, i_class#13, i_category#14]
 
-(11) Filter [codegen id : 4]
-Input [3]: [i_item_sk#6, i_class#7, i_category#8]
-Condition : isnotnull(i_item_sk#6)
+(12) Filter [codegen id : 4]
+Input [3]: [i_item_sk#12, i_class#13, i_category#14]
+Condition : isnotnull(i_item_sk#12)
 
-(12) Exchange
-Input [3]: [i_item_sk#6, i_class#7, i_category#8]
-Arguments: hashpartitioning(i_item_sk#6, 5), ENSURE_REQUIREMENTS, [plan_id=2]
+(13) HashAggregate [codegen id : 4]
+Input [3]: [i_item_sk#12, i_class#13, i_category#14]
+Keys [3]: [i_item_sk#12, i_category#14, i_class#13]
+Functions [1]: [partial_count(1)]
+Aggregate Attributes [1]: [count#15]
+Results [4]: [i_item_sk#12, i_category#14, i_class#13, count#16]
 
-(13) Sort [codegen id : 5]
-Input [3]: [i_item_sk#6, i_class#7, i_category#8]
-Arguments: [i_item_sk#6 ASC NULLS FIRST], false, 0
+(14) Exchange
+Input [4]: [i_item_sk#12, i_category#14, i_class#13, count#16]
+Arguments: hashpartitioning(i_item_sk#12, 5), ENSURE_REQUIREMENTS, [plan_id=2]
 
-(14) SortMergeJoin [codegen id : 6]
+(15) Sort [codegen id : 5]
+Input [4]: [i_item_sk#12, i_category#14, i_class#13, count#16]
+Arguments: [i_item_sk#12 ASC NULLS FIRST], false, 0
+
+(16) SortMergeJoin [codegen id : 6]
 Left keys [1]: [ws_item_sk#1]
-Right keys [1]: [i_item_sk#6]
+Right keys [1]: [i_item_sk#12]
 Join type: Inner
 Join condition: None
 
-(15) Project [codegen id : 6]
-Output [3]: [ws_net_paid#2, i_class#7, i_category#8]
-Input [5]: [ws_item_sk#1, ws_net_paid#2, i_item_sk#6, i_class#7, i_category#8]
+(17) Project [codegen id : 6]
+Output [6]: [sumLo#9, sumHi#10, isEmpty#11, i_category#14, i_class#13, count#16]
+Input [8]: [ws_item_sk#1, sumLo#9, sumHi#10, isEmpty#11, i_item_sk#12, i_category#14, i_class#13, count#16]
 
-(16) HashAggregate [codegen id : 6]
-Input [3]: [ws_net_paid#2, i_class#7, i_category#8]
-Keys [2]: [i_category#8, i_class#7]
-Functions [1]: [partial_sum(UnscaledValue(ws_net_paid#2))]
-Aggregate Attributes [1]: [sum#9]
-Results [3]: [i_category#8, i_class#7, sum#10]
+(18) HashAggregate [codegen id : 6]
+Input [6]: [sumLo#9, sumHi#10, isEmpty#11, i_category#14, i_class#13, count#16]
+Keys [2]: [i_category#14, i_class#13]
+Functions [1]: [partial_merge_sum(sumLo#9, sumHi#10, isEmpty#11; mult=count#16)]
+Aggregate Attributes [3]: [sumLo#17, sumHi#18, isEmpty#19]
+Results [5]: [i_category#14, i_class#13, sumLo#20, sumHi#21, isEmpty#22]
 
-(17) Exchange
-Input [3]: [i_category#8, i_class#7, sum#10]
-Arguments: hashpartitioning(i_category#8, i_class#7, 5), ENSURE_REQUIREMENTS, [plan_id=3]
+(19) Exchange
+Input [5]: [i_category#14, i_class#13, sumLo#20, sumHi#21, isEmpty#22]
+Arguments: hashpartitioning(i_category#14, i_class#13, 5), ENSURE_REQUIREMENTS, [plan_id=3]
 
-(18) HashAggregate [codegen id : 7]
-Input [3]: [i_category#8, i_class#7, sum#10]
-Keys [2]: [i_category#8, i_class#7]
-Functions [1]: [sum(UnscaledValue(ws_net_paid#2))]
-Aggregate Attributes [1]: [sum(UnscaledValue(ws_net_paid#2))#11]
-Results [6]: [cast(MakeDecimal(sum(UnscaledValue(ws_net_paid#2))#11,17,2) as decimal(27,2)) AS total_sum#12, i_category#8, i_class#7, 0 AS g_category#13, 0 AS g_class#14, 0 AS lochierarchy#15]
+(20) HashAggregate [codegen id : 7]
+Input [5]: [i_category#14, i_class#13, sumLo#20, sumHi#21, isEmpty#22]
+Keys [2]: [i_category#14, i_class#13]
+Functions [1]: [merge_sum(sumLo#9, sumHi#10, isEmpty#11; mult=count#16)]
+Aggregate Attributes [1]: [merge_sum(sumLo#9, sumHi#10, isEmpty#11, count#16)#23]
+Results [6]: [cast(MakeDecimal(merge_sum(sumLo#9, sumHi#10, isEmpty#11, count#16)#23,17,2) as decimal(27,2)) AS total_sum#24, i_category#14, i_class#13, 0 AS g_category#25, 0 AS g_class#26, 0 AS lochierarchy#27]
 
-(19) ReusedExchange [Reuses operator id: 17]
-Output [3]: [i_category#16, i_class#17, sum#18]
+(21) ReusedExchange [Reuses operator id: 19]
+Output [5]: [i_category#28, i_class#29, sumLo#30, sumHi#31, isEmpty#32]
 
-(20) HashAggregate [codegen id : 14]
-Input [3]: [i_category#16, i_class#17, sum#18]
-Keys [2]: [i_category#16, i_class#17]
-Functions [1]: [sum(UnscaledValue(ws_net_paid#19))]
-Aggregate Attributes [1]: [sum(UnscaledValue(ws_net_paid#19))#11]
-Results [2]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#19))#11,17,2) AS total_sum#20, i_category#16]
+(22) HashAggregate [codegen id : 14]
+Input [5]: [i_category#28, i_class#29, sumLo#30, sumHi#31, isEmpty#32]
+Keys [2]: [i_category#28, i_class#29]
+Functions [1]: [merge_sum(sumLo#33, sumHi#34, isEmpty#35; mult=count#36)]
+Aggregate Attributes [1]: [merge_sum(sumLo#33, sumHi#34, isEmpty#35, count#36)#23]
+Results [2]: [MakeDecimal(merge_sum(sumLo#33, sumHi#34, isEmpty#35, count#36)#23,17,2) AS total_sum#37, i_category#28]
 
-(21) HashAggregate [codegen id : 14]
-Input [2]: [total_sum#20, i_category#16]
-Keys [1]: [i_category#16]
-Functions [1]: [partial_sum(total_sum#20)]
-Aggregate Attributes [2]: [sum#21, isEmpty#22]
-Results [3]: [i_category#16, sum#23, isEmpty#24]
+(23) HashAggregate [codegen id : 14]
+Input [2]: [total_sum#37, i_category#28]
+Keys [1]: [i_category#28]
+Functions [1]: [partial_sum(total_sum#37)]
+Aggregate Attributes [2]: [sum#38, isEmpty#39]
+Results [3]: [i_category#28, sum#40, isEmpty#41]
 
-(22) Exchange
-Input [3]: [i_category#16, sum#23, isEmpty#24]
-Arguments: hashpartitioning(i_category#16, 5), ENSURE_REQUIREMENTS, [plan_id=4]
+(24) Exchange
+Input [3]: [i_category#28, sum#40, isEmpty#41]
+Arguments: hashpartitioning(i_category#28, 5), ENSURE_REQUIREMENTS, [plan_id=4]
 
-(23) HashAggregate [codegen id : 15]
-Input [3]: [i_category#16, sum#23, isEmpty#24]
-Keys [1]: [i_category#16]
-Functions [1]: [sum(total_sum#20)]
-Aggregate Attributes [1]: [sum(total_sum#20)#25]
-Results [6]: [sum(total_sum#20)#25 AS total_sum#26, i_category#16, null AS i_class#27, 0 AS g_category#28, 1 AS g_class#29, 1 AS lochierarchy#30]
+(25) HashAggregate [codegen id : 15]
+Input [3]: [i_category#28, sum#40, isEmpty#41]
+Keys [1]: [i_category#28]
+Functions [1]: [sum(total_sum#37)]
+Aggregate Attributes [1]: [sum(total_sum#37)#42]
+Results [6]: [sum(total_sum#37)#42 AS total_sum#43, i_category#28, null AS i_class#44, 0 AS g_category#45, 1 AS g_class#46, 1 AS lochierarchy#47]
 
-(24) ReusedExchange [Reuses operator id: 17]
-Output [3]: [i_category#31, i_class#32, sum#33]
+(26) ReusedExchange [Reuses operator id: 19]
+Output [5]: [i_category#48, i_class#49, sumLo#50, sumHi#51, isEmpty#52]
 
-(25) HashAggregate [codegen id : 22]
-Input [3]: [i_category#31, i_class#32, sum#33]
-Keys [2]: [i_category#31, i_class#32]
-Functions [1]: [sum(UnscaledValue(ws_net_paid#34))]
-Aggregate Attributes [1]: [sum(UnscaledValue(ws_net_paid#34))#11]
-Results [1]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#34))#11,17,2) AS total_sum#35]
+(27) HashAggregate [codegen id : 22]
+Input [5]: [i_category#48, i_class#49, sumLo#50, sumHi#51, isEmpty#52]
+Keys [2]: [i_category#48, i_class#49]
+Functions [1]: [merge_sum(sumLo#53, sumHi#54, isEmpty#55; mult=count#56)]
+Aggregate Attributes [1]: [merge_sum(sumLo#53, sumHi#54, isEmpty#55, count#56)#23]
+Results [1]: [MakeDecimal(merge_sum(sumLo#53, sumHi#54, isEmpty#55, count#56)#23,17,2) AS total_sum#57]
 
-(26) HashAggregate [codegen id : 22]
-Input [1]: [total_sum#35]
+(28) HashAggregate [codegen id : 22]
+Input [1]: [total_sum#57]
 Keys: []
-Functions [1]: [partial_sum(total_sum#35)]
-Aggregate Attributes [2]: [sum#36, isEmpty#37]
-Results [2]: [sum#38, isEmpty#39]
+Functions [1]: [partial_sum(total_sum#57)]
+Aggregate Attributes [2]: [sum#58, isEmpty#59]
+Results [2]: [sum#60, isEmpty#61]
 
-(27) Exchange
-Input [2]: [sum#38, isEmpty#39]
+(29) Exchange
+Input [2]: [sum#60, isEmpty#61]
 Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=5]
 
-(28) HashAggregate [codegen id : 23]
-Input [2]: [sum#38, isEmpty#39]
+(30) HashAggregate [codegen id : 23]
+Input [2]: [sum#60, isEmpty#61]
 Keys: []
-Functions [1]: [sum(total_sum#35)]
-Aggregate Attributes [1]: [sum(total_sum#35)#40]
-Results [6]: [sum(total_sum#35)#40 AS total_sum#41, null AS i_category#42, null AS i_class#43, 1 AS g_category#44, 1 AS g_class#45, 2 AS lochierarchy#46]
+Functions [1]: [sum(total_sum#57)]
+Aggregate Attributes [1]: [sum(total_sum#57)#62]
+Results [6]: [sum(total_sum#57)#62 AS total_sum#63, null AS i_category#64, null AS i_class#65, 1 AS g_category#66, 1 AS g_class#67, 2 AS lochierarchy#68]
 
-(29) Union
+(31) Union
 
-(30) HashAggregate [codegen id : 24]
-Input [6]: [total_sum#12, i_category#8, i_class#7, g_category#13, g_class#14, lochierarchy#15]
-Keys [6]: [total_sum#12, i_category#8, i_class#7, g_category#13, g_class#14, lochierarchy#15]
+(32) HashAggregate [codegen id : 24]
+Input [6]: [total_sum#24, i_category#14, i_class#13, g_category#25, g_class#26, lochierarchy#27]
+Keys [6]: [total_sum#24, i_category#14, i_class#13, g_category#25, g_class#26, lochierarchy#27]
 Functions: []
 Aggregate Attributes: []
-Results [6]: [total_sum#12, i_category#8, i_class#7, g_category#13, g_class#14, lochierarchy#15]
-
-(31) Exchange
-Input [6]: [total_sum#12, i_category#8, i_class#7, g_category#13, g_class#14, lochierarchy#15]
-Arguments: hashpartitioning(total_sum#12, i_category#8, i_class#7, g_category#13, g_class#14, lochierarchy#15, 5), ENSURE_REQUIREMENTS, [plan_id=6]
-
-(32) HashAggregate [codegen id : 25]
-Input [6]: [total_sum#12, i_category#8, i_class#7, g_category#13, g_class#14, lochierarchy#15]
-Keys [6]: [total_sum#12, i_category#8, i_class#7, g_category#13, g_class#14, lochierarchy#15]
-Functions: []
-Aggregate Attributes: []
-Results [5]: [total_sum#12, i_category#8, i_class#7, lochierarchy#15, CASE WHEN (g_class#14 = 0) THEN i_category#8 END AS _w0#47]
+Results [6]: [total_sum#24, i_category#14, i_class#13, g_category#25, g_class#26, lochierarchy#27]
 
 (33) Exchange
-Input [5]: [total_sum#12, i_category#8, i_class#7, lochierarchy#15, _w0#47]
-Arguments: hashpartitioning(lochierarchy#15, _w0#47, 5), ENSURE_REQUIREMENTS, [plan_id=7]
+Input [6]: [total_sum#24, i_category#14, i_class#13, g_category#25, g_class#26, lochierarchy#27]
+Arguments: hashpartitioning(total_sum#24, i_category#14, i_class#13, g_category#25, g_class#26, lochierarchy#27, 5), ENSURE_REQUIREMENTS, [plan_id=6]
 
-(34) Sort [codegen id : 26]
-Input [5]: [total_sum#12, i_category#8, i_class#7, lochierarchy#15, _w0#47]
-Arguments: [lochierarchy#15 ASC NULLS FIRST, _w0#47 ASC NULLS FIRST, total_sum#12 DESC NULLS LAST], false, 0
+(34) HashAggregate [codegen id : 25]
+Input [6]: [total_sum#24, i_category#14, i_class#13, g_category#25, g_class#26, lochierarchy#27]
+Keys [6]: [total_sum#24, i_category#14, i_class#13, g_category#25, g_class#26, lochierarchy#27]
+Functions: []
+Aggregate Attributes: []
+Results [5]: [total_sum#24, i_category#14, i_class#13, lochierarchy#27, CASE WHEN (g_class#26 = 0) THEN i_category#14 END AS _w0#69]
 
-(35) Window
-Input [5]: [total_sum#12, i_category#8, i_class#7, lochierarchy#15, _w0#47]
-Arguments: [rank(total_sum#12) windowspecdefinition(lochierarchy#15, _w0#47, total_sum#12 DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rank_within_parent#48], [lochierarchy#15, _w0#47], [total_sum#12 DESC NULLS LAST]
+(35) Exchange
+Input [5]: [total_sum#24, i_category#14, i_class#13, lochierarchy#27, _w0#69]
+Arguments: hashpartitioning(lochierarchy#27, _w0#69, 5), ENSURE_REQUIREMENTS, [plan_id=7]
 
-(36) Project [codegen id : 27]
-Output [5]: [total_sum#12, i_category#8, i_class#7, lochierarchy#15, rank_within_parent#48]
-Input [6]: [total_sum#12, i_category#8, i_class#7, lochierarchy#15, _w0#47, rank_within_parent#48]
+(36) Sort [codegen id : 26]
+Input [5]: [total_sum#24, i_category#14, i_class#13, lochierarchy#27, _w0#69]
+Arguments: [lochierarchy#27 ASC NULLS FIRST, _w0#69 ASC NULLS FIRST, total_sum#24 DESC NULLS LAST], false, 0
 
-(37) TakeOrderedAndProject
-Input [5]: [total_sum#12, i_category#8, i_class#7, lochierarchy#15, rank_within_parent#48]
-Arguments: 100, [lochierarchy#15 DESC NULLS LAST, CASE WHEN (lochierarchy#15 = 0) THEN i_category#8 END ASC NULLS FIRST, rank_within_parent#48 ASC NULLS FIRST], [total_sum#12, i_category#8, i_class#7, lochierarchy#15, rank_within_parent#48]
+(37) Window
+Input [5]: [total_sum#24, i_category#14, i_class#13, lochierarchy#27, _w0#69]
+Arguments: [rank(total_sum#24) windowspecdefinition(lochierarchy#27, _w0#69, total_sum#24 DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rank_within_parent#70], [lochierarchy#27, _w0#69], [total_sum#24 DESC NULLS LAST]
+
+(38) Project [codegen id : 27]
+Output [5]: [total_sum#24, i_category#14, i_class#13, lochierarchy#27, rank_within_parent#70]
+Input [6]: [total_sum#24, i_category#14, i_class#13, lochierarchy#27, _w0#69, rank_within_parent#70]
+
+(39) TakeOrderedAndProject
+Input [5]: [total_sum#24, i_category#14, i_class#13, lochierarchy#27, rank_within_parent#70]
+Arguments: 100, [lochierarchy#27 DESC NULLS LAST, CASE WHEN (lochierarchy#27 = 0) THEN i_category#14 END ASC NULLS FIRST, rank_within_parent#70 ASC NULLS FIRST], [total_sum#24, i_category#14, i_class#13, lochierarchy#27, rank_within_parent#70]
 
 ===== Subqueries =====
 
 Subquery:1 Hosting operator id = 1 Hosting Expression = ws_sold_date_sk#3 IN dynamicpruning#4
-BroadcastExchange (42)
-+- * Project (41)
-   +- * Filter (40)
-      +- * ColumnarToRow (39)
-         +- Scan parquet spark_catalog.default.date_dim (38)
+BroadcastExchange (44)
++- * Project (43)
+   +- * Filter (42)
+      +- * ColumnarToRow (41)
+         +- Scan parquet spark_catalog.default.date_dim (40)
 
 
-(38) Scan parquet spark_catalog.default.date_dim
-Output [2]: [d_date_sk#5, d_month_seq#49]
+(40) Scan parquet spark_catalog.default.date_dim
+Output [2]: [d_date_sk#5, d_month_seq#71]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/date_dim]
 PushedFilters: [IsNotNull(d_month_seq), GreaterThanOrEqual(d_month_seq,1212), LessThanOrEqual(d_month_seq,1223), IsNotNull(d_date_sk)]
 ReadSchema: struct<d_date_sk:bigint,d_month_seq:int>
 
-(39) ColumnarToRow [codegen id : 1]
-Input [2]: [d_date_sk#5, d_month_seq#49]
+(41) ColumnarToRow [codegen id : 1]
+Input [2]: [d_date_sk#5, d_month_seq#71]
 
-(40) Filter [codegen id : 1]
-Input [2]: [d_date_sk#5, d_month_seq#49]
-Condition : (((isnotnull(d_month_seq#49) AND (d_month_seq#49 >= 1212)) AND (d_month_seq#49 <= 1223)) AND isnotnull(d_date_sk#5))
+(42) Filter [codegen id : 1]
+Input [2]: [d_date_sk#5, d_month_seq#71]
+Condition : (((isnotnull(d_month_seq#71) AND (d_month_seq#71 >= 1212)) AND (d_month_seq#71 <= 1223)) AND isnotnull(d_date_sk#5))
 
-(41) Project [codegen id : 1]
+(43) Project [codegen id : 1]
 Output [1]: [d_date_sk#5]
-Input [2]: [d_date_sk#5, d_month_seq#49]
+Input [2]: [d_date_sk#5, d_month_seq#71]
 
-(42) BroadcastExchange
+(44) BroadcastExchange
 Input [1]: [d_date_sk#5]
 Arguments: HashedRelationBroadcastMode(List(input[0, bigint, true]),false), [plan_id=8]
 

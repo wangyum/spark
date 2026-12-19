@@ -1,48 +1,50 @@
 == Physical Plan ==
-TakeOrderedAndProject (44)
-+- * Project (43)
-   +- Window (42)
-      +- * Sort (41)
-         +- Exchange (40)
-            +- * HashAggregate (39)
-               +- Exchange (38)
-                  +- * HashAggregate (37)
-                     +- Union (36)
-                        :- * HashAggregate (25)
-                        :  +- Exchange (24)
-                        :     +- * HashAggregate (23)
-                        :        +- * Project (22)
-                        :           +- * SortMergeJoin Inner (21)
-                        :              :- * Sort (15)
-                        :              :  +- Exchange (14)
-                        :              :     +- * Project (13)
-                        :              :        +- * BroadcastHashJoin Inner BuildRight (12)
-                        :              :           :- * Project (6)
-                        :              :           :  +- * BroadcastHashJoin Inner BuildRight (5)
-                        :              :           :     :- * Filter (3)
-                        :              :           :     :  +- * ColumnarToRow (2)
-                        :              :           :     :     +- Scan parquet spark_catalog.default.store_sales (1)
-                        :              :           :     +- ReusedExchange (4)
-                        :              :           +- BroadcastExchange (11)
-                        :              :              +- * Project (10)
-                        :              :                 +- * Filter (9)
-                        :              :                    +- * ColumnarToRow (8)
-                        :              :                       +- Scan parquet spark_catalog.default.store (7)
-                        :              +- * Sort (20)
-                        :                 +- Exchange (19)
-                        :                    +- * Filter (18)
-                        :                       +- * ColumnarToRow (17)
-                        :                          +- Scan parquet spark_catalog.default.item (16)
-                        :- * HashAggregate (30)
-                        :  +- Exchange (29)
-                        :     +- * HashAggregate (28)
-                        :        +- * HashAggregate (27)
-                        :           +- ReusedExchange (26)
-                        +- * HashAggregate (35)
-                           +- Exchange (34)
-                              +- * HashAggregate (33)
-                                 +- * HashAggregate (32)
-                                    +- ReusedExchange (31)
+TakeOrderedAndProject (46)
++- * Project (45)
+   +- Window (44)
+      +- * Sort (43)
+         +- Exchange (42)
+            +- * HashAggregate (41)
+               +- Exchange (40)
+                  +- * HashAggregate (39)
+                     +- Union (38)
+                        :- * HashAggregate (27)
+                        :  +- Exchange (26)
+                        :     +- * HashAggregate (25)
+                        :        +- * Project (24)
+                        :           +- * SortMergeJoin Inner (23)
+                        :              :- * Sort (16)
+                        :              :  +- Exchange (15)
+                        :              :     +- * HashAggregate (14)
+                        :              :        +- * Project (13)
+                        :              :           +- * BroadcastHashJoin Inner BuildRight (12)
+                        :              :              :- * Project (6)
+                        :              :              :  +- * BroadcastHashJoin Inner BuildRight (5)
+                        :              :              :     :- * Filter (3)
+                        :              :              :     :  +- * ColumnarToRow (2)
+                        :              :              :     :     +- Scan parquet spark_catalog.default.store_sales (1)
+                        :              :              :     +- ReusedExchange (4)
+                        :              :              +- BroadcastExchange (11)
+                        :              :                 +- * Project (10)
+                        :              :                    +- * Filter (9)
+                        :              :                       +- * ColumnarToRow (8)
+                        :              :                          +- Scan parquet spark_catalog.default.store (7)
+                        :              +- * Sort (22)
+                        :                 +- Exchange (21)
+                        :                    +- * HashAggregate (20)
+                        :                       +- * Filter (19)
+                        :                          +- * ColumnarToRow (18)
+                        :                             +- Scan parquet spark_catalog.default.item (17)
+                        :- * HashAggregate (32)
+                        :  +- Exchange (31)
+                        :     +- * HashAggregate (30)
+                        :        +- * HashAggregate (29)
+                        :           +- ReusedExchange (28)
+                        +- * HashAggregate (37)
+                           +- Exchange (36)
+                              +- * HashAggregate (35)
+                                 +- * HashAggregate (34)
+                                    +- ReusedExchange (33)
 
 
 (1) Scan parquet spark_catalog.default.store_sales
@@ -60,7 +62,7 @@ Input [5]: [ss_item_sk#1, ss_store_sk#2, ss_ext_sales_price#3, ss_net_profit#4, 
 Input [5]: [ss_item_sk#1, ss_store_sk#2, ss_ext_sales_price#3, ss_net_profit#4, ss_sold_date_sk#5]
 Condition : (isnotnull(ss_item_sk#1) AND isnotnull(ss_store_sk#2))
 
-(4) ReusedExchange [Reuses operator id: 49]
+(4) ReusedExchange [Reuses operator id: 51]
 Output [1]: [d_date_sk#7]
 
 (5) BroadcastHashJoin [codegen id : 3]
@@ -105,189 +107,203 @@ Join condition: None
 Output [3]: [ss_item_sk#1, ss_ext_sales_price#3, ss_net_profit#4]
 Input [5]: [ss_item_sk#1, ss_store_sk#2, ss_ext_sales_price#3, ss_net_profit#4, s_store_sk#8]
 
-(14) Exchange
+(14) HashAggregate [codegen id : 3]
 Input [3]: [ss_item_sk#1, ss_ext_sales_price#3, ss_net_profit#4]
+Keys [1]: [ss_item_sk#1]
+Functions [2]: [partial_sum(UnscaledValue(ss_net_profit#4)), partial_sum(UnscaledValue(ss_ext_sales_price#3))]
+Aggregate Attributes [6]: [sumLo#10, sumHi#11, isEmpty#12, sumLo#13, sumHi#14, isEmpty#15]
+Results [7]: [ss_item_sk#1, sumLo#16, sumHi#17, isEmpty#18, sumLo#19, sumHi#20, isEmpty#21]
+
+(15) Exchange
+Input [7]: [ss_item_sk#1, sumLo#16, sumHi#17, isEmpty#18, sumLo#19, sumHi#20, isEmpty#21]
 Arguments: hashpartitioning(ss_item_sk#1, 5), ENSURE_REQUIREMENTS, [plan_id=2]
 
-(15) Sort [codegen id : 4]
-Input [3]: [ss_item_sk#1, ss_ext_sales_price#3, ss_net_profit#4]
+(16) Sort [codegen id : 4]
+Input [7]: [ss_item_sk#1, sumLo#16, sumHi#17, isEmpty#18, sumLo#19, sumHi#20, isEmpty#21]
 Arguments: [ss_item_sk#1 ASC NULLS FIRST], false, 0
 
-(16) Scan parquet spark_catalog.default.item
-Output [3]: [i_item_sk#10, i_class#11, i_category#12]
+(17) Scan parquet spark_catalog.default.item
+Output [3]: [i_item_sk#22, i_class#23, i_category#24]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/item]
 PushedFilters: [IsNotNull(i_item_sk)]
 ReadSchema: struct<i_item_sk:bigint,i_class:string,i_category:string>
 
-(17) ColumnarToRow [codegen id : 5]
-Input [3]: [i_item_sk#10, i_class#11, i_category#12]
+(18) ColumnarToRow [codegen id : 5]
+Input [3]: [i_item_sk#22, i_class#23, i_category#24]
 
-(18) Filter [codegen id : 5]
-Input [3]: [i_item_sk#10, i_class#11, i_category#12]
-Condition : isnotnull(i_item_sk#10)
+(19) Filter [codegen id : 5]
+Input [3]: [i_item_sk#22, i_class#23, i_category#24]
+Condition : isnotnull(i_item_sk#22)
 
-(19) Exchange
-Input [3]: [i_item_sk#10, i_class#11, i_category#12]
-Arguments: hashpartitioning(i_item_sk#10, 5), ENSURE_REQUIREMENTS, [plan_id=3]
+(20) HashAggregate [codegen id : 5]
+Input [3]: [i_item_sk#22, i_class#23, i_category#24]
+Keys [3]: [i_item_sk#22, i_category#24, i_class#23]
+Functions [1]: [partial_count(1)]
+Aggregate Attributes [1]: [count#25]
+Results [4]: [i_item_sk#22, i_category#24, i_class#23, count#26]
 
-(20) Sort [codegen id : 6]
-Input [3]: [i_item_sk#10, i_class#11, i_category#12]
-Arguments: [i_item_sk#10 ASC NULLS FIRST], false, 0
+(21) Exchange
+Input [4]: [i_item_sk#22, i_category#24, i_class#23, count#26]
+Arguments: hashpartitioning(i_item_sk#22, 5), ENSURE_REQUIREMENTS, [plan_id=3]
 
-(21) SortMergeJoin [codegen id : 7]
+(22) Sort [codegen id : 6]
+Input [4]: [i_item_sk#22, i_category#24, i_class#23, count#26]
+Arguments: [i_item_sk#22 ASC NULLS FIRST], false, 0
+
+(23) SortMergeJoin [codegen id : 7]
 Left keys [1]: [ss_item_sk#1]
-Right keys [1]: [i_item_sk#10]
+Right keys [1]: [i_item_sk#22]
 Join type: Inner
 Join condition: None
 
-(22) Project [codegen id : 7]
-Output [4]: [ss_ext_sales_price#3, ss_net_profit#4, i_class#11, i_category#12]
-Input [6]: [ss_item_sk#1, ss_ext_sales_price#3, ss_net_profit#4, i_item_sk#10, i_class#11, i_category#12]
+(24) Project [codegen id : 7]
+Output [9]: [sumLo#16, sumHi#17, isEmpty#18, sumLo#19, sumHi#20, isEmpty#21, i_category#24, i_class#23, count#26]
+Input [11]: [ss_item_sk#1, sumLo#16, sumHi#17, isEmpty#18, sumLo#19, sumHi#20, isEmpty#21, i_item_sk#22, i_category#24, i_class#23, count#26]
 
-(23) HashAggregate [codegen id : 7]
-Input [4]: [ss_ext_sales_price#3, ss_net_profit#4, i_class#11, i_category#12]
-Keys [2]: [i_category#12, i_class#11]
-Functions [2]: [partial_sum(UnscaledValue(ss_net_profit#4)), partial_sum(UnscaledValue(ss_ext_sales_price#3))]
-Aggregate Attributes [2]: [sum#13, sum#14]
-Results [4]: [i_category#12, i_class#11, sum#15, sum#16]
+(25) HashAggregate [codegen id : 7]
+Input [9]: [sumLo#16, sumHi#17, isEmpty#18, sumLo#19, sumHi#20, isEmpty#21, i_category#24, i_class#23, count#26]
+Keys [2]: [i_category#24, i_class#23]
+Functions [2]: [partial_merge_sum(sumLo#16, sumHi#17, isEmpty#18; mult=count#26), partial_merge_sum(sumLo#19, sumHi#20, isEmpty#21; mult=count#26)]
+Aggregate Attributes [6]: [sumLo#27, sumHi#28, isEmpty#29, sumLo#30, sumHi#31, isEmpty#32]
+Results [8]: [i_category#24, i_class#23, sumLo#33, sumHi#34, isEmpty#35, sumLo#36, sumHi#37, isEmpty#38]
 
-(24) Exchange
-Input [4]: [i_category#12, i_class#11, sum#15, sum#16]
-Arguments: hashpartitioning(i_category#12, i_class#11, 5), ENSURE_REQUIREMENTS, [plan_id=4]
+(26) Exchange
+Input [8]: [i_category#24, i_class#23, sumLo#33, sumHi#34, isEmpty#35, sumLo#36, sumHi#37, isEmpty#38]
+Arguments: hashpartitioning(i_category#24, i_class#23, 5), ENSURE_REQUIREMENTS, [plan_id=4]
 
-(25) HashAggregate [codegen id : 8]
-Input [4]: [i_category#12, i_class#11, sum#15, sum#16]
-Keys [2]: [i_category#12, i_class#11]
-Functions [2]: [sum(UnscaledValue(ss_net_profit#4)), sum(UnscaledValue(ss_ext_sales_price#3))]
-Aggregate Attributes [2]: [sum(UnscaledValue(ss_net_profit#4))#17, sum(UnscaledValue(ss_ext_sales_price#3))#18]
-Results [6]: [cast((MakeDecimal(sum(UnscaledValue(ss_net_profit#4))#17,17,2) / MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#18,17,2)) as decimal(38,11)) AS gross_margin#19, i_category#12, i_class#11, 0 AS t_category#20, 0 AS t_class#21, 0 AS lochierarchy#22]
+(27) HashAggregate [codegen id : 8]
+Input [8]: [i_category#24, i_class#23, sumLo#33, sumHi#34, isEmpty#35, sumLo#36, sumHi#37, isEmpty#38]
+Keys [2]: [i_category#24, i_class#23]
+Functions [2]: [merge_sum(sumLo#16, sumHi#17, isEmpty#18; mult=count#26), merge_sum(sumLo#19, sumHi#20, isEmpty#21; mult=count#26)]
+Aggregate Attributes [2]: [merge_sum(sumLo#16, sumHi#17, isEmpty#18, count#26)#39, merge_sum(sumLo#19, sumHi#20, isEmpty#21, count#26)#40]
+Results [6]: [cast((MakeDecimal(merge_sum(sumLo#16, sumHi#17, isEmpty#18, count#26)#39,17,2) / MakeDecimal(merge_sum(sumLo#19, sumHi#20, isEmpty#21, count#26)#40,17,2)) as decimal(38,11)) AS gross_margin#41, i_category#24, i_class#23, 0 AS t_category#42, 0 AS t_class#43, 0 AS lochierarchy#44]
 
-(26) ReusedExchange [Reuses operator id: 24]
-Output [4]: [i_category#23, i_class#24, sum#25, sum#26]
+(28) ReusedExchange [Reuses operator id: 26]
+Output [8]: [i_category#45, i_class#46, sumLo#47, sumHi#48, isEmpty#49, sumLo#50, sumHi#51, isEmpty#52]
 
-(27) HashAggregate [codegen id : 16]
-Input [4]: [i_category#23, i_class#24, sum#25, sum#26]
-Keys [2]: [i_category#23, i_class#24]
-Functions [2]: [sum(UnscaledValue(ss_net_profit#27)), sum(UnscaledValue(ss_ext_sales_price#28))]
-Aggregate Attributes [2]: [sum(UnscaledValue(ss_net_profit#27))#29, sum(UnscaledValue(ss_ext_sales_price#28))#30]
-Results [3]: [MakeDecimal(sum(UnscaledValue(ss_net_profit#27))#29,17,2) AS ss_net_profit#31, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#28))#30,17,2) AS ss_ext_sales_price#32, i_category#23]
+(29) HashAggregate [codegen id : 16]
+Input [8]: [i_category#45, i_class#46, sumLo#47, sumHi#48, isEmpty#49, sumLo#50, sumHi#51, isEmpty#52]
+Keys [2]: [i_category#45, i_class#46]
+Functions [2]: [merge_sum(sumLo#53, sumHi#54, isEmpty#55; mult=count#56), merge_sum(sumLo#57, sumHi#58, isEmpty#59; mult=count#56)]
+Aggregate Attributes [2]: [merge_sum(sumLo#53, sumHi#54, isEmpty#55, count#56)#60, merge_sum(sumLo#57, sumHi#58, isEmpty#59, count#56)#61]
+Results [3]: [MakeDecimal(merge_sum(sumLo#53, sumHi#54, isEmpty#55, count#56)#60,17,2) AS ss_net_profit#62, MakeDecimal(merge_sum(sumLo#57, sumHi#58, isEmpty#59, count#56)#61,17,2) AS ss_ext_sales_price#63, i_category#45]
 
-(28) HashAggregate [codegen id : 16]
-Input [3]: [ss_net_profit#31, ss_ext_sales_price#32, i_category#23]
-Keys [1]: [i_category#23]
-Functions [2]: [partial_sum(ss_net_profit#31), partial_sum(ss_ext_sales_price#32)]
-Aggregate Attributes [4]: [sum#33, isEmpty#34, sum#35, isEmpty#36]
-Results [5]: [i_category#23, sum#37, isEmpty#38, sum#39, isEmpty#40]
+(30) HashAggregate [codegen id : 16]
+Input [3]: [ss_net_profit#62, ss_ext_sales_price#63, i_category#45]
+Keys [1]: [i_category#45]
+Functions [2]: [partial_sum(ss_net_profit#62), partial_sum(ss_ext_sales_price#63)]
+Aggregate Attributes [4]: [sum#64, isEmpty#65, sum#66, isEmpty#67]
+Results [5]: [i_category#45, sum#68, isEmpty#69, sum#70, isEmpty#71]
 
-(29) Exchange
-Input [5]: [i_category#23, sum#37, isEmpty#38, sum#39, isEmpty#40]
-Arguments: hashpartitioning(i_category#23, 5), ENSURE_REQUIREMENTS, [plan_id=5]
+(31) Exchange
+Input [5]: [i_category#45, sum#68, isEmpty#69, sum#70, isEmpty#71]
+Arguments: hashpartitioning(i_category#45, 5), ENSURE_REQUIREMENTS, [plan_id=5]
 
-(30) HashAggregate [codegen id : 17]
-Input [5]: [i_category#23, sum#37, isEmpty#38, sum#39, isEmpty#40]
-Keys [1]: [i_category#23]
-Functions [2]: [sum(ss_net_profit#31), sum(ss_ext_sales_price#32)]
-Aggregate Attributes [2]: [sum(ss_net_profit#31)#41, sum(ss_ext_sales_price#32)#42]
-Results [6]: [(sum(ss_net_profit#31)#41 / sum(ss_ext_sales_price#32)#42) AS gross_margin#43, i_category#23, null AS i_class#44, 0 AS t_category#45, 1 AS t_class#46, 1 AS lochierarchy#47]
+(32) HashAggregate [codegen id : 17]
+Input [5]: [i_category#45, sum#68, isEmpty#69, sum#70, isEmpty#71]
+Keys [1]: [i_category#45]
+Functions [2]: [sum(ss_net_profit#62), sum(ss_ext_sales_price#63)]
+Aggregate Attributes [2]: [sum(ss_net_profit#62)#72, sum(ss_ext_sales_price#63)#73]
+Results [6]: [(sum(ss_net_profit#62)#72 / sum(ss_ext_sales_price#63)#73) AS gross_margin#74, i_category#45, null AS i_class#75, 0 AS t_category#76, 1 AS t_class#77, 1 AS lochierarchy#78]
 
-(31) ReusedExchange [Reuses operator id: 24]
-Output [4]: [i_category#48, i_class#49, sum#50, sum#51]
+(33) ReusedExchange [Reuses operator id: 26]
+Output [8]: [i_category#79, i_class#80, sumLo#81, sumHi#82, isEmpty#83, sumLo#84, sumHi#85, isEmpty#86]
 
-(32) HashAggregate [codegen id : 25]
-Input [4]: [i_category#48, i_class#49, sum#50, sum#51]
-Keys [2]: [i_category#48, i_class#49]
-Functions [2]: [sum(UnscaledValue(ss_net_profit#52)), sum(UnscaledValue(ss_ext_sales_price#53))]
-Aggregate Attributes [2]: [sum(UnscaledValue(ss_net_profit#52))#29, sum(UnscaledValue(ss_ext_sales_price#53))#30]
-Results [2]: [MakeDecimal(sum(UnscaledValue(ss_net_profit#52))#29,17,2) AS ss_net_profit#54, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#53))#30,17,2) AS ss_ext_sales_price#55]
+(34) HashAggregate [codegen id : 25]
+Input [8]: [i_category#79, i_class#80, sumLo#81, sumHi#82, isEmpty#83, sumLo#84, sumHi#85, isEmpty#86]
+Keys [2]: [i_category#79, i_class#80]
+Functions [2]: [merge_sum(sumLo#87, sumHi#88, isEmpty#89; mult=count#90), merge_sum(sumLo#91, sumHi#92, isEmpty#93; mult=count#90)]
+Aggregate Attributes [2]: [merge_sum(sumLo#87, sumHi#88, isEmpty#89, count#90)#60, merge_sum(sumLo#91, sumHi#92, isEmpty#93, count#90)#61]
+Results [2]: [MakeDecimal(merge_sum(sumLo#87, sumHi#88, isEmpty#89, count#90)#60,17,2) AS ss_net_profit#94, MakeDecimal(merge_sum(sumLo#91, sumHi#92, isEmpty#93, count#90)#61,17,2) AS ss_ext_sales_price#95]
 
-(33) HashAggregate [codegen id : 25]
-Input [2]: [ss_net_profit#54, ss_ext_sales_price#55]
+(35) HashAggregate [codegen id : 25]
+Input [2]: [ss_net_profit#94, ss_ext_sales_price#95]
 Keys: []
-Functions [2]: [partial_sum(ss_net_profit#54), partial_sum(ss_ext_sales_price#55)]
-Aggregate Attributes [4]: [sum#56, isEmpty#57, sum#58, isEmpty#59]
-Results [4]: [sum#60, isEmpty#61, sum#62, isEmpty#63]
+Functions [2]: [partial_sum(ss_net_profit#94), partial_sum(ss_ext_sales_price#95)]
+Aggregate Attributes [4]: [sum#96, isEmpty#97, sum#98, isEmpty#99]
+Results [4]: [sum#100, isEmpty#101, sum#102, isEmpty#103]
 
-(34) Exchange
-Input [4]: [sum#60, isEmpty#61, sum#62, isEmpty#63]
+(36) Exchange
+Input [4]: [sum#100, isEmpty#101, sum#102, isEmpty#103]
 Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=6]
 
-(35) HashAggregate [codegen id : 26]
-Input [4]: [sum#60, isEmpty#61, sum#62, isEmpty#63]
+(37) HashAggregate [codegen id : 26]
+Input [4]: [sum#100, isEmpty#101, sum#102, isEmpty#103]
 Keys: []
-Functions [2]: [sum(ss_net_profit#54), sum(ss_ext_sales_price#55)]
-Aggregate Attributes [2]: [sum(ss_net_profit#54)#64, sum(ss_ext_sales_price#55)#65]
-Results [6]: [(sum(ss_net_profit#54)#64 / sum(ss_ext_sales_price#55)#65) AS gross_margin#66, null AS i_category#67, null AS i_class#68, 1 AS t_category#69, 1 AS t_class#70, 2 AS lochierarchy#71]
+Functions [2]: [sum(ss_net_profit#94), sum(ss_ext_sales_price#95)]
+Aggregate Attributes [2]: [sum(ss_net_profit#94)#104, sum(ss_ext_sales_price#95)#105]
+Results [6]: [(sum(ss_net_profit#94)#104 / sum(ss_ext_sales_price#95)#105) AS gross_margin#106, null AS i_category#107, null AS i_class#108, 1 AS t_category#109, 1 AS t_class#110, 2 AS lochierarchy#111]
 
-(36) Union
+(38) Union
 
-(37) HashAggregate [codegen id : 27]
-Input [6]: [gross_margin#19, i_category#12, i_class#11, t_category#20, t_class#21, lochierarchy#22]
-Keys [6]: [gross_margin#19, i_category#12, i_class#11, t_category#20, t_class#21, lochierarchy#22]
+(39) HashAggregate [codegen id : 27]
+Input [6]: [gross_margin#41, i_category#24, i_class#23, t_category#42, t_class#43, lochierarchy#44]
+Keys [6]: [gross_margin#41, i_category#24, i_class#23, t_category#42, t_class#43, lochierarchy#44]
 Functions: []
 Aggregate Attributes: []
-Results [6]: [gross_margin#19, i_category#12, i_class#11, t_category#20, t_class#21, lochierarchy#22]
-
-(38) Exchange
-Input [6]: [gross_margin#19, i_category#12, i_class#11, t_category#20, t_class#21, lochierarchy#22]
-Arguments: hashpartitioning(gross_margin#19, i_category#12, i_class#11, t_category#20, t_class#21, lochierarchy#22, 5), ENSURE_REQUIREMENTS, [plan_id=7]
-
-(39) HashAggregate [codegen id : 28]
-Input [6]: [gross_margin#19, i_category#12, i_class#11, t_category#20, t_class#21, lochierarchy#22]
-Keys [6]: [gross_margin#19, i_category#12, i_class#11, t_category#20, t_class#21, lochierarchy#22]
-Functions: []
-Aggregate Attributes: []
-Results [5]: [gross_margin#19, i_category#12, i_class#11, lochierarchy#22, CASE WHEN (t_class#21 = 0) THEN i_category#12 END AS _w0#72]
+Results [6]: [gross_margin#41, i_category#24, i_class#23, t_category#42, t_class#43, lochierarchy#44]
 
 (40) Exchange
-Input [5]: [gross_margin#19, i_category#12, i_class#11, lochierarchy#22, _w0#72]
-Arguments: hashpartitioning(lochierarchy#22, _w0#72, 5), ENSURE_REQUIREMENTS, [plan_id=8]
+Input [6]: [gross_margin#41, i_category#24, i_class#23, t_category#42, t_class#43, lochierarchy#44]
+Arguments: hashpartitioning(gross_margin#41, i_category#24, i_class#23, t_category#42, t_class#43, lochierarchy#44, 5), ENSURE_REQUIREMENTS, [plan_id=7]
 
-(41) Sort [codegen id : 29]
-Input [5]: [gross_margin#19, i_category#12, i_class#11, lochierarchy#22, _w0#72]
-Arguments: [lochierarchy#22 ASC NULLS FIRST, _w0#72 ASC NULLS FIRST, gross_margin#19 ASC NULLS FIRST], false, 0
+(41) HashAggregate [codegen id : 28]
+Input [6]: [gross_margin#41, i_category#24, i_class#23, t_category#42, t_class#43, lochierarchy#44]
+Keys [6]: [gross_margin#41, i_category#24, i_class#23, t_category#42, t_class#43, lochierarchy#44]
+Functions: []
+Aggregate Attributes: []
+Results [5]: [gross_margin#41, i_category#24, i_class#23, lochierarchy#44, CASE WHEN (t_class#43 = 0) THEN i_category#24 END AS _w0#112]
 
-(42) Window
-Input [5]: [gross_margin#19, i_category#12, i_class#11, lochierarchy#22, _w0#72]
-Arguments: [rank(gross_margin#19) windowspecdefinition(lochierarchy#22, _w0#72, gross_margin#19 ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rank_within_parent#73], [lochierarchy#22, _w0#72], [gross_margin#19 ASC NULLS FIRST]
+(42) Exchange
+Input [5]: [gross_margin#41, i_category#24, i_class#23, lochierarchy#44, _w0#112]
+Arguments: hashpartitioning(lochierarchy#44, _w0#112, 5), ENSURE_REQUIREMENTS, [plan_id=8]
 
-(43) Project [codegen id : 30]
-Output [5]: [gross_margin#19, i_category#12, i_class#11, lochierarchy#22, rank_within_parent#73]
-Input [6]: [gross_margin#19, i_category#12, i_class#11, lochierarchy#22, _w0#72, rank_within_parent#73]
+(43) Sort [codegen id : 29]
+Input [5]: [gross_margin#41, i_category#24, i_class#23, lochierarchy#44, _w0#112]
+Arguments: [lochierarchy#44 ASC NULLS FIRST, _w0#112 ASC NULLS FIRST, gross_margin#41 ASC NULLS FIRST], false, 0
 
-(44) TakeOrderedAndProject
-Input [5]: [gross_margin#19, i_category#12, i_class#11, lochierarchy#22, rank_within_parent#73]
-Arguments: 100, [lochierarchy#22 DESC NULLS LAST, CASE WHEN (lochierarchy#22 = 0) THEN i_category#12 END ASC NULLS FIRST, rank_within_parent#73 ASC NULLS FIRST], [gross_margin#19, i_category#12, i_class#11, lochierarchy#22, rank_within_parent#73]
+(44) Window
+Input [5]: [gross_margin#41, i_category#24, i_class#23, lochierarchy#44, _w0#112]
+Arguments: [rank(gross_margin#41) windowspecdefinition(lochierarchy#44, _w0#112, gross_margin#41 ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rank_within_parent#113], [lochierarchy#44, _w0#112], [gross_margin#41 ASC NULLS FIRST]
+
+(45) Project [codegen id : 30]
+Output [5]: [gross_margin#41, i_category#24, i_class#23, lochierarchy#44, rank_within_parent#113]
+Input [6]: [gross_margin#41, i_category#24, i_class#23, lochierarchy#44, _w0#112, rank_within_parent#113]
+
+(46) TakeOrderedAndProject
+Input [5]: [gross_margin#41, i_category#24, i_class#23, lochierarchy#44, rank_within_parent#113]
+Arguments: 100, [lochierarchy#44 DESC NULLS LAST, CASE WHEN (lochierarchy#44 = 0) THEN i_category#24 END ASC NULLS FIRST, rank_within_parent#113 ASC NULLS FIRST], [gross_margin#41, i_category#24, i_class#23, lochierarchy#44, rank_within_parent#113]
 
 ===== Subqueries =====
 
 Subquery:1 Hosting operator id = 1 Hosting Expression = ss_sold_date_sk#5 IN dynamicpruning#6
-BroadcastExchange (49)
-+- * Project (48)
-   +- * Filter (47)
-      +- * ColumnarToRow (46)
-         +- Scan parquet spark_catalog.default.date_dim (45)
+BroadcastExchange (51)
++- * Project (50)
+   +- * Filter (49)
+      +- * ColumnarToRow (48)
+         +- Scan parquet spark_catalog.default.date_dim (47)
 
 
-(45) Scan parquet spark_catalog.default.date_dim
-Output [2]: [d_date_sk#7, d_year#74]
+(47) Scan parquet spark_catalog.default.date_dim
+Output [2]: [d_date_sk#7, d_year#114]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/date_dim]
 PushedFilters: [IsNotNull(d_year), EqualTo(d_year,2001), IsNotNull(d_date_sk)]
 ReadSchema: struct<d_date_sk:bigint,d_year:int>
 
-(46) ColumnarToRow [codegen id : 1]
-Input [2]: [d_date_sk#7, d_year#74]
+(48) ColumnarToRow [codegen id : 1]
+Input [2]: [d_date_sk#7, d_year#114]
 
-(47) Filter [codegen id : 1]
-Input [2]: [d_date_sk#7, d_year#74]
-Condition : ((isnotnull(d_year#74) AND (d_year#74 = 2001)) AND isnotnull(d_date_sk#7))
+(49) Filter [codegen id : 1]
+Input [2]: [d_date_sk#7, d_year#114]
+Condition : ((isnotnull(d_year#114) AND (d_year#114 = 2001)) AND isnotnull(d_date_sk#7))
 
-(48) Project [codegen id : 1]
+(50) Project [codegen id : 1]
 Output [1]: [d_date_sk#7]
-Input [2]: [d_date_sk#7, d_year#74]
+Input [2]: [d_date_sk#7, d_year#114]
 
-(49) BroadcastExchange
+(51) BroadcastExchange
 Input [1]: [d_date_sk#7]
 Arguments: HashedRelationBroadcastMode(List(input[0, bigint, true]),false), [plan_id=9]
 
