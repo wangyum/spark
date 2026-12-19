@@ -19,7 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.SparkArithmeticException
 import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain,
-  DynamicPruningExpression, KnownFloatingPointNormalized}
+  DynamicPruningExpression, KnownFloatingPointNormalized, RaiseError}
 import org.apache.spark.sql.catalyst.expressions.aggregate.MergeBuffer
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, PartialAggregate}
 import org.apache.spark.sql.execution.{FileSourceScanExec, FormattedMode, InSubqueryExec,
@@ -955,9 +955,13 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           .left.isInstanceOf[PartialAggregate])
         checkAnswer(dfOvf, runBaseline(ovfQ))
 
+        // Zero-ref throwing aggregate stays above the join so unmatched rows never throw even
+        // when both join sides are partially aggregated with `partial_count(1)`.
         val dfErr = sql("SELECT d.k, COUNT(raise_error('boom')) FROM arith_fact f " +
           "JOIN VALUES (2), (3) AS d(k) ON f.k = d.k GROUP BY d.k")
-        assert(countPartialAggregates(dfErr.queryExecution.optimizedPlan) === 0)
+        val errPas = dfErr.queryExecution.optimizedPlan.collect { case pa: PartialAggregate => pa }
+        assert(errPas.size === 2)
+        assert(!errPas.exists(_.exists(_.expressions.exists(_.exists(_.isInstanceOf[RaiseError])))))
         checkAnswer(dfErr, Nil)
       }
     }

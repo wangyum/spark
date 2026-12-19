@@ -256,9 +256,17 @@ class PushPartialAggregationThroughJoinSuite
         sum(CaseWhen(Seq(($"b" === 1, ansiDiv0)), Some($"c"))).as("s"))).isEmpty)
       assert(partialAggs(optAgg(
         sum(If($"b" === 1, RaiseError(Literal("boom")), $"c")).as("s"))).isEmpty)
-      // Zero-ref throwing aggregates (noRefAggs) must also be rejected.
-      assert(partialAggs(optAgg(count(RaiseError(Literal("boom"))).as("cnt"))).isEmpty)
-      assert(partialAggs(optAgg(sum(ansiDiv0).as("s"))).isEmpty)
+      // Zero-ref throwing aggregates stay strictly above the join (never pushed into
+      // PartialAggregate, which only emits `partial_count(1)`).
+      Seq(count(RaiseError(Literal("boom"))).as("cnt"), sum(ansiDiv0).as("s")).foreach { expr =>
+        val opt = optAgg(expr)
+        val pas = partialAggs(opt)
+        assert(pas.size === 1)
+        assert(!pas.head.exists(_.expressions.exists(_.exists {
+          case _: RaiseError | _: Divide => true
+          case _ => false
+        })))
+      }
     }
   }
 
@@ -414,8 +422,7 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("noRefAggs prefers stronger reduction side and DeduplicateRelations renews buffer ExprIds") {
-    // Left ratio on (a, b) = 0.316; right ratio on (x) = 0.01 -> COUNT(*) goes to right side.
+  test("Zero-ref COUNT(*) multiplies emitted mults and DeduplicateRelations renews ExprIds") {
     withPushConf() {
       val q = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
         .groupBy($"b")(count(1).as("cnt"), sum($"c").as("s")).analyze
@@ -426,9 +433,9 @@ class PushPartialAggregationThroughJoinSuite
       val countMb = mergeAggs(opt).head.aggregateExpressions.flatMap(_.collect {
         case mb @ MergeBuffer(_: Count, _) => mb
       }).head
-      val Multiply(cntBuf: Attribute, multBuf: Attribute, _) = countMb.bufferExprs.head
-      assert(rightPa.bufferAttributes.contains(cntBuf))
-      assert(leftPa.bufferAttributes.contains(multBuf))
+      val Multiply(leftMult: Attribute, rightMult: Attribute, _) = countMb.bufferExprs.head
+      assert(leftPa.bufferAttributes.contains(leftMult))
+      assert(rightPa.bufferAttributes.contains(rightMult))
 
       // DeduplicateRelations must renew PartialAggregate.bufferAttributes on cloned plans.
       val cloned = DeduplicateRelations.deduplicateRight(opt, opt)
@@ -1038,10 +1045,14 @@ class PushPartialAggregationThroughJoinSuite
       val rightMinIntJoin = Optimize.execute(qRightMinInt).collectFirst { case j: Join => j }.get
       assert(rightMinIntJoin.right.isInstanceOf[PartialAggregate])
 
-      // 2. Zero-reference aggregate with non-mutable buffer (`MIN('abc')`) leaves no push.
+      // 2. Zero-reference idempotent aggregate (`MIN('abc')`) stays above the join while both
+      //    eligible sides receive buffer-free group-only PartialAggregates (no SortAgg).
       val qZeroRefStr = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
         .groupBy($"p")(min(Literal("abc")).as("ms")).analyze
-      assert(partialAggs(Optimize.execute(qZeroRefStr)).isEmpty)
+      val optZeroRefStr = Optimize.execute(qZeroRefStr)
+      val zeroRefPas = partialAggs(optZeroRefStr)
+      assert(zeroRefPas.size === 2 && zeroRefPas.forall(_.bufferAttributes.isEmpty))
+      assertValidOptimized(qZeroRefStr, optZeroRefStr)
 
       // 3. Positive all-DISTINCT aggregate (`COUNT(DISTINCT c)`) deduplicates join children.
       val qAllDistinct = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))

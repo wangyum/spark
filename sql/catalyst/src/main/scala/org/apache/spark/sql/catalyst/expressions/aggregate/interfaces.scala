@@ -537,9 +537,13 @@ private[sql] object SplittableAggregate {
   // Match Count.mergeExpressions / Average.mergeExpressions: follow session ANSI/LEGACY overflow
   // mode (never TRY) so count never becomes null (which NPEs DecimalDivideWithOverflowCheck).
   def scaleCount(fn: AggregateFunction, countExpr: Expression, m: Expression): Expression = {
-    val scaled = CurrentOrigin.withOrigin(fn.origin)(Multiply(countExpr, m))
-    scaled.copyTagsFrom(fn)
-    scaled
+    if (countExpr == Literal(1L)) {
+      m
+    } else {
+      val scaled = CurrentOrigin.withOrigin(fn.origin)(Multiply(countExpr, m))
+      scaled.copyTagsFrom(fn)
+      scaled
+    }
   }
 
   /**

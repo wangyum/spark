@@ -69,7 +69,7 @@ object PushPartialDeduplication extends Rule[LogicalPlan]
             condition.forall(_.deterministic) &&
             !canPlanAsBroadcastHashJoin(j, conf) &&
             !isDppProtected(right, dppProtected) =>
-        tryPartialDeduplicate(right).map(r => j.copy(right = r)).getOrElse(j)
+        deduplicateSetTree(right, dppProtected).map(r => j.copy(right = r)).getOrElse(j)
 
       case agg @ Aggregate(groupingExps, aggExps, JoinWithOptionalProject(projectListOpt, j), _)
           if isEligibleDistinctJoin(agg, groupingExps, aggExps, projectListOpt, j) =>
@@ -99,13 +99,40 @@ object PushPartialDeduplication extends Rule[LogicalPlan]
     }
   }
 
+  /**
+   * Recursively pushes group-only [[PartialAggregate]] down a duplicate-agnostic (Set-context)
+   * join tree (e.g. the right subtree of `LeftSemi`/`LeftAnti` or a child of a `DISTINCT` join),
+   * deduplicating the deepest reducible leaves first and falling back to wrapping `plan` itself.
+   */
+  private def deduplicateSetTree(
+      plan: LogicalPlan,
+      dppProtected: Set[LogicalPlan]): Option[LogicalPlan] = {
+    if (plan.isStreaming || isDppProtected(plan, dppProtected) ||
+        hasDirectPartialAggregate(plan)) {
+      return None
+    }
+    val descended = plan match {
+      case JoinWithOptionalProject(projOpt, j)
+          if projOpt.forall(_.forall(_.deterministic)) &&
+            j.condition.forall(_.deterministic) &&
+            isSupportedJoin(j) &&
+            (j.joinType match {
+              case Inner | LeftOuter | RightOuter | FullOuter | Cross => true
+              case _ => false
+            }) =>
+        deduplicateJoinChildren(j, dppProtected).map { newJoin =>
+          projOpt.map(Project(_, newJoin)).getOrElse(newJoin)
+        }
+      case _ => None
+    }
+    descended.orElse(tryPartialDeduplicate(plan))
+  }
+
   private def deduplicateJoinChildren(
       join: Join,
       dppProtected: Set[LogicalPlan]): Option[Join] = {
-    def dedupSide(side: LogicalPlan): Option[PartialAggregate] =
-      if (isDppProtected(side, dppProtected)) None else tryPartialDeduplicate(side)
-    val newLeft = dedupSide(join.left)
-    val newRight = dedupSide(join.right)
+    val newLeft = deduplicateSetTree(join.left, dppProtected)
+    val newRight = deduplicateSetTree(join.right, dppProtected)
     if (newLeft.isEmpty && newRight.isEmpty) {
       None
     } else {

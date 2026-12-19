@@ -97,6 +97,18 @@ class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTes
       val allDistinct = testRelation1.join(testRelation2, LeftOuter, Some($"a" === $"x"))
         .groupBy($"y")(countDistinct($"c").as("cd")).analyze
       assert(Optimize.execute(allDistinct).collect { case pa: PartialAggregate => pa }.size === 2)
+
+      // Q95-style LeftSemi whose right child is an Inner Join tree: Set-context N-way recursion
+      // pushes group-only PartialAggregate directly onto both inner leaves before the inner join.
+      val t3 = LocalRelation($"p".int, $"q".int)
+      val semiJoinTree = testRelation1.join(
+        testRelation2.join(t3, Inner, Some($"x" === $"p")).select($"x"),
+        LeftSemi, Some($"a" === $"x")).analyze
+      val optTree = Optimize.execute(semiJoinTree)
+      val treePas = optTree.collect { case pa: PartialAggregate => pa }
+      assert(treePas.size === 2 && treePas.forall(_.child.collectLeaves().size === 1),
+        s"expected both inner leaves deduplicated before inner join:\n$optTree")
+      comparePlans(PushPartialDeduplication(optTree), optTree)
     }
   }
 
