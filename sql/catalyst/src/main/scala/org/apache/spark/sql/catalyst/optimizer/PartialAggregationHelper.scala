@@ -149,7 +149,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       plan: LogicalPlan): Double = {
     plan.stats.rowCount.filter(_ > 0).map { rows =>
       val rowCount = rows.toDouble
-      val perOriginNdvs = new IdentityHashMap[LogicalPlan, ArrayBuffer[Double]]()
+      val perOriginNdvs = new IdentityHashMap[LogicalPlan, mutable.HashMap[ExprId, Double]]()
 
       def recordNdv(attr: Attribute, p: LogicalPlan): Boolean = p match {
         case Project(projectList, child) =>
@@ -196,7 +196,8 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
             (findLeaf(p).getOrElse(p), expected)
           }
           ndvOpt.exists { case (origin, d) =>
-            perOriginNdvs.computeIfAbsent(origin, _ => new ArrayBuffer[Double]()) += d
+            val ndvs = perOriginNdvs.computeIfAbsent(origin, _ => mutable.HashMap.empty)
+            ndvs(attr.exprId) = ndvs.get(attr.exprId).fold(d)(_.min(d))
             true
           }
       }
@@ -207,7 +208,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
         return 1.0
       }
       val estimatedGroups = perOriginNdvs.values().asScala.foldLeft(1.0) { (acc, ndvs) =>
-        val sorted = ndvs.sortBy(-_)
+        val sorted = ndvs.values.toSeq.sortBy(-_)
         var weight = 1.0
         var combined = 1.0
         sorted.foreach { d =>

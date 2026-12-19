@@ -454,6 +454,21 @@ class PushPartialAggregationThroughJoinSuite
         .join(testRelationUnique, Inner, Some($"a" === $"p"))
         .groupBy($"b2")(sum($"c").as("s")).analyze
       assert(partialAggs(Optimize.execute(castQ)).size === 1)
+
+      // Both a column `s` and a deterministic alias `Upper(s)` over it resolve to the same
+      // underlying attribute: NDV must be deduplicated by (origin, attr.exprId) so the group
+      // count stays `d` (= 100, ratio 0.1 <= 0.5) rather than inflating to `d * d^0.5` (= 1000).
+      val sAttr = AttributeReference("s", StringType)()
+      val vAttr = attr("v")
+      val pStr = AttributeReference("p", StringType)()
+      val base = statsPlan(1000, 16, sAttr -> Some(colStat(100)), vAttr -> None)
+      val uniqStr = statsPlan(100, 16, pStr -> Some(colStat(100)))
+      val proj = Project(Seq(sAttr, vAttr, Alias(Upper(sAttr), "s_upper")()), base)
+      val sUpper = proj.output(2)
+      val dupOriginQ = Aggregate(
+        Seq(sUpper), Seq(sUpper, Alias(sum(vAttr), "sv")()),
+        proj.join(uniqStr, Inner, Some(sAttr === pStr)))
+      assert(partialAggs(PushPartialAggregationThroughJoin(dupOriginQ)).size === 1)
     }
   }
 
