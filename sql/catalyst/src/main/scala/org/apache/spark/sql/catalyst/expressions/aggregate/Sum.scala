@@ -365,7 +365,7 @@ object DeferredIntegralSum {
    * multiplicity `m >= 1`. Delegates high-word multiplication and overflow detection to
    * [[scale128HighExact]] via `StaticInvoke` so each operand is evaluated once.
    */
-  private[aggregate] def scale128(
+  private[sql] def scale128(
       loBuf: Expression,
       hiBuf: Expression,
       isEmptyBuf: Expression,
@@ -382,10 +382,10 @@ object DeferredIntegralSum {
 
   /**
    * Signed high 64 bits of the exact 128-bit product of two signed 64-bit `Long`s via
-   * [[java.lang.Math.multiplyHigh]], used by [[MergeBuffer.fromSingleRow]] without 128-bit
+   * [[java.lang.Math.multiplyHigh]], used when scaling a single unpushed row without 128-bit
    * [[scale128]].
    */
-  private[aggregate] def signedMultiplyHigh(left: Expression, right: Expression): Expression = {
+  private[sql] def signedMultiplyHigh(left: Expression, right: Expression): Expression = {
     StaticInvoke(
       classOf[Math],
       LongType,

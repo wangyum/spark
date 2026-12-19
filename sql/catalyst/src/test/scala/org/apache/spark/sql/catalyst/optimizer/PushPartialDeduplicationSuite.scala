@@ -28,11 +28,8 @@ import org.apache.spark.sql.catalyst.statsEstimation.{StatsEstimationTestBase, S
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DoubleType, IntegerType, MapType, StringType, TestUDT, VariantType}
 
-class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBase with PlanTest {
+class PushPartialDeduplicationSuite extends StatsEstimationTestBase with PlanTest {
 
-  // None of testRelation1/testRelation2 carry CBO stats, so estimatedReductionRatio always falls
-  // back to exactly 1.0; pin both the benefit-ratio threshold and broadcast threshold explicitly
-  // rather than mutating global SQLConf state in beforeAll/afterAll.
   private val defaultConfs: Seq[(String, String)] = Seq(
     SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
     SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "1.0")
@@ -52,7 +49,7 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
         ResolveTimeZone,
         SimplifyCasts) ::
       Batch("Partial Aggregation Optimization", Once,
-        DeduplicateRightSideOfLeftSemiAntiJoin) :: Nil
+        PushPartialDeduplication) :: Nil
   }
 
   private val testRelation1 = LocalRelation($"a".int, $"b".int, $"c".int)
@@ -72,9 +69,34 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
 
         val optimized = Optimize.execute(originalQuery)
         comparePlans(optimized, correctAnswer)
-        // Re-applying the Once-batch rule is idempotent.
-        comparePlans(DeduplicateRightSideOfLeftSemiAntiJoin(optimized), optimized)
+        comparePlans(PushPartialDeduplication(optimized), optimized)
       }
+    }
+  }
+
+  test("Deduplicate join children under distinct-only and all-DISTINCT aggregates") {
+    withSQLConf(defaultConfs: _*) {
+      Seq(Inner, LeftOuter, RightOuter, FullOuter, Cross).foreach { joinType =>
+        val cond = if (joinType == Cross) None else Some($"a" === $"x")
+        val q = testRelation1.join(testRelation2, joinType, cond)
+          .groupBy($"b", $"y")($"b", $"y").analyze
+        val opt = Optimize.execute(q)
+        val pas = opt.collect { case pa: PartialAggregate => pa }
+        assert(pas.size === 2 && pas.forall(_.aggregateExpressions.isEmpty))
+        comparePlans(PushPartialDeduplication(opt), opt)
+      }
+
+      // Cross join with empty right output: only left side is deduplicated.
+      val crossEmptyRight = testRelation1.join(testRelation2, Cross, None)
+        .groupBy($"b")($"b").analyze
+      val joinNode = Optimize.execute(crossEmptyRight).collectFirst { case j: Join => j }.get
+      assert(joinNode.left.isInstanceOf[PartialAggregate])
+      assert(!joinNode.right.isInstanceOf[PartialAggregate])
+
+      // All-DISTINCT aggregate deduplicates both join children.
+      val allDistinct = testRelation1.join(testRelation2, LeftOuter, Some($"a" === $"x"))
+        .groupBy($"y")(countDistinct($"c").as("cd")).analyze
+      assert(Optimize.execute(allDistinct).collect { case pa: PartialAggregate => pa }.size === 2)
     }
   }
 
@@ -126,8 +148,6 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
         $"x".int, AttributeReference("m", MapType(StringType, IntegerType))())
       val variantRight = LocalRelation($"x".int, AttributeReference("v", VariantType)())
       val doubleRight = LocalRelation($"x".int, AttributeReference("d", DoubleType)())
-      // Reference both sides in the non-equi conjunct so PushPredicateThroughJoin cannot push it
-      // below the join and prune the non-orderable/floating-point column out of `right.output`.
       Seq(
         (mapRight, $"a" === $"x" && EqualTo($"b", Size($"m"))),
         (variantRight, $"a" === $"x" && EqualTo($"b", If($"v".isNull, Literal(0), Literal(1)))),
@@ -155,7 +175,7 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
           testRelation1, testRelation2, joinType,
           Some((a === x) && (Rand(1L) > 0.5)), JoinHint.NONE)
 
-        assert(DeduplicateRightSideOfLeftSemiAntiJoin(originalQuery) === originalQuery)
+        assert(PushPartialDeduplication(originalQuery) === originalQuery)
       }
     }
   }
@@ -214,7 +234,6 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
         rk -> ColumnStat(distinctCount = Some(800), min = Some(1), max = Some(800),
           nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)))))
 
-    // Ratio 0.1 <= 0.5 pushes; ratio 0.8 > 0.5 skips; disabled (0.0) and non-semi joins skip.
     withSQLConf(
       SQLConf.CBO_ENABLED.key -> "true",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
@@ -232,7 +251,6 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
       }
     }
 
-    // Disabled (0.0) and useHashAggregation = false both skip pushdown.
     withSQLConf(
       SQLConf.CBO_ENABLED.key -> "true",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
@@ -249,7 +267,6 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
       assert(!Optimize.execute(lowPlan).exists(_.isInstanceOf[PartialAggregate]))
     }
 
-    // UserDefinedType column in right output is rejected by tryPartialDeduplicate.
     withSQLConf(defaultConfs: _*) {
       val udtAttr = AttributeReference("u", new TestUDT.MyDenseVectorUDT())()
       val udtRight = LocalRelation($"x".int, udtAttr)
@@ -266,29 +283,21 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
       val semiJoin = testRelation1
         .join(testRelation2.select($"x"), LeftSemi, Some($"a" === $"x")).analyze
 
-      // Plans rooted at `Subquery` (as `OptimizeSubqueries`'s early per-subquery pass presents
-      // them) must be returned unchanged so `MergeSubplans` compares unrewritten subqueries.
       val wrapped = Subquery(semiJoin, correlated = false)
-      assert(DeduplicateRightSideOfLeftSemiAntiJoin(wrapped) === wrapped)
+      assert(PushPartialDeduplication(wrapped) === wrapped)
 
-      // The exact same semi-join outside a `Subquery` root is deduplicated.
-      val direct = DeduplicateRightSideOfLeftSemiAntiJoin(semiJoin)
+      val direct = PushPartialDeduplication(semiJoin)
       assert(direct.exists(_.isInstanceOf[PartialAggregate]))
 
-      // A plan whose only LeftSemi join sits inside a ScalarSubquery still passes the early
-      // `LEFT_SEMI_OR_ANTI_JOIN` pattern guard and gets deduplicated inside the subquery.
       val subAgg = semiJoin.groupBy()(count(1).as("c")).analyze
       val outer = Filter(ScalarSubquery(subAgg) > 0L, LocalRelation($"k".int))
-      val optOuter = DeduplicateRightSideOfLeftSemiAntiJoin(outer)
+      val optOuter = PushPartialDeduplication(outer)
       assert(optOuter.subqueriesAll.exists(_.exists(_.isInstanceOf[PartialAggregate])))
 
-      // `isAlreadyDeduplicated` skips both a non-Aggregate globally-unique child (`Distinct`,
-      // `distinctKeys.nonEmpty`) and a `Project` directly over a `PartialAggregate`.
       val distinctRight = Distinct(testRelation2.select($"x"))
       val qDistinctRight = testRelation1
         .join(distinctRight, LeftSemi, Some($"a" === $"x")).analyze
-      assert(!DeduplicateRightSideOfLeftSemiAntiJoin(qDistinctRight)
-        .exists(_.isInstanceOf[PartialAggregate]))
+      assert(!PushPartialDeduplication(qDistinctRight).exists(_.isInstanceOf[PartialAggregate]))
 
       val xAttr = testRelation2.output.head
       val projOverPa = Project(Seq(xAttr.as("x2")),
@@ -296,7 +305,7 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
       val qProjOverPa = Join(
         testRelation1, projOverPa, LeftSemi,
         Some(testRelation1.output.head === projOverPa.output.head), JoinHint.NONE)
-      assert(DeduplicateRightSideOfLeftSemiAntiJoin(qProjOverPa) === qProjOverPa)
+      assert(PushPartialDeduplication(qProjOverPa) === qProjOverPa)
     }
   }
 }

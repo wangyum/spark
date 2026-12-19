@@ -155,7 +155,7 @@ class SparkOptimizer(
         EliminateLimits),
       Batch("Partial Aggregation Optimization", Once,
         PushPartialAggregationThroughJoin,
-        DeduplicateRightSideOfLeftSemiAntiJoin),
+        PushPartialDeduplication),
       Batch("User Provided Optimizers", fixedPoint, experimentalMethods.extraOptimizations: _*),
       Batch("Replace CTE with Repartition", Once, ReplaceCTERefWithRepartition),
       Batch("Replace Repartition with CTE Reuse", Once, ReplaceRepartitionWithCTEReuse),

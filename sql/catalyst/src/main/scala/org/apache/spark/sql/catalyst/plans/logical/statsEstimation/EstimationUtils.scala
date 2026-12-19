@@ -17,10 +17,14 @@
 
 package org.apache.spark.sql.catalyst.plans.logical.statsEstimation
 
+import java.util.IdentityHashMap
+
+import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
+import scala.jdk.CollectionConverters._
 import scala.math.BigDecimal.RoundingMode
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeSet, EmptyRow, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeSet, BloomFilterMightContain, DynamicPruning, EmptyRow, Expression, ExprId, IsNotNull}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.types.{DecimalType, _}
@@ -501,4 +505,95 @@ object EstimationUtils {
     rightNdv: Double,
     leftNumRows: Double,
     rightNumRows: Double)
+
+  /**
+   * Estimates the reduction ratio (estimated output groups / input rows, capped at 1.0) of
+   * grouping `plan` by `groupingAttrs`, returning `1.0` when row-count or column NDV statistics
+   * are unavailable.
+   *
+   * Walks each attribute through projections, joins, and filters that do not directly constrain it
+   * back to its unscaled leaf statistics and applies Yao's finite-population occupancy formula
+   * `D0 * (1 - (1 - n / N0)^(N0 / D0))` to avoid the constant-ratio distortion of linear
+   * [[updateStat]] scaling. Columns originating from the same leaf relation are combined using
+   * exponential backoff (`d_1 * d_2^(1/2) * d_3^(1/4) ...` for `d_1 >= d_2 >= ...`) to model
+   * intra-table correlation, while columns from distinct leaf relations multiply independently.
+   */
+  def estimateGroupReductionRatio(
+      groupingAttrs: Seq[Attribute],
+      plan: LogicalPlan): Double = {
+    def constrainsAttr(cond: Expression, attr: Attribute): Boolean = cond match {
+      case And(l, r) => constrainsAttr(l, attr) || constrainsAttr(r, attr)
+      case _: IsNotNull | _: BloomFilterMightContain | _: DynamicPruning => false
+      case other => other.references.contains(attr)
+    }
+
+    def findLeaf(p: LogicalPlan): Option[LeafNode] = p match {
+      case leaf: LeafNode => Some(leaf)
+      case Filter(_, child) => findLeaf(child)
+      case Project(_, child) => findLeaf(child)
+      case _ => None
+    }
+
+    plan.stats.rowCount.filter(_ > 0).map { rows =>
+      val rowCount = rows.toDouble
+      val perOriginNdvs = new IdentityHashMap[LogicalPlan, mutable.HashMap[ExprId, Double]]()
+
+      def recordNdv(attr: Attribute, p: LogicalPlan): Boolean = p match {
+        case Project(projectList, child) =>
+          projectList.find(_.exprId == attr.exprId) match {
+            case Some(Alias(e, _)) if e.deterministic && e.references.isEmpty =>
+              true
+            case Some(Alias(e, _)) if e.deterministic && e.references.size == 1 =>
+              recordNdv(e.references.head, child)
+            case Some(_: Alias) =>
+              false
+            case _ =>
+              recordNdv(attr, child)
+          }
+        case Filter(cond, child) if !constrainsAttr(cond, attr) =>
+          recordNdv(attr, child)
+        case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
+          recordNdv(attr, left)
+        case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
+          recordNdv(attr, right)
+        case _ =>
+          val ndvOpt = for {
+            originRows <- p.stats.rowCount if originRows > 0
+            stat <- p.stats.attributeStats.get(attr)
+            distinctCount <- stat.distinctCount
+          } yield {
+            val adjusted =
+              if (stat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
+            val n0 = originRows.toDouble
+            val d0 = adjusted.toDouble.min(n0)
+            val expected = if (rowCount < n0 && d0 > 1.0 && d0 < n0) {
+              d0 * (1.0 - math.pow(1.0 - rowCount / n0, n0 / d0))
+            } else {
+              d0.min(rowCount)
+            }
+            (findLeaf(p).getOrElse(p), expected)
+          }
+          ndvOpt.exists { case (origin, d) =>
+            val ndvs = perOriginNdvs.computeIfAbsent(origin, _ => mutable.HashMap.empty)
+            ndvs(attr.exprId) = ndvs.get(attr.exprId).fold(d)(_.min(d))
+            true
+          }
+      }
+
+      if (!groupingAttrs.forall(recordNdv(_, plan))) {
+        return 1.0
+      }
+      val estimatedGroups = perOriginNdvs.values().asScala.foldLeft(1.0) { (acc, ndvs) =>
+        val sorted = ndvs.values.toSeq.sortBy(-_)
+        var weight = 1.0
+        var combined = 1.0
+        sorted.foreach { d =>
+          combined *= math.pow(d.max(1.0), weight)
+          weight *= 0.5
+        }
+        acc * combined
+      }
+      (estimatedGroups / rowCount).min(1.0)
+    }.getOrElse(1.0)
+  }
 }

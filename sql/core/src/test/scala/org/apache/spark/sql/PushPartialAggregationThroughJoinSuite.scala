@@ -1273,7 +1273,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       }
 
       // EXPLAIN observability: integral TRY_SUM preserves "try_sum" alias in PartialAggregate
-      // and MergeBuffer.toString preserves "; mult=" in EXPLAIN FORMATTED.
+      // and MergeBuffer renders "merge_try_sum(" with visible 128-bit scaling in EXPLAIN FORMATTED.
       withPushConf(ratio = 1.0, ansi = true) {
         val tryDf = sql(
           """
@@ -1283,7 +1283,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           """.stripMargin)
         val explained = tryDf.queryExecution.explainString(FormattedMode)
         assert(explained.contains("partial_try_sum"), explained)
-        assert(explained.contains("merge_try_sum(") && explained.contains("; mult="), explained)
+        assert(explained.contains("merge_try_sum(") && explained.contains("scale128HighExact"),
+          explained)
       }
     }
   }

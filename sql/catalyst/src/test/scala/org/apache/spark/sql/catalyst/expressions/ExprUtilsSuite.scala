@@ -755,7 +755,7 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       "IntegralDivide", "Multiply", "Pmod", "Remainder", "Subtract", "UnaryMinus", "UnscaledValue"))
   }
 
-  test("isTotalOperator: UnscaledValue, overflow-free ANSI decimal arithmetic and constant divide") {
+  test("isTotalOperator: UnscaledValue, overflow-free ANSI decimal math and constant divide") {
     val ansiLoss = NumericEvalContext(EvalMode.ANSI, allowDecimalPrecisionLoss = true)
     val ansiNoLoss = NumericEvalContext(EvalMode.ANSI, allowDecimalPrecisionLoss = false)
     val d = AttributeReference("d", DoubleType)()

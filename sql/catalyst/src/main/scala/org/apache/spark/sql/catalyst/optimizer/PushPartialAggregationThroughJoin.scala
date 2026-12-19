@@ -20,82 +20,54 @@ package org.apache.spark.sql.catalyst.optimizer
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.optimizer.PushPartialDeduplication._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
-import org.apache.spark.sql.catalyst.plans._
+import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegralType, NumericType}
 
 /**
  * Pushes map-side-only [[PartialAggregate]] operator(s) below one or both sides of an inner
- * equi-join (or a group-only [[PartialAggregate]] below each side of a distinct-only aggregate
- * over an inner, outer, or cross join) to shrink the join's input before it runs.
- *
- * For an inner equi-join where each aggregate function references columns from at most one side:
+ * equi-join directly beneath an [[Aggregate]] whose aggregate functions are all splittable and
+ * each references columns from at most one side:
  *  - Any side whose CBO reduction ratio meets the threshold receives a native `Partial`-mode
  *    [[PartialAggregate]] emitting its own side's aggregation buffers (and, if the opposite side
  *    has non-idempotent aggregates, a `partial_count(1)` row multiplicity).
- *  - This covers all three beneficial shapes seamlessly: pushing the aggregate-owning side (star
- *    join fact table), pushing the opposite non-aggregate side (e.g. an M:N dimension table with
- *    high join-key duplication that would otherwise explode the join), or pushing both sides.
- *  - The original [[Aggregate]] above the join wraps affected aggregate functions in
- *    [[MergeBuffer]] (with optional multiplicity from the opposite side) to merge and finalize
- *    buffers without introducing a second logical aggregate operator.
+ *  - This covers pushing the aggregate-owning side (star-join fact table), pushing the opposite
+ *    non-aggregate side (e.g. an M:N dimension table with high join-key duplication), or both.
+ *  - The outer [[Aggregate]] merges pre-aggregated buffers (and scales by opposite-side
+ *    multiplicity when needed) via [[SplittableAggregate]] and [[MergeBuffer]] without introducing
+ *    a second logical aggregate operator.
+ *
+ * Duplicate-agnostic join deduplication (all-`DISTINCT` aggregates over inner/outer/cross joins
+ * and `LeftSemi`/`LeftAnti` right sides) is handled separately by [[PushPartialDeduplication]].
  */
 object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
-  with PartialAggregationHelper {
+  with AliasHelper
+  with JoinSelectionHelper {
 
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.partialAggregationOptimizationEnabled ||
         !conf.useHashAggregation ||
         plan.isInstanceOf[Subquery] ||
         !plan.containsAllPatterns(AGGREGATE, JOIN)) {
-      // `OptimizeSubqueries` eagerly runs the full optimizer (including this rule) on each
-      // subquery, wrapped in a `Subquery` node, well before `MergeSubplans` sees the main plan.
-      // Pushing partial aggregation into a subquery at that point, independently of any sibling
-      // subquery sharing the same join, can prevent `MergeSubplans` from merging them. Skip here
-      // and defer to the explicit subquery traversal below, which runs once the main plan (and
-      // therefore every sibling subquery) is visible, after `MergeSubplans` has run.
+      // Defer during `OptimizeSubqueries`'s early per-subquery pass (rooted at `Subquery`) so
+      // `MergeSubplans` sees unrewritten sibling subqueries; the main-plan pass traverses them.
       return plan
     }
 
     val dppProtected = dppProtectedPlans(plan)
 
     transformUpSkippingDppBuildPlans(plan, _.containsAllPatterns(AGGREGATE, JOIN)) {
-      // Skip a join that already has a PartialAggregate child (from an earlier application of
-      // this rule) to guarantee Once-batch idempotence; per-side uniqueness / existing Aggregate
-      // children are checked independently per side in `eligibleBenefitRatio` /
-      // `tryPartialDeduplicate` so an already-unique side does not block pushing the other side.
       case agg @ Aggregate(groupingExps, aggExps, JoinWithOptionalProject(projectListOpt, j), _)
           if isEligibleForPush(agg, groupingExps, aggExps, projectListOpt, j) =>
-        val aggExprs = collectAggregates(agg)
-        // Prefer inner equi-join pushdown first: on group-only inner equi-joins it handles
-        // mixed float/collated + exact sides and complex equi-join keys (e.g. `UPPER(f.s) = d.s`)
-        // that `tryPushDistinct` either skips on one side or deduplicates on raw columns. Fall
-        // back to `tryPushDistinct` for outer/cross/non-equi joins, all-DISTINCT aggregates,
-        // cross-side grouping expressions, or group-only inner equi-joins that cannot push above.
-        tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt, dppProtected)
-          .orElse(tryPushDistinct(agg, aggExprs, j, projectListOpt, dppProtected))
-          .getOrElse(agg)
-    }
-  }
-
-  /**
-   * Matches a [[Join]], optionally wrapped in a [[Project]], as a single shape so `apply` does not
-   * need separate branches for each.
-   */
-  private object JoinWithOptionalProject {
-    def unapply(plan: LogicalPlan): Option[(Option[Seq[NamedExpression]], Join)] = plan match {
-      case j: Join => Some((None, j))
-      case Project(projectList, j: Join) => Some((Some(projectList), j))
-      case _ => None
+        tryPushAggThroughJoin(agg, j, projectListOpt, dppProtected).getOrElse(agg)
     }
   }
 
@@ -113,55 +85,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       projectListOpt.forall(_.forall(_.deterministic))
   }
 
-  // A broadcast hash join avoids shuffling the streamed side, so a partial aggregation before it
-  // only pays off when row-count statistics prove the join expands rows by more than 2x.
-  private def isSupportedJoin(join: Join): Boolean = {
-    !canPlanAsBroadcastHashJoin(join, conf) ||
-      join.stats.rowCount.exists { joinCnt =>
-        join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
-      }
-  }
-
-  // ===============================================================================================
-  // Distinct-only partial deduplication below joins (fallback)
-  // ===============================================================================================
-
-  private def tryPushDistinct(
-      agg: Aggregate,
-      aggExprs: Seq[AggregateExpression],
-      join: Join,
-      projectListOpt: Option[Seq[NamedExpression]],
-      dppProtected: Set[LogicalPlan]): Option[LogicalPlan] = {
-    join.joinType match {
-      case Inner | LeftOuter | RightOuter | FullOuter | Cross
-          if join.condition.forall(_.deterministic) && aggExprs.forall(_.isDistinct) =>
-        deduplicateJoinChildren(join, dppProtected).map { newJoin =>
-          agg.copy(child = projectListOpt.map(Project(_, newJoin)).getOrElse(newJoin))
-        }
-      case _ => None
-    }
-  }
-
-  /** None if neither side of `join` has a beneficial partial dedup, to avoid a no-op rebuild. */
-  private def deduplicateJoinChildren(
-      join: Join,
-      dppProtected: Set[LogicalPlan]): Option[Join] = {
-    def dedupSide(side: LogicalPlan): Option[PartialAggregate] =
-      if (dppProtected.contains(side.canonicalized)) None else tryPartialDeduplicate(side)
-    val newLeft = dedupSide(join.left)
-    val newRight = dedupSide(join.right)
-    if (newLeft.isEmpty && newRight.isEmpty) {
-      None
-    } else {
-      val newJoin =
-        join.copy(left = newLeft.getOrElse(join.left), right = newRight.getOrElse(join.right))
-      Option.when(preservesBroadcastPlan(join, newJoin, dppProtected))(newJoin)
-    }
-  }
-
-  // ===============================================================================================
-  // Partial aggregation pushdown through inner equi-joins (primary)
-  // ===============================================================================================
+  private case class SplitAgg(expr: AggregateExpression, spec: SplittableAggregate)
 
   private case class JoinSideInfo(
       name: String,
@@ -169,12 +93,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       joinKeys: Seq[Expression],
       projectList: Seq[NamedExpression],
       groupingExps: Seq[Attribute],
-      colAggs: Seq[AggregateExpression])
+      colAggs: Seq[SplitAgg])
 
   private case class PartialSideSpec(
       partialAggExprs: Seq[AggregateExpression],
       bufferAttrs: Seq[Attribute],
-      entryByKey: Map[Expression, (DeclarativeAggregate, Seq[Attribute])],
+      buffersByKey: Map[Expression, Seq[Attribute]],
       multAttr: Option[Attribute])
 
   private case class PushedJoinSide(
@@ -184,7 +108,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   private def tryPushAggThroughJoin(
       agg: Aggregate,
-      aggExprs: Seq[AggregateExpression],
       join: Join,
       projectListOpt: Option[Seq[NamedExpression]],
       dppProtected: Set[LogicalPlan]): Option[LogicalPlan] = {
@@ -193,17 +116,24 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           if join.condition.forall(_.deterministic) &&
             !join.condition.exists(_.containsPattern(PLAN_EXPRESSION)) &&
             ExtractEquiJoinKeys.nullSafeKeysWithNullDefault(leftKeys).isEmpty &&
-            agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
-            aggExprs.forall(isPushableAggExpr) =>
-        pushAggThroughJoin(
-          agg, aggExprs, projectListOpt, leftKeys, rightKeys, join, dppProtected)
+            agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) =>
+        val rawAggs = agg.aggregateExpressions.flatMap(_.collect {
+          case ae: AggregateExpression => ae
+        })
+        val splitAggs = rawAggs.flatMap(ae => SplittableAggregate.unapply(ae).map(SplitAgg(ae, _)))
+        if (splitAggs.size == rawAggs.size) {
+          pushAggThroughJoin(
+            agg, splitAggs, projectListOpt, leftKeys, rightKeys, join, dppProtected)
+        } else {
+          None
+        }
       case _ => None
     }
   }
 
   private def pushAggThroughJoin(
       agg: Aggregate,
-      aggExprs: Seq[AggregateExpression],
+      splitAggs: Seq[SplitAgg],
       projectListOpt: Option[Seq[NamedExpression]],
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
@@ -212,39 +142,38 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     // Stage 1: Partition projections, aggregates, and grouping keys cleanly by join side.
     val projectList = projectListOpt.getOrElse(join.output)
     val joinConditionRefs = join.condition.map(_.references.toSeq).getOrElse(Nil)
-    // Keep reference-free aliases (e.g. literal or scalar-subquery grouping keys) above the join
-    // rather than routing them into either side's PartialAggregate.
+    // Keep reference-free aliases (e.g. literal or scalar-subquery grouping keys) above the join.
     val (noRefProjectList, refProjectList) =
       (joinConditionRefs ++ projectList).distinctBy(_.exprId).partition(_.references.isEmpty)
     val (leftProjectList, rightProjectList, remainingProjectList) =
-      partitionBySide(refProjectList, join.left.outputSet, join.right.outputSet)
+      partitionBySide(refProjectList, join.left.outputSet, join.right.outputSet)(_.references)
     if (remainingProjectList.nonEmpty) {
       return None
     }
 
     val leftOut = AttributeSet(leftProjectList.map(_.toAttribute))
     val rightOut = AttributeSet(rightProjectList.map(_.toAttribute))
-    // Every column-referencing aggregate must belong strictly to a single side; zero-ref
-    // aggregates (e.g. COUNT(*)) are assigned to a pushed side once benefit ratios are computed.
-    val (noRefAggs, colAggs) = aggExprs.partition(_.references.isEmpty)
-    val (leftColAggs, rightColAggs, crossSideAggs) = partitionBySide(colAggs, leftOut, rightOut)
+    // Every column-referencing aggregate must belong strictly to one side; zero-ref aggregates
+    // (e.g. COUNT(*)) are assigned to a pushed side once benefit ratios are computed.
+    val (noRefAggs, colAggs) = splitAggs.partition(_.expr.references.isEmpty)
+    val (leftColAggs, rightColAggs, crossSideAggs) =
+      partitionBySide(colAggs, leftOut, rightOut)(_.expr.references)
     if (crossSideAggs.nonEmpty) {
       return None
     }
 
-    // Zero-ref aggregates will be evaluated on whichever side is pushed (before the join), so
-    // their arguments must be safe to evaluate unconditionally (e.g. reject COUNT(raise_error())).
-    if (!noRefAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
+    // Zero-ref aggregates evaluate before the join on a pushed side, so validate safety and buffer
+    // mutability up front.
+    if (!noRefAggs.forall(_.expr.aggregateFunction.children.forall(canPushUnconditionally))) {
       return None
     }
-    val noRefBufAttrs =
-      noRefAggs.flatMap(ae => toTargetFunction(ae.aggregateFunction).aggBufferAttributes)
+    val noRefBufAttrs = noRefAggs.flatMap(_.spec.targetFunction.aggBufferAttributes)
     if (!Aggregate.isAggregateBufferMutable(DataTypeUtils.fromAttributes(noRefBufAttrs))) {
       return None
     }
 
-    val (leftGroupingExps, rightGroupingExps, _) =
-      partitionBySide(agg.groupingExpressions.map(_.asInstanceOf[Attribute]), leftOut, rightOut)
+    val (leftGroupingExps, rightGroupingExps, _) = partitionBySide(
+      agg.groupingExpressions.map(_.asInstanceOf[Attribute]), leftOut, rightOut)(_.references)
     val leftSide =
       JoinSideInfo("left", join.left, leftKeys, leftProjectList, leftGroupingExps, leftColAggs)
     val rightSide =
@@ -259,10 +188,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
 
     // Stage 3 & 4: Build pushed PartialAggregate side(s), verify broadcast join choice survives,
-    // and rewrite the outer Aggregate to merge partial buffers via MergeBuffer.
+    // and rewrite the outer Aggregate via SplittableAggregate / MergeBuffer.
     def tryBuild(pushLeft: Boolean, pushRight: Boolean): Option[LogicalPlan] = {
-      // Assign zero-ref aggregates (e.g. COUNT(*)) to a pushed side (preferring stronger
-      // reduction).
       val assignNoRefToLeft = if (pushLeft && pushRight) {
         leftBenefit.get <= rightBenefit.get
       } else {
@@ -272,9 +199,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       val rightAggs = if (assignNoRefToLeft) rightColAggs else rightColAggs ++ noRefAggs
 
       val pushedLeft = rewriteJoinSide(
-        leftSide, leftAggs, pushLeft, needMult = pushLeft && rightAggs.exists(needsMultiplicity))
+        leftSide, leftAggs, pushLeft,
+        needMult = pushLeft && rightAggs.exists(_.spec.needsMultiplicity))
       val pushedRight = rewriteJoinSide(
-        rightSide, rightAggs, pushRight, needMult = pushRight && leftAggs.exists(needsMultiplicity))
+        rightSide, rightAggs, pushRight,
+        needMult = pushRight && leftAggs.exists(_.spec.needsMultiplicity))
       val newCond = pushedLeft.joinKeys.zip(pushedRight.joinKeys)
         .map { case (l, r) => EqualTo(l, r): Expression }.reduceLeftOption(And)
       val newJoin = join.copy(left = pushedLeft.plan, right = pushedRight.plan, condition = newCond)
@@ -294,7 +223,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       }
 
       Some(rewriteFinalAggregate(
-        agg, aggExprs, leftAggs, pushedLeft, pushedRight, newJoin, baseProjectListOpt))
+        agg, splitAggs, leftAggs, pushedLeft, pushedRight, newJoin, baseProjectListOpt))
     }
 
     val pushLeft = leftBenefit.isDefined
@@ -318,28 +247,22 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def eligibleBenefitRatio(
       side: JoinSideInfo,
       dppProtected: Set[LogicalPlan]): Option[Double] = {
-    if (dppProtected.contains(side.plan.canonicalized) ||
+    if (isDppProtected(side.plan, dppProtected) ||
         !side.joinKeys.forall(canPushUnconditionally) ||
         !side.projectList.forall(e => canPushUnconditionally(trimAliases(e))) ||
-        !side.colAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
+        !side.colAggs.forall(_.expr.aggregateFunction.children.forall(canPushUnconditionally))) {
       return None
     }
     // Guard against SortAggregateExec fallback (e.g. MIN/MAX/FIRST/LAST on StringType): a pushed
     // SortAggregateExec adds a full local SortExec with no adaptive partial aggregation bypass.
-    val bufAttrs =
-      side.colAggs.flatMap(ae => toTargetFunction(ae.aggregateFunction).aggBufferAttributes)
+    val bufAttrs = side.colAggs.flatMap(_.spec.targetFunction.aggBufferAttributes)
     if (!Aggregate.supportsHashAggregate(bufAttrs, side.joinKeys ++ side.groupingExps)) {
       return None
     }
     // Resolve grouping attributes through `side.projectList` back to underlying expressions of
-    // `side.plan` before checking uniqueness or column stats: `ProjectEstimation` does not
-    // propagate `ColumnStat` across complex alias expressions (e.g. from
-    // `PullOutGroupingExpressions`).
+    // `side.plan` before checking uniqueness or column stats.
     val groupSet = AttributeSet(side.groupingExps)
     val underlyingGroupingExps = side.projectList.filter(ne => groupSet.contains(ne.toAttribute))
-    // Check uniqueness against the actual expressions (unwrapping plain aliases, but not
-    // `.references`) so a many-to-one expression like `UPPER(a)` over a unique column `a` is
-    // not falsely treated as unique.
     val unwrappedGroupExps = underlyingGroupingExps.map {
       case Alias(child, _) => child
       case other => other
@@ -347,14 +270,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     if (isAlreadyReduced(side.plan, ExpressionSet(side.joinKeys ++ unwrappedGroupExps))) {
       return None
     }
-    val ratio = estimatedReductionRatio(
+    val ratio = EstimationUtils.estimateGroupReductionRatio(
       AttributeSet(side.joinKeys ++ underlyingGroupingExps).toSeq, side.plan)
     if (meetsBenefitRatio(ratio)) Some(ratio) else None
   }
 
   private def rewriteJoinSide(
       side: JoinSideInfo,
-      sideAggs: Seq[AggregateExpression],
+      sideAggs: Seq[SplitAgg],
       push: Boolean,
       needMult: Boolean): PushedJoinSide = {
     if (!push) {
@@ -385,13 +308,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val newJoinKeys = side.joinKeys.map {
       case a: Attribute => a
       case o =>
-        // 1. Reuse an existing grouping-key alias (e.g. from `PullOutGroupingExpressions`) so
-        //    `PartialAggregate` computes it once and join partitioning aligns with Aggregate.
+        // 1. Reuse an existing grouping-key alias (e.g. from `PullOutGroupingExpressions`).
         // 2. Keep `o` directly on the join when all its references are already exact grouping
         //    attributes, or when `o` is `NormalizeFloatingNumbers.normalize(a)` for a grouping
         //    attribute `a` (`PartialAggregate` planning normalizes floating-point grouping keys
-        //    with the same idempotent expression), avoiding a duplicate grouping key and keeping
-        //    join partitioning aligned with the outer Aggregate.
+        //    with the same idempotent expression), keeping join and Aggregate partitioning aligned.
         // 3. Otherwise pull `o` out once per distinct canonicalized expression.
         val keepOnJoin = o.references.nonEmpty &&
           o.references.subsetOf(availableGroupingAttrs) &&
@@ -412,93 +333,76 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   private def buildPartialSideSpec(
-      sideAggs: Seq[AggregateExpression],
+      sideAggs: Seq[SplitAgg],
       needMult: Boolean): PartialSideSpec = {
     val partialAggs = new ArrayBuffer[AggregateExpression]()
     val allBuffers = new ArrayBuffer[Attribute]()
-    val entryByKey = mutable.LinkedHashMap.empty[Expression, (DeclarativeAggregate, Seq[Attribute])]
+    val buffersByKey = mutable.LinkedHashMap.empty[Expression, Seq[Attribute]]
 
-    def addPartialAgg(ae: AggregateExpression): Seq[Attribute] = {
-      entryByKey.getOrElseUpdate(ae.canonicalized, {
-        val targetFn = toTargetFunction(ae.aggregateFunction)
+    def addPartialAgg(ae: AggregateExpression, targetFn: DeclarativeAggregate): Seq[Attribute] = {
+      buffersByKey.getOrElseUpdate(ae.canonicalized, {
         val partialAe = ae.copy(aggregateFunction = targetFn, mode = Partial)
         val bufferAttrs = targetFn.aggBufferAttributes.map(_.newInstance())
         partialAggs += partialAe
         allBuffers ++= bufferAttrs
-        (targetFn, bufferAttrs)
-      })._2
+        bufferAttrs
+      })
     }
 
-    sideAggs.foreach(addPartialAgg)
+    sideAggs.foreach(sa => addPartialAgg(sa.expr, sa.spec.targetFunction))
     val multAttr = Option.when(needMult) {
-      addPartialAgg(AggregateExpression(Count(Literal(1)), Complete, isDistinct = false)).head
+      val countOne = Count(Literal(1))
+      addPartialAgg(AggregateExpression(countOne, Complete, isDistinct = false), countOne).head
     }
-    PartialSideSpec(partialAggs.toSeq, allBuffers.toSeq, entryByKey.toMap, multAttr)
+    PartialSideSpec(partialAggs.toSeq, allBuffers.toSeq, buffersByKey.toMap, multAttr)
   }
 
   private def rewriteFinalAggregate(
       agg: Aggregate,
-      aggExprs: Seq[AggregateExpression],
-      leftAggs: Seq[AggregateExpression],
+      splitAggs: Seq[SplitAgg],
+      leftAggs: Seq[SplitAgg],
       pushedLeft: PushedJoinSide,
       pushedRight: PushedJoinSide,
       newJoin: Join,
       baseProjectListOpt: Option[Seq[NamedExpression]]): Aggregate = {
-    val leftAggKeySet = leftAggs.map(_.canonicalized).toSet
+    val leftAggKeySet = leftAggs.map(_.expr.canonicalized).toSet
     val leftMultAttr = pushedLeft.spec.flatMap(_.multAttr)
     val rightMultAttr = pushedRight.spec.flatMap(_.multAttr)
 
-    // Materialize every unpushed, multiplicity-scaled aggregate's non-leaf child (e.g. ScalaUDF or
-    // ScalarSubquery) once in `mergeChild` in deterministic order so `MergeBuffer.fromSingleRow`
-    // never duplicates it across buffer slots; precompute `rewrittenByKey` in a single pass so the
-    // tree transform below is a pure lookup.
-    val extraPostAliases = mutable.LinkedHashMap.empty[Expression, Alias]
+    // Materialize shared non-leaf expressions once in deterministic order: layer 1 holds unpushed
+    // single-row aggregate children (`_single_row_input`), layer 2 holds scaled buffer expressions
+    // referenced more than once in `mergeExpressions` (`_merged_buf`). Precompute `rewrittenByKey`
+    // eagerly so lazy `aggregateExpressions` never skip alias population.
+    val inputAliases = mutable.LinkedHashMap.empty[Expression, Alias]
+    val bufferAliases = mutable.LinkedHashMap.empty[Expression, Alias]
     val rewrittenByKey = mutable.HashMap.empty[Expression, AggregateExpression]
 
-    def rewriteAggExpr(ae: AggregateExpression): AggregateExpression = {
+    def materializeInput(e: Expression): Attribute =
+      inputAliases.getOrElseUpdate(e.canonicalized, Alias(e, "_single_row_input")()).toAttribute
+    def materializeBuffer(e: Expression): Attribute =
+      bufferAliases.getOrElseUpdate(e.canonicalized, Alias(e, "_merged_buf")()).toAttribute
+
+    splitAggs.foreach { case SplitAgg(ae, aggSpec) =>
       val key = ae.canonicalized
-      val (sideSpecOpt, otherMultAttr) = if (leftAggKeySet.contains(key)) {
-        (pushedLeft.spec, rightMultAttr)
-      } else {
-        (pushedRight.spec, leftMultAttr)
-      }
-
-      sideSpecOpt match {
-        // 1. Owning side was pushed: merge its pre-aggregated partial buffers (scaled by the
-        //    opposite side's multiplicity when non-idempotent).
-        case Some(spec) =>
-          val (targetFn, bufAttrs) = spec.entryByKey(key)
-          val multOpt = if (needsMultiplicity(ae)) otherMultAttr else None
-          val mergeFn = MergeBuffer.fromPartialBuffers(targetFn, bufAttrs, multOpt)
-          ae.copy(aggregateFunction = mergeFn, mode = Complete)
-
-        // 2. Owning side was NOT pushed and aggregate is idempotent (Min/Max/First/Last):
-        //    unchanged for any multiplicity m >= 1.
-        case None if !needsMultiplicity(ae) =>
-          ae
-
-        // 3. Owning side was NOT pushed and aggregate is non-idempotent: scale each unpushed row
-        //    by the opposite side's multiplicity `m`.
-        case None =>
-          val liftedFn = ae.aggregateFunction match {
-            case c: Count => c
-            case fn => fn.children match {
-              case Seq(child)
-                  if !child.isInstanceOf[Attribute] && !child.isInstanceOf[Literal] =>
-                val alias = extraPostAliases.getOrElseUpdate(
-                  child.canonicalized, Alias(child, "_single_row_input")())
-                fn.withNewChildren(Seq(alias.toAttribute)).asInstanceOf[AggregateFunction]
-              case _ => fn
-            }
-          }
-          val mergeFn = MergeBuffer.fromSingleRow(toTargetFunction(liftedFn), otherMultAttr.get)
-          ae.copy(aggregateFunction = mergeFn, mode = Complete)
-      }
+      rewrittenByKey.getOrElseUpdate(key, {
+        val (sideSpecOpt, otherMultAttr) = if (leftAggKeySet.contains(key)) {
+          (pushedLeft.spec, rightMultAttr)
+        } else {
+          (pushedRight.spec, leftMultAttr)
+        }
+        val newFn = sideSpecOpt match {
+          case Some(spec) =>
+            val multOpt = if (aggSpec.needsMultiplicity) otherMultAttr else None
+            aggSpec.mergeFromPartial(spec.buffersByKey(key), multOpt, materializeBuffer)
+          case None if !aggSpec.needsMultiplicity =>
+            ae.aggregateFunction
+          case None =>
+            aggSpec.mergeFromSingleRow(otherMultAttr.get, materializeInput, materializeBuffer)
+        }
+        ae.copy(aggregateFunction = newFn, mode = Complete)
+      })
     }
 
-    aggExprs.foreach { ae =>
-      rewrittenByKey.getOrElseUpdate(ae.canonicalized, rewriteAggExpr(ae))
-    }
     val newAggExprs = agg.aggregateExpressions.map { expr =>
       expr.transformDown {
         case ae: AggregateExpression => rewrittenByKey(ae.canonicalized)
@@ -506,60 +410,32 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
     val aggRefs = AttributeSet(agg.groupingExpressions ++ newAggExprs)
     // Prune and build only the Project(s) directly above `newJoin`, never running whole-plan
-    // `ColumnPruning` into `newJoin`'s children: rewriting a `COUNT` over an unpushed side can
-    // drop references to non-nullable arguments, and pruning that side would change its canonical
-    // form relative to a frozen DPP build plan.
-    val lowerNeeded = aggRefs ++ AttributeSet(extraPostAliases.values)
-    val lowerPlan = baseProjectListOpt match {
+    // `ColumnPruning` into `newJoin`'s children (which could reshape a DPP build plan).
+    val layer1Needed = aggRefs ++ AttributeSet(bufferAliases.values)
+    val baseNeeded = layer1Needed ++ AttributeSet(inputAliases.values)
+    val basePlan = baseProjectListOpt match {
       case Some(baseList) =>
-        collapseTopProject(baseList.filter(e => lowerNeeded.contains(e.toAttribute)), newJoin)
+        collapseTopProject(baseList.filter(e => baseNeeded.contains(e.toAttribute)), newJoin)
       case None => newJoin
     }
-    val upper = lowerPlan.output.filter(aggRefs.contains) ++ extraPostAliases.values
-    val mergeChild = collapseTopProject(upper, lowerPlan)
+    val layer1Plan = if (inputAliases.isEmpty) {
+      basePlan
+    } else {
+      collapseTopProject(
+        basePlan.output.filter(layer1Needed.contains) ++ inputAliases.values, basePlan)
+    }
+    val mergeChild = if (bufferAliases.isEmpty) {
+      if (layer1Plan.output.forall(aggRefs.contains)) layer1Plan
+      else collapseTopProject(layer1Plan.output.filter(aggRefs.contains), layer1Plan)
+    } else {
+      collapseTopProject(
+        layer1Plan.output.filter(aggRefs.contains) ++ bufferAliases.values, layer1Plan)
+    }
     agg.copy(aggregateExpressions = newAggExprs, child = mergeChild)
   }
 
-  // ===============================================================================================
-  // Plan & expression helpers
-  // ===============================================================================================
-
-  private def collectAggregates(a: Aggregate): Seq[AggregateExpression] = {
-    a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
-  }
-
-  // Conservative PartialAggregate stats keep child rowCount while sizing the output schema, which
-  // can either widen a side past `autoBroadcastJoinThreshold` (demoting BroadcastHashJoin to
-  // SortMergeJoin) or narrow a wide probe side below a DPP-protected build side (flipping which
-  // side is broadcast and breaking DPP broadcast reuse). Reject the rewrite in either case.
-  private def preservesBroadcastPlan(
-      oldJoin: Join,
-      newJoin: Join,
-      dppProtected: Set[LogicalPlan]): Boolean = {
-    getBroadcastHashJoinBuildSide(oldJoin, conf) match {
-      case None =>
-        // If pushing one side shrinks it below the static broadcast threshold while the opposite
-        // side is DPP-protected (eligible for AQE SMJ -> BHJ conversion), broadcasting the pushed
-        // side would preempt broadcasting the DPP build side and break DPP broadcast reuse.
-        getBroadcastHashJoinBuildSide(newJoin, conf) match {
-          case Some(BuildLeft) => !dppProtected.contains(oldJoin.right.canonicalized)
-          case Some(BuildRight) => !dppProtected.contains(oldJoin.left.canonicalized)
-          case None => true
-        }
-      case Some(oldBuildSide) =>
-        getBroadcastHashJoinBuildSide(newJoin, conf) match {
-          case None => false
-          case Some(newBuildSide) if newBuildSide != oldBuildSide =>
-            val oldBuildPlan = if (oldBuildSide == BuildLeft) oldJoin.left else oldJoin.right
-            !dppProtected.contains(oldBuildPlan.canonicalized)
-          case _ => true
-        }
-    }
-  }
-
   // Locally collapses a newly-created `Project(upper, child)` with an immediate `Project` child
-  // (and strips a no-op identity `Project`) without recursing into deeper descendants or touching
-  // unpushed join inputs.
+  // (and strips a no-op identity `Project`) without recursing into deeper descendants.
   private def collapseTopProject(
       upper: Seq[NamedExpression],
       child: LogicalPlan): LogicalPlan = {
@@ -584,52 +460,21 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     if (collapsed.projectList == collapsed.child.output) collapsed.child else collapsed
   }
 
-  private def partitionBySide[T <: Expression](
-      expressions: Seq[T],
+  private def partitionBySide[T](
+      items: Seq[T],
       leftOutput: AttributeSet,
-      rightOutput: AttributeSet): (Seq[T], Seq[T], Seq[T]) = {
-    val (leftExprs, rest) = expressions.partition(_.references.subsetOf(leftOutput))
-    val (rightExprs, remaining) = rest.partition(_.references.subsetOf(rightOutput))
-    (leftExprs, rightExprs, remaining)
-  }
-
-  private def isPushableAggExpr(ae: AggregateExpression): Boolean = ae match {
-    case AggregateExpression(fn, Complete, false, None, _) => fn match {
-      case Sum(e, _) => e.dataType.isInstanceOf[NumericType]
-      case Average(e, _) => e.dataType.isInstanceOf[NumericType]
-      case _: Count | _: Min | _: Max | _: First | _: Last => true
-      case _ => false
-    }
-    case _ => false
-  }
-
-  private def needsMultiplicity(ae: AggregateExpression): Boolean = ae.aggregateFunction match {
-    case _: Min | _: Max | _: First | _: Last => false
-    case _ => true
-  }
-
-  private def toTargetFunction(fn: AggregateFunction): DeclarativeAggregate = fn match {
-    case s @ Sum(child, evalContext)
-        if (evalContext.evalMode == EvalMode.ANSI || evalContext.evalMode == EvalMode.TRY) &&
-          s.dataType.isInstanceOf[IntegralType] =>
-      val deferred = CurrentOrigin.withOrigin(s.origin) {
-        DeferredIntegralSum(child, evalContext)
-      }
-      deferred.copyTagsFrom(s)
-      deferred
-    case other: DeclarativeAggregate => other
-    case other =>
-      throw SparkException.internalError(
-        s"Unsupported non-declarative aggregate function in PushPartialAggregationThroughJoin: " +
-          s"$other")
+      rightOutput: AttributeSet)(
+      refs: T => AttributeSet): (Seq[T], Seq[T], Seq[T]) = {
+    val (leftItems, rest) = items.partition(refs(_).subsetOf(leftOutput))
+    val (rightItems, remaining) = rest.partition(refs(_).subsetOf(rightOutput))
+    (leftItems, rightItems, remaining)
   }
 
   /**
    * Whether `expr` is safe to evaluate on every row of a pushed join side before the inner join
-   * filters any rows out. Delegates to [[ExprUtils.isTotalOperator]] (covering `NoThrow`
-   * expressions, `UnscaledValue(p <= 18)`, and overflow-free ANSI decimal arithmetic / constant
-   * division) and also accepts `If`/`CaseWhen` and `Upper`/`Lower` when all children qualify;
-   * those stay outside `ExprUtils.canEvaluateUnconditionally` so `ConstantPropagation` and
+   * filters any rows out. Delegates to [[ExprUtils.isTotalOperator]] and also accepts
+   * `If`/`CaseWhen` and `Upper`/`Lower` when all children qualify; those stay outside
+   * `ExprUtils.canEvaluateUnconditionally` so `ConstantPropagation` and
    * `InferFiltersFromConstraints` keep their existing invariants.
    */
   private def canPushUnconditionally(expr: Expression): Boolean =

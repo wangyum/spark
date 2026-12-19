@@ -1801,7 +1801,7 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
     withTempView("semi_hc_l", "semi_hc_r") {
       spark.range(0, 200, 1, 2).selectExpr("id").createOrReplaceTempView("semi_hc_l")
       // Use a distinct non-Range-distinctKeys right side (`id % 1000` on 201 rows -> 201 unique
-      // keys, different canonical plan from `semi_hc_l`) so DeduplicateRightSideOfLeftSemiAntiJoin
+      // keys, different canonical plan from `semi_hc_l`) so PushPartialDeduplication
       // pushes a group-only PartialAggregate that adaptive pass-through then bypasses.
       spark.range(0, 201, 1, 2).selectExpr("id % 1000 as id").createOrReplaceTempView("semi_hc_r")
       val semiQ = "SELECT l.id FROM semi_hc_l l LEFT SEMI JOIN semi_hc_r r ON l.id = r.id"

@@ -78,7 +78,7 @@ class PushPartialAggregationThroughJoinSuite
         DecimalAggregates) ::
       Batch("Partial Aggregation Optimization", Once,
         PushPartialAggregationThroughJoin,
-        DeduplicateRightSideOfLeftSemiAntiJoin) :: Nil
+        PushPartialDeduplication) :: Nil
   }
 
   private val rowCount = BigInt(1000)
@@ -174,7 +174,12 @@ class PushPartialAggregationThroughJoinSuite
         val mergeBuffers = mergeAggs(optDual).head.aggregateExpressions.flatMap(_.collect {
           case mb: MergeBuffer => mb
         })
-        assert(mergeBuffers.size === 3 && mergeBuffers.forall(_.multiplicity.isDefined))
+        assert(mergeBuffers.size === 3)
+        // Both sides emit multiplicity partial_count(1) and all 3 buffers are scaled by them.
+        assert(joinDual.left.asInstanceOf[PartialAggregate].aggregateExpressions
+          .exists(_.aggregateFunction.isInstanceOf[Count]))
+        assert(joinDual.right.asInstanceOf[PartialAggregate].aggregateExpressions
+          .exists(_.aggregateFunction.isInstanceOf[Count]))
         // MergeBuffer forwards defaultResult (Some(0L) for Count, None for Sum).
         assert(mergeBuffers.exists(mb =>
           mb.aggFunc.isInstanceOf[Count] && mb.defaultResult == Some(Literal(0L))))
@@ -419,10 +424,11 @@ class PushPartialAggregationThroughJoinSuite
       val leftPa = joinNode.left.asInstanceOf[PartialAggregate]
       val rightPa = joinNode.right.asInstanceOf[PartialAggregate]
       val countMb = mergeAggs(opt).head.aggregateExpressions.flatMap(_.collect {
-        case mb @ MergeBuffer(_: Count, _, _) => mb
+        case mb @ MergeBuffer(_: Count, _) => mb
       }).head
-      assert(rightPa.bufferAttributes.contains(countMb.bufferExprs.head))
-      assert(leftPa.bufferAttributes.contains(countMb.multiplicity.get))
+      val Multiply(cntBuf: Attribute, multBuf: Attribute, _) = countMb.bufferExprs.head
+      assert(rightPa.bufferAttributes.contains(cntBuf))
+      assert(leftPa.bufferAttributes.contains(multBuf))
 
       // DeduplicateRelations must renew PartialAggregate.bufferAttributes on cloned plans.
       val cloned = DeduplicateRelations.deduplicateRight(opt, opt)
@@ -858,7 +864,7 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     // 2. Subquery inside a DPP-protected broadcast build side must not be rewritten by either
-    //    PushPartialAggregationThroughJoin or DeduplicateRightSideOfLeftSemiAntiJoin.
+    //    PushPartialAggregationThroughJoin or PushPartialDeduplication.
     val (rk, rv, qk, sk, lk) = (attr("rk"), attr("rv"), attr("qk"), attr("sk"), attr("lk"))
     val rRel = statsPlan(rowCount, 16, rk -> Some(colStat(10)), rv -> None)
     val qRel = statsPlan(rowCount, 16, qk -> Some(colStat(10)))
@@ -883,7 +889,7 @@ class PushPartialAggregationThroughJoinSuite
 
       // LeftSemi join inside a subquery on a DPP-protected broadcast build side. `sRel` is
       // larger than the 10 MB broadcast threshold (while `filteredSemiBuild` stays broadcastable)
-      // so `DeduplicateRightSideOfLeftSemiAntiJoin` would otherwise deduplicate `sRel` if DPP
+      // so `PushPartialDeduplication` would otherwise deduplicate `sRel` if DPP
       // protection did not block it.
       val plainSemi = lRel.join(sRel, LeftSemi, Some(lk === sk))
       assert(partialAggs(Optimize.execute(plainSemi)).size === 1)
@@ -1396,16 +1402,16 @@ class PushPartialAggregationThroughJoinSuite
         "pushing probe side into a static BHJ build side must not preempt AQE DPP build side")
     }
 
-    // 5. DeduplicateRightSideOfLeftSemiAntiJoin respects AQE DPP protection too.
+    // 5. PushPartialDeduplication respects AQE DPP protection too.
     val semiQ = bigFact.where(dpp).join(largeDim, LeftSemi, Some(fk === dk))
     withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
         extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
-      assert(partialAggs(DeduplicateRightSideOfLeftSemiAntiJoin(semiQ)).isEmpty,
+      assert(partialAggs(PushPartialDeduplication(semiQ)).isEmpty,
         "LeftSemi right side eligible for AQE broadcast DPP reuse must stay undeduplicated")
     }
     withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
         extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
-      assert(partialAggs(DeduplicateRightSideOfLeftSemiAntiJoin(semiQ)).size === 1,
+      assert(partialAggs(PushPartialDeduplication(semiQ)).size === 1,
         "LeftSemi right side with AQE off and size > threshold should deduplicate")
     }
   }
@@ -1514,7 +1520,7 @@ class PushPartialAggregationThroughJoinSuite
     withPushConf(ratio = 0.05) {
       val dupRight = Project(Seq(dk, dk), dim)
       val semi = Join(fact, dupRight, LeftSemi, Some(fk === dk), JoinHint.NONE)
-      val optSemi = DeduplicateRightSideOfLeftSemiAntiJoin(semi)
+      val optSemi = PushPartialDeduplication(semi)
       val pa = optSemi.collectFirst { case p: PartialAggregate => p }
       assert(pa.isDefined && pa.get.groupingExpressions.size === 1,
         s"expected single-key PartialAggregate over duplicate ExprId output: $optSemi")
