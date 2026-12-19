@@ -1415,6 +1415,53 @@ class PushPartialAggregationThroughJoinSuite
         jMixed.right.isInstanceOf[PartialAggregate],
         s"expected both sides pushed on mixed Double/Int group-only equi-join: $jMixed")
 
+      // Normalized floating-point join key matching a grouping attribute stays on the join
+      // (both scalar Double and Struct containing Double), avoiding a duplicate `_pullout_*` key;
+      // a complex expression over the float attribute (e.g. `d + 1.0`) still pulls out via Tier 3.
+      val (dl, dr) = (AttributeReference("dl", DoubleType)(),
+        AttributeReference("dr", DoubleType)())
+      val vl = AttributeReference("vl", LongType)()
+      val normDl = NormalizeFloatingNumbers.normalize(dl)
+      val normDr = NormalizeFloatingNumbers.normalize(dr)
+      val fpSameKeyQ = Aggregate(
+        Seq(dl), Seq(dl, Alias(sum(vl), "s")()),
+        LocalRelation(dl, vl).join(LocalRelation(dr), Inner, Some(EqualTo(normDl, normDr))))
+      val fpSameKeyJ = PushPartialAggregationThroughJoin(fpSameKeyQ)
+        .collectFirst { case j: Join => j }.get
+      val fpLeftPa = fpSameKeyJ.left.asInstanceOf[PartialAggregate]
+      assert(fpLeftPa.groupingExpressions === Seq(dl))
+      assert(fpSameKeyJ.condition.exists(_.exists(_.isInstanceOf[KnownFloatingPointNormalized])))
+
+      val stType = StructType(Seq(StructField("d", DoubleType), StructField("i", IntegerType)))
+      val (sl, sr) = (AttributeReference("sl", stType)(), AttributeReference("sr", stType)())
+      val stSameKeyQ = Aggregate(
+        Seq(sl), Seq(sl, Alias(sum(vl), "s")()),
+        LocalRelation(sl, vl).join(LocalRelation(sr), Inner,
+          Some(EqualTo(
+            NormalizeFloatingNumbers.normalize(sl), NormalizeFloatingNumbers.normalize(sr)))))
+      val stSameKeyJ = PushPartialAggregationThroughJoin(stSameKeyQ)
+        .collectFirst { case j: Join => j }.get
+      assert(stSameKeyJ.left.asInstanceOf[PartialAggregate].groupingExpressions === Seq(sl))
+
+      val fpExprKeyQ = Aggregate(
+        Seq(dl), Seq(dl, Alias(sum(vl), "s")()),
+        LocalRelation(dl, vl).join(LocalRelation(dr), Inner,
+          Some(EqualTo(NormalizeFloatingNumbers.normalize(Add(dl, Literal(1.0))), normDr))))
+      val fpExprKeyJ = PushPartialAggregationThroughJoin(fpExprKeyQ)
+        .collectFirst { case j: Join => j }.get
+      assert(fpExprKeyJ.left.asInstanceOf[PartialAggregate].groupingExpressions.size === 2)
+
+      // Exact Int key cast to Double and wrapped by NormalizeFloatingNumbers still stays on join.
+      val il = AttributeReference("il", IntegerType)()
+      val castKeyQ = Aggregate(
+        Seq(il), Seq(il, Alias(sum(vl), "s")()),
+        LocalRelation(il, vl).join(LocalRelation(dr), Inner,
+          Some(EqualTo(
+            NormalizeFloatingNumbers.normalize(Cast(il, DoubleType)), normDr))))
+      val castKeyJ = PushPartialAggregationThroughJoin(castKeyQ)
+        .collectFirst { case j: Join => j }.get
+      assert(castKeyJ.left.asInstanceOf[PartialAggregate].groupingExpressions === Seq(il))
+
       val bothNonExact = Aggregate(
         Seq(dblL, colR), Seq(dblL, colR),
         LocalRelation(fk, dblL).join(LocalRelation(dk, colR), Inner, Some(fk === dk)))

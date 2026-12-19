@@ -19,7 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.SparkArithmeticException
 import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, Cast,
-  DynamicPruningExpression}
+  DynamicPruningExpression, KnownFloatingPointNormalized}
 import org.apache.spark.sql.catalyst.expressions.aggregate.MergeBuffer
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, PartialAggregate}
 import org.apache.spark.sql.execution.{FileSourceScanExec, FormattedMode, InSubqueryExec,
@@ -500,10 +500,39 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           |GROUP BY fp_fact.g, fp_fact.g, fp_dim.label
         """.stripMargin
       val fpBase = runBaseline(fpQ)
-      withPushConf() {
+      val fpGroupKeyQ =
+        "SELECT fp_fact.k, SUM(fp_fact.v) FROM fp_fact JOIN fp_dim ON fp_fact.k = fp_dim.k " +
+          "GROUP BY fp_fact.k"
+      val fpGroupKeyBase = runBaseline(fpGroupKeyQ)
+      withPushConf(extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
         val dfFp = sql(fpQ)
         assert(countPartialAggregates(dfFp.queryExecution.optimizedPlan) === 2)
         checkAnswer(dfFp, fpBase)
+
+        // Float join key == GROUP BY key: keep `NormalizeNaNAndZero(k)` on the join so
+        // `PartialAggregate` groups by a single key `k` (no duplicate `_pullout_left` or double
+        // normalization) and never introduces more post-join shuffles than baseline.
+        val dfFpKey = sql(fpGroupKeyQ)
+        val fpKeyJoin = dfFpKey.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        val leftPa = fpKeyJoin.left.asInstanceOf[PartialAggregate]
+        assert(leftPa.groupingExpressions.size === 1 && leftPa.groupingExpressions.head.name == "k",
+          s"expected single grouping key `k` without _pullout duplicate: $leftPa")
+        assert(fpKeyJoin.condition.exists(
+          _.exists(_.isInstanceOf[KnownFloatingPointNormalized])))
+        checkAnswer(dfFpKey, fpGroupKeyBase)
+
+        def postJoinShuffles(df: DataFrame): Int = {
+          val plan = df.queryExecution.executedPlan
+          val join = collectFirst(plan) { case j: BaseJoinExec => j }.get
+          collect(plan) { case e: ShuffleExchangeLike => e }.size -
+            collect(join) { case e: ShuffleExchangeLike => e }.size
+        }
+        val pushedShuffles = postJoinShuffles(dfFpKey)
+        val baseShuffles = withSQLConf(
+          SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> "-1.0") {
+          postJoinShuffles(sql(fpGroupKeyQ))
+        }
+        assert(pushedShuffles === baseShuffles)
 
         val dfCol = sql("SELECT col_dim.d, SUM(col_fact.v), COUNT(*) FROM col_fact JOIN col_dim " +
           "ON col_fact.k = col_dim.k GROUP BY col_dim.d")

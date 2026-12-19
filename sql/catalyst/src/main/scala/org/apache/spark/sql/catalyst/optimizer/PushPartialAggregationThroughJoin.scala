@@ -388,16 +388,20 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         // 1. Reuse an existing grouping-key alias (e.g. from `PullOutGroupingExpressions`) so
         //    `PartialAggregate` computes it once and join partitioning aligns with Aggregate.
         // 2. Keep `o` directly on the join when all its references are already exact grouping
-        //    attributes, avoiding a redundant grouping key and keeping original column
-        //    partitioning/ordering intact.
+        //    attributes, or when `o` is `NormalizeFloatingNumbers.normalize(a)` for a grouping
+        //    attribute `a` (`PartialAggregate` planning normalizes floating-point grouping keys
+        //    with the same idempotent expression), avoiding a duplicate grouping key and keeping
+        //    join partitioning aligned with the outer Aggregate.
         // 3. Otherwise pull `o` out once per distinct canonicalized expression.
+        val keepOnJoin = o.references.nonEmpty &&
+          o.references.subsetOf(availableGroupingAttrs) &&
+          (o.references.forall(a => hasExactKeyRepresentation(a.dataType)) ||
+            (o.isInstanceOf[KnownFloatingPointNormalized] && o.references.size == 1 &&
+              o.semanticEquals(NormalizeFloatingNumbers.normalize(o.references.head))))
         groupingAliases
           .find(a => a.child.semanticEquals(o) && a.dataType == o.dataType)
           .map(_.toAttribute)
-          .orElse(Option.when(
-            o.references.nonEmpty &&
-              o.references.subsetOf(availableGroupingAttrs) &&
-              o.references.forall(a => hasExactKeyRepresentation(a.dataType)))(o))
+          .orElse(Option.when(keepOnJoin)(o))
           .getOrElse {
             complexJoinKeyMap
               .getOrElseUpdate(o.canonicalized, Alias(o, s"_pullout_${side.name}")())
