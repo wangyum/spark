@@ -106,20 +106,8 @@ case class Count(children: Seq[Expression]) extends DeclarativeAggregate
 
   override def needsMultiplicity: Boolean = true
 
-  override def scalePartialBuffers(
-      bufferExprs: Seq[Expression],
-      mult: Expression): Seq[Expression] =
+  override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] =
     Seq(SplittableAggregate.scaleCount(this, bufferExprs.head, mult))
-
-  override def scaleSingleRow(
-      mults: Seq[Expression],
-      materializeInput: Expression => Attribute,
-      materializeBuffer: Expression => Attribute): AggregateFunction = {
-    val singleCount = children.filter(_.nullable).map(IsNull).reduceOption(Or)
-      .map(If(_, Literal(0L), mults.head)).getOrElse(mults.head)
-    val scaled = mults.tail.foldLeft[Seq[Expression]](Seq(singleCount))(scalePartialBuffers)
-    MergeBuffer.of(this, scaled)
-  }
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Count =
     copy(children = newChildren)

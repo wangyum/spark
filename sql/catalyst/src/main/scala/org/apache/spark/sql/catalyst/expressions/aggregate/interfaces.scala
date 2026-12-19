@@ -449,11 +449,14 @@ abstract class DeclarativeAggregate
 }
 
 /**
- * A [[DeclarativeAggregate]] that can be split into a partial aggregation phase and a downstream
- * merge phase via [[MergeBuffer]] (e.g. for eager aggregation pushdown through joins or
- * materialized view rollup/rewriting), optionally scaling partial buffers or unpushed single rows
- * by one or more positive `Long` row multiplicities `m >= 1`.
+ * A [[DeclarativeAggregate]] forming an N-semimodule over its aggregation buffer state:
+ *  - zero = `initialValues`
+ *  - combine = `mergeExpressions`
+ *  - single-row lift = `updateExpressions` evaluated from `initialValues`
+ *  - scalar multiplication = [[scaleBuffer]] (multiplying a buffer state by multiplicity `m >= 1`)
  *
+ * This single algebraic contract supports splitting aggregates across inner equi-joins,
+ * materialized view rollup/rewriting, and weighted partial merges via [[MergeBuffer]].
  * Idempotent aggregates (`Min`, `Max`, `First`, `Last`, `BitAndAgg`, `BitOrAgg`) inherit all
  * default behavior by simply mixing in this trait.
  */
@@ -471,32 +474,30 @@ private[sql] trait SplittableAggregate extends DeclarativeAggregate {
   /** Whether row multiplicity `m >= 1` affects the merged result. */
   def needsMultiplicity: Boolean = false
 
-  /** Scales pre-aggregated partial buffers (matching `partialAggregateFunction`) by `m >= 1`. */
-  def scalePartialBuffers(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] =
-    bufferExprs
+  /** Scales a buffer state (matching `partialAggregateFunction`) by `m >= 1`. */
+  def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] = bufferExprs
 
   /**
-   * Builds the post-merge `AggregateFunction` for an unaggregated single row scaled by one or more
-   * non-null `Long` multiplicities `mults` (non-empty).
+   * Builds the merge `AggregateFunction` consuming either pre-aggregated `bufferAttrs` (`Some`)
+   * or a lifted unaggregated single row (`None`), scaled by zero or more positive `Long`
+   * multiplicities `mults`.
    */
-  def scaleSingleRow(
+  final def mergeScaled(
+      bufferAttrsOpt: Option[Seq[Attribute]],
       mults: Seq[Expression],
       materializeInput: Expression => Attribute,
-      materializeBuffer: Expression => Attribute): AggregateFunction = this
-
-  /**
-   * Builds the merge `AggregateFunction` consuming `bufferAttrs` from a partial phase, optionally
-   * scaled by one or more positive `Long` multiplicities `mults`.
-   */
-  final def mergeFromPartial(
-      bufferAttrs: Seq[Attribute],
-      mults: Seq[Expression],
       materializeBuffer: Expression => Attribute): AggregateFunction = {
+    if (bufferAttrsOpt.isEmpty && (!needsMultiplicity || mults.isEmpty)) {
+      return this
+    }
     val targetFn = partialAggregateFunction
+    val initialBufs: Seq[Expression] = bufferAttrsOpt.getOrElse {
+      SplittableAggregate.liftSingleRow(targetFn, materializeInput)
+    }
     val scaled = if (needsMultiplicity && mults.nonEmpty) {
-      mults.foldLeft[Seq[Expression]](bufferAttrs)(scalePartialBuffers)
+      mults.foldLeft(initialBufs)(scaleBuffer)
     } else {
-      bufferAttrs
+      initialBufs
     }
     MergeBuffer.of(
       targetFn,
@@ -515,9 +516,6 @@ private[sql] object SplittableAggregate {
       Some(fn)
     case _ => None
   }
-
-  def castIfNeeded(e: Expression, dt: DataType): Expression =
-    if (e.dataType == dt) e else Cast(e, dt)
 
   def isLeafInput(e: Expression): Boolean =
     e.isInstanceOf[Attribute] || e.isInstanceOf[Literal]
@@ -542,6 +540,48 @@ private[sql] object SplittableAggregate {
     val scaled = CurrentOrigin.withOrigin(fn.origin)(Multiply(countExpr, m))
     scaled.copyTagsFrom(fn)
     scaled
+  }
+
+  /**
+   * Lifts a single unaggregated row into a 1-row partial buffer by substituting `initialValues`
+   * for `aggBufferAttributes` in `targetFn.updateExpressions` and simplifying zero identities.
+   * Any non-leaf child referenced more than once in `updateExpressions` is materialized once.
+   */
+  private def liftSingleRow(
+      targetFn: DeclarativeAggregate,
+      materializeInput: Expression => Attribute): Seq[Expression] = {
+    val newChildren = targetFn.children.map { c =>
+      if (isLeafInput(c)) {
+        c
+      } else {
+        val uses = targetFn.updateExpressions.map(_.collect {
+          case e if e.semanticEquals(c) => 1
+        }.sum).sum
+        if (uses > 1) materializeInput(c) else c
+      }
+    }
+    val liftedFn = if (newChildren == targetFn.children) {
+      targetFn
+    } else {
+      targetFn.withNewChildren(newChildren).asInstanceOf[DeclarativeAggregate]
+    }
+    val initMap = AttributeMap(liftedFn.aggBufferAttributes.zip(liftedFn.initialValues))
+    liftedFn.updateExpressions.map { expr =>
+      simplifyZeroInit(expr.transform { case a: Attribute => initMap.getOrElse(a, a) })
+    }
+  }
+
+  private def simplifyZeroInit(expr: Expression): Expression = expr.transformUp {
+    case And(Literal(true, BooleanType), r) => r
+    case And(l, Literal(true, BooleanType)) => l
+    case Coalesce(Seq(Literal(null, _), r)) => r
+    case Coalesce(Seq(l, Literal(null, _))) => l
+    case Add(Literal(0L, LongType), Literal(1L, LongType), _) => Literal(1L)
+    case Add(Literal(0L, LongType), r, _) if r.dataType == LongType => r
+    case DecimalAddNoOverflowCheck(Literal(d: Decimal, _), r, dt)
+        if d.isZero && r.dataType == dt => r
+    case If(Literal(false, BooleanType), _, f) => f
+    case If(Literal(true, BooleanType), t, _) => t
   }
 
   /**

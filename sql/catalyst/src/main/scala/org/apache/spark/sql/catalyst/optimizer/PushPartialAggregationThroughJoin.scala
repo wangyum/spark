@@ -538,15 +538,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         val otherMults = rebuilt.mults.collect {
           case (id, attr) if !ownerIdOpt.contains(id) => attr
         }
-        val newFn = ownerIdOpt match {
-          case Some(ownerId) =>
-            fn.mergeFromPartial(
-              rebuilt.pushedBuffers((ownerId, key)), otherMults, materializeBuffer)
-          case None if !fn.needsMultiplicity || otherMults.isEmpty =>
-            fn
-          case None =>
-            fn.scaleSingleRow(otherMults, materializeInput, materializeBuffer)
-        }
+        val bufferAttrsOpt = ownerIdOpt.map(id => rebuilt.pushedBuffers((id, key)))
+        val newFn = fn.mergeScaled(bufferAttrsOpt, otherMults, materializeInput, materializeBuffer)
         ae.copy(aggregateFunction = newFn, mode = Complete)
       })
     }

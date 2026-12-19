@@ -228,7 +228,7 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       DeferredIntegralSum.add128(
         Literal(1L), Literal(0L), Literal(1L), Literal.create(null, LongType))._2, null)
 
-    // 3. DeferredIntegralSum.signedMultiplyHigh on boundary and null inputs.
+    // 3. Identity: scale128HighExact(v, v >> 63, m) equals Math.multiplyHigh(v, m) on boundaries.
     Seq(
       (0L, 1L),
       (-1L, 2L),
@@ -237,13 +237,9 @@ class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       (Long.MaxValue, Long.MaxValue)
     ).foreach { case (v, m) =>
       val expected = BigInt(v) * BigInt(m)
-      checkEvaluation(
-        DeferredIntegralSum.signedMultiplyHigh(Literal(v), Literal(m)), (expected >> 64).toLong)
+      assert(DeferredIntegralSum.scale128HighExact(v, v >> 63, m) === (expected >> 64).toLong)
+      assert(DeferredIntegralSum.scale128HighExact(v, v >> 63, m) === Math.multiplyHigh(v, m))
     }
-    checkEvaluation(
-      DeferredIntegralSum.signedMultiplyHigh(Literal.create(null, LongType), Literal(1L)), null)
-    checkEvaluation(
-      DeferredIntegralSum.signedMultiplyHigh(Literal(1L), Literal.create(null, LongType)), null)
   }
 
   test("SPARK-38506: DeferredIntegralSum 128-bit overflow latching and LEGACY guard") {

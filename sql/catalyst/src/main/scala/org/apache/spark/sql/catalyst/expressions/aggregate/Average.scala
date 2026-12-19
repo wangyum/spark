@@ -139,34 +139,13 @@ case class Average(
 
   override def needsMultiplicity: Boolean = true
 
-  private def scaleAvgSum(v: Expression, m: Expression): Expression = sumDataType match {
-    case dt: DecimalType => SplittableAggregate.scaleDecimal(v, m, dt)
-    case _ => SplittableAggregate.scaleDouble(v, m)
-  }
-
-  override def scalePartialBuffers(
-      bufferExprs: Seq[Expression],
-      mult: Expression): Seq[Expression] = {
+  override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] = {
     val Seq(sumBuf, countBuf) = bufferExprs
-    Seq(scaleAvgSum(sumBuf, mult), SplittableAggregate.scaleCount(this, countBuf, mult))
-  }
-
-  override def scaleSingleRow(
-      mults: Seq[Expression],
-      materializeInput: Expression => Attribute,
-      materializeBuffer: Expression => Attribute): AggregateFunction = {
-    val c = if (SplittableAggregate.isLeafInput(child)) child else materializeInput(child)
-    val v = SplittableAggregate.castIfNeeded(if (c.nullable) KnownNotNull(c) else c, sumDataType)
-    val scaledSum = scaleAvgSum(v, mults.head)
-    val baseBufs = if (c.nullable) {
-      Seq(If(IsNull(c), Literal.default(sumDataType), scaledSum),
-        If(IsNull(c), Literal(0L), mults.head))
-    } else {
-      Seq(scaledSum, mults.head)
+    val scaledSum = sumDataType match {
+      case dt: DecimalType => SplittableAggregate.scaleDecimal(sumBuf, mult, dt)
+      case _ => SplittableAggregate.scaleDouble(sumBuf, mult)
     }
-    val scaled = mults.tail.foldLeft[Seq[Expression]](baseBufs)(scalePartialBuffers)
-    MergeBuffer.of(
-      this, SplittableAggregate.materializeSharedBuffers(this, scaled, materializeBuffer))
+    Seq(scaledSum, SplittableAggregate.scaleCount(this, countBuf, mult))
   }
 
   // The flag `useAnsiAdd` won't be shown in the `toString` or `toAggString` methods
