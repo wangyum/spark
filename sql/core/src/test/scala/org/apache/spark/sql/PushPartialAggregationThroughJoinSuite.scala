@@ -25,12 +25,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan
 import org.apache.spark.sql.execution.{FileSourceScanExec, FormattedMode, InSubqueryExec,
   ReusedSubqueryExec, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper,
-  BroadcastQueryStageExec}
+  BroadcastQueryStageExec, QueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec,
   SortAggregateExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ENSURE_REQUIREMENTS,
   ReusedExchangeExec, ShuffleExchangeLike}
-import org.apache.spark.sql.execution.joins.BaseJoinExec
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -1126,21 +1126,24 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         }
       }
 
-      // AQE dynamic SMJ -> BHJ DPP broadcast reuse: `dim` is statically ~72 KB (> 10 KB, SMJ) and
-      // drops to ~7 KB after wave 1, converting outer join to BHJ whose broadcast DPP reuses iff
-      // `dim` stays protected.
+      // AQE dynamic SMJ -> BHJ DPP broadcast reuse: `dim` is statically > 10 KB (SMJ) and drops
+      // below 10 KB after Wave 1, converting the outer join to BHJ whose broadcast DPP reuses iff
+      // `dim` stays protected. `d0` reuses `dim`'s sole Wave-1 shuffle stage (and joins `fact` on
+      // non-partition column `id` so only `dim` produces a DPP filter), establishing a strict
+      // causal barrier so `fact`'s stage cannot be scheduled before `dim` converts the outer join
+      // from SMJ to BHJ.
+      val dimSubquery =
+        """SELECT /*+ MERGE(d1, d2) */ d1.store_id, CONCAT(d1.region, d2.region) AS region
+          |FROM dpp_dim d1 JOIN dpp_dim d2 ON d1.store_id = d2.store_id
+          |WHERE d1.region = 'r0' AND CAST(d1.store_id AS STRING) = '0'
+          |  AND d2.region = 'r0' AND CAST(d2.store_id AS STRING) = '0'""".stripMargin
       val aqeSmjToBhjQ =
-        """
-          |SELECT /*+ BROADCAST(d0) */ dim.region, SUM(fact.v)
+        s"""
+          |SELECT /*+ BROADCAST(d0) */ dim.region, d0.region, SUM(fact.v)
           |FROM dpp_fact fact
-          |JOIN dpp_q d0 ON fact.store_id = d0.k
-          |JOIN (
-          |  SELECT /*+ MERGE(d1, d2) */ d1.store_id, d1.region
-          |  FROM dpp_dim d1 JOIN dpp_dim d2 ON d1.store_id = d2.store_id
-          |  WHERE d1.region = 'r0' AND CAST(d1.store_id AS STRING) = '0'
-          |    AND d2.region = 'r0' AND CAST(d2.store_id AS STRING) = '0'
-          |) dim ON fact.store_id = dim.store_id
-          |GROUP BY dim.region
+          |JOIN ($dimSubquery LIMIT 1) d0 ON fact.id >= d0.store_id
+          |JOIN ($dimSubquery) dim ON fact.store_id = dim.store_id
+          |GROUP BY dim.region, d0.region
         """.stripMargin
       val aqeSmjToBhjBase = runBaseline(aqeSmjToBhjQ,
         extra = Seq(
@@ -1154,7 +1157,21 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         val outerJoin = optPlan.collectFirst { case j: Join => j }.get
         assert(!outerJoin.right.exists(_.isInstanceOf[PartialAggregate]),
           s"AQE SMJ -> BHJ DPP build side must stay protected:\n$optPlan")
+        val initialPlan =
+          dfAqeDpp.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec].initialPlan
+        assert(collect(initialPlan) { case b: BroadcastHashJoinExec => b }.isEmpty,
+          s"expected outer join to start as SMJ before AQE re-optimization:\n$initialPlan")
         assertReusedDppBroadcast(dfAqeDpp, aqe = true)
+        val finalPlan = dfAqeDpp.queryExecution.executedPlan
+        assert(collect(finalPlan) { case b: BroadcastHashJoinExec => b }.nonEmpty,
+          s"expected AQE to convert outer SMJ to BHJ:\n$finalPlan")
+        val leafStages = collect(finalPlan) {
+          case q: QueryStageExec
+              if !q.plan.isInstanceOf[ReusedExchangeExec] &&
+                !q.plan.exists(_.isInstanceOf[QueryStageExec]) => q
+        }
+        assert(leafStages.size === 1,
+          s"expected a single shared Wave-1 stage for deterministic scheduling:\n$finalPlan")
         checkAnswer(dfAqeDpp, aqeSmjToBhjBase)
       }
       // Positive control: with exchange reuse off (no DPP protection), `dim` does push.
