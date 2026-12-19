@@ -25,10 +25,12 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DYNAMIC_PRUNING_SUBQUERY, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, UserDefinedType}
 
 /**
@@ -247,6 +249,9 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     if (!conf.exchangeReuseEnabled || !plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
       return Set.empty
     }
+    val aqeBroadcastEnabled = conf.adaptiveExecutionEnabled &&
+      conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
+        .getOrElse(conf.autoBroadcastJoinThreshold) >= 0
     val dppCanonicalPlans = mutable.HashSet.empty[LogicalPlan]
     val broadcastSides = new ArrayBuffer[LogicalPlan]()
     forEachNodeSkippingDpp(plan) {
@@ -259,10 +264,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
           case _ =>
         }
       case join: Join =>
-        getBroadcastHashJoinBuildSide(join, conf).foreach {
-          case BuildLeft => broadcastSides += join.left
-          case BuildRight => broadcastSides += join.right
-        }
+        broadcastSides ++= potentialBroadcastBuildSides(join, aqeBroadcastEnabled)
       case _ =>
     }
     if (dppCanonicalPlans.isEmpty) {
@@ -284,6 +286,35 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
         }
       }
       result.toSet
+    }
+  }
+
+  // Join sides that may become a `BroadcastHashJoinExec` build side: the statically selected side,
+  // or under AQE runtime broadcasting any equi-join side allowed by join type and hints.
+  private def potentialBroadcastBuildSides(
+      join: Join,
+      aqeBroadcastEnabled: Boolean): Seq[LogicalPlan] = {
+    def staticSide: Seq[LogicalPlan] = getBroadcastHashJoinBuildSide(join, conf).map {
+      case BuildLeft => join.left
+      case BuildRight => join.right
+    }.toSeq
+    if (!aqeBroadcastEnabled) {
+      return staticSide
+    }
+    join match {
+      case ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, _, _, _, _, hint)
+          if getBroadcastBuildSide(join, hintOnly = true, conf).isEmpty &&
+            !hintToSortMergeJoin(hint) &&
+            !hintToShuffleReplicateNL(hint) &&
+            getShuffleHashJoinBuildSide(join, hintOnly = true, conf).isEmpty &&
+            leftKeys.concat(rightKeys).forall(e => UnsafeRowUtils.isBinaryStable(e.dataType)) =>
+        Seq(
+          Option.when(canBuildBroadcastLeft(joinType) && !hintToNotBroadcastLeft(hint))(join.left),
+          Option.when(
+            canBuildBroadcastRight(joinType) && !hintToNotBroadcastRight(hint))(join.right)
+        ).flatten
+      case _ =>
+        staticSide
     }
   }
 

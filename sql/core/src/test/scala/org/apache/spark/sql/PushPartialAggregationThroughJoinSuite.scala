@@ -1237,6 +1237,61 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           checkAnswer(dfFlip, wideFlipBase)
         }
       }
+
+      // AQE dynamic SMJ -> BHJ DPP broadcast reuse: with static threshold = 10 KB, `dim`
+      // (`d1 JOIN d2` with opaque `CAST(store_id AS STRING) = '0'` filters) is estimated at
+      // ~72 KB > 10 KB so the outer join is statically planned as SMJ, while after wave 1 finishes
+      // `dim`'s size drops to ~7 KB <= 10 KB and AQE converts the outer join to BHJ on `dim`.
+      // `fact` waits for its broadcast join with `d0` before executing, so
+      // `PlanAdaptiveDynamicPruningFilters` reuses `dim`'s adaptive broadcast iff `dim` stays
+      // unwrapped.
+      val aqeSmjToBhjQ =
+        """
+          |SELECT /*+ BROADCAST(d0) */ dim.region, SUM(fact.v)
+          |FROM dpp_fact fact
+          |JOIN dpp_q d0 ON fact.store_id = d0.k
+          |JOIN (
+          |  SELECT /*+ MERGE(d1, d2) */ d1.store_id, d1.region
+          |  FROM dpp_dim d1 JOIN dpp_dim d2 ON d1.store_id = d2.store_id
+          |  WHERE d1.region = 'r0' AND CAST(d1.store_id AS STRING) = '0'
+          |    AND d2.region = 'r0' AND CAST(d2.store_id AS STRING) = '0'
+          |) dim ON fact.store_id = dim.store_id
+          |GROUP BY dim.region
+        """.stripMargin
+      val aqeSmjToBhjBase = runBaseline(aqeSmjToBhjQ,
+        extra = Seq(
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"${10L * 1024}",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true"))
+      withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024,
+          extra = Seq(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
+            SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true")) {
+        val dfAqeDpp = sql(aqeSmjToBhjQ)
+        val optPlan = dfAqeDpp.queryExecution.optimizedPlan
+        val outerJoin = optPlan.collectFirst { case j: Join => j }.get
+        assert(!outerJoin.right.exists(_.isInstanceOf[PartialAggregate]),
+          s"AQE SMJ -> BHJ DPP build side must stay protected:\n$optPlan")
+        assertReusedDppBroadcast(dfAqeDpp, aqe = true)
+        checkAnswer(dfAqeDpp, aqeSmjToBhjBase)
+      }
+      // Positive control: with exchange reuse off (no DPP protection), `dim` does push.
+      withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024,
+          extra = Seq(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
+            SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false")) {
+        val dfControl = sql(aqeSmjToBhjQ)
+        val optPlan = dfControl.queryExecution.optimizedPlan
+        val outerJoin = optPlan.collectFirst { case j: Join => j }.get
+        assert(outerJoin.right.exists(_.isInstanceOf[PartialAggregate]),
+          s"expected right side to push when DPP protection is off:\n$optPlan")
+        checkAnswer(dfControl, aqeSmjToBhjBase)
+      }
     }
   }
 

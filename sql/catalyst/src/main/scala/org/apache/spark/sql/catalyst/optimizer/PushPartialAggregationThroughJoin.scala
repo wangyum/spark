@@ -533,7 +533,15 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       newJoin: Join,
       dppProtected: Set[LogicalPlan]): Boolean = {
     getBroadcastHashJoinBuildSide(oldJoin, conf) match {
-      case None => true
+      case None =>
+        // If pushing one side shrinks it below the static broadcast threshold while the opposite
+        // side is DPP-protected (eligible for AQE SMJ -> BHJ conversion), broadcasting the pushed
+        // side would preempt broadcasting the DPP build side and break DPP broadcast reuse.
+        getBroadcastHashJoinBuildSide(newJoin, conf) match {
+          case Some(BuildLeft) => !dppProtected.contains(oldJoin.right.canonicalized)
+          case Some(BuildRight) => !dppProtected.contains(oldJoin.left.canonicalized)
+          case None => true
+        }
       case Some(oldBuildSide) =>
         getBroadcastHashJoinBuildSide(newJoin, conf) match {
           case None => false

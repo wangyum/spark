@@ -1297,6 +1297,104 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
+  test("DPP protection covers statically-SMJ sides eligible for AQE runtime broadcast") {
+    val (fk, fv, dk, dg) = (attr("fk"), attr("fv"), attr("dk"), attr("dg"))
+    // Both sides exceed the 10 MB static threshold (statically planned as SMJ), while `fact`'s
+    // post-partial size still exceeds 10 MB (20 MB, 500k groups * 24 B = 12 MB > 10 MB) so
+    // pushing `fact` alone does not flip the join into broadcasting `fact`.
+    val bigFact = StatsTestPlan(
+      Seq(fk, fv), rowCount = 2000000,
+      attributeStats = AttributeMap(Seq(fk -> colStat(500000))),
+      size = Some(48000000))
+    val largeDim = StatsTestPlan(
+      Seq(dk, dg), rowCount = 1000000,
+      attributeStats = AttributeMap(Seq(dk -> colStat(1000), dg -> colStat(10))),
+      size = Some(20000000))
+    val dpp = DynamicPruningSubquery(fk, largeDim, Seq(dk), Seq(0), onlyInBroadcast = true)()
+    val baseQ = Aggregate(
+      Seq(dg), Seq(dg, Alias(sum(fv), "s")()),
+      bigFact.where(dpp).join(largeDim, Inner, Some(fk === dk)))
+
+    // 1. AQE ON with default adaptive threshold (inherits 10 MB): statically SMJ, but AQE may
+    //    convert `largeDim` to a BHJ build side at runtime, so `largeDim` must stay protected
+    //    while `bigFact` still pushes.
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
+      val j = PushPartialAggregationThroughJoin(baseQ).collectFirst { case j: Join => j }.get
+      assert(j.left.isInstanceOf[PartialAggregate])
+      assert(!j.right.exists(_.isInstanceOf[PartialAggregate]),
+        s"AQE-broadcastable DPP side must stay protected: $j")
+    }
+
+    // 2. Static threshold = -1, adaptive threshold = 10 MB: AQE can still dynamically broadcast
+    //    `largeDim` at runtime, so `largeDim` must remain protected.
+    withPushConf(ratio = 1.0, broadcastThreshold = -1L,
+        extra = Seq(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> s"${10L * 1024 * 1024}")) {
+      val j = PushPartialAggregationThroughJoin(baseQ).collectFirst { case j: Join => j }.get
+      assert(!j.right.exists(_.isInstanceOf[PartialAggregate]),
+        s"DPP side eligible via adaptive.autoBroadcastJoinThreshold must stay protected: $j")
+    }
+
+    // 3. When runtime broadcast is ruled out (AQE off, adaptive threshold = -1, or MERGE hint),
+    //    `largeDim` cannot become a BHJ build side and is free to push.
+    Seq(
+      Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"),
+      Seq(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
+    ).foreach { extraConf =>
+      withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024, extra = extraConf) {
+        val j = PushPartialAggregationThroughJoin(baseQ).collectFirst { case j: Join => j }.get
+        assert(j.right.isInstanceOf[PartialAggregate],
+          s"non-broadcastable DPP side should push ($extraConf): $j")
+      }
+    }
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
+      val mergeHinted = Aggregate(
+        Seq(dg), Seq(dg, Alias(sum(fv), "s")()),
+        Join(bigFact.where(dpp), largeDim, Inner, Some(fk === dk),
+          JoinHint(Some(HintInfo(Some(SHUFFLE_MERGE))), None)))
+      val j = PushPartialAggregationThroughJoin(mergeHinted).collectFirst { case j: Join => j }.get
+      assert(j.right.isInstanceOf[PartialAggregate],
+        s"MERGE-hinted join cannot convert to BHJ under AQE, so right side should push: $j")
+    }
+
+    // 4. SMJ -> opposite BHJ preemption guard: pushing COUNT(comment) narrows `wideFact` from
+    //    14.8 MB (> 10 MB) to ~4 MB (< 10 MB), which would statically broadcast `wideFact` and
+    //    preempt AQE from broadcasting DPP-protected `largeDim`. Rewrite must be rejected.
+    val wideStr = AttributeReference("comment", StringType)()
+    val wideColStat = ColumnStat(
+      distinctCount = Some(100000), avgLen = Some(50), maxLen = Some(50), nullCount = Some(0))
+    val wideFact = StatsTestPlan(
+      Seq(fk, wideStr), rowCount = 200000,
+      attributeStats = AttributeMap(Seq(fk -> colStat(1000), wideStr -> wideColStat)),
+      size = Some(14800000))
+    val flipQ = Aggregate(
+      Seq(dg), Seq(dg, Alias(count(wideStr), "cnt")()),
+      wideFact.where(dpp).join(largeDim, Inner, Some(fk === dk)))
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
+      assert(partialAggs(PushPartialAggregationThroughJoin(flipQ)).isEmpty,
+        "pushing probe side into a static BHJ build side must not preempt AQE DPP build side")
+    }
+
+    // 5. DeduplicateRightSideOfLeftSemiAntiJoin respects AQE DPP protection too.
+    val semiQ = bigFact.where(dpp).join(largeDim, LeftSemi, Some(fk === dk))
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
+      assert(partialAggs(DeduplicateRightSideOfLeftSemiAntiJoin(semiQ)).isEmpty,
+        "LeftSemi right side eligible for AQE broadcast DPP reuse must stay undeduplicated")
+    }
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+      assert(partialAggs(DeduplicateRightSideOfLeftSemiAntiJoin(semiQ)).size === 1,
+        "LeftSemi right side with AQE off and size > threshold should deduplicate")
+    }
+  }
+
   test("Group-only inner equi-joins push mixed float/collated sides and pull out complex keys") {
     val (fk, dk) = (attr("fk"), attr("dk"))
     // Group-only inner equi-joins go through `tryPushAggThroughJoin` first:
