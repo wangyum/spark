@@ -510,23 +510,38 @@ class PushPartialAggregationThroughJoinSuite
   }
 
   test("CBO benefit check: 3-way join traverses through Join children for origin stats") {
-    // 3-way join with grouping attributes from BOTH leaves of the inner join (`a`, `b` from
-    // `testRelation1` and `y` from `testRelation2`, ~100,000 inner-join rows):
-    //  - With `resolveOriginStats` traversing `Join` children, `(a, b)` combine via same-leaf
-    //    backoff (`100 * 10^0.5 ~= 316.2`) and multiply independently by `y` (100) from
-    //    `testRelation2` -> ratio ~= 0.316.
-    //  - Without `case Join` traversal, all 3 would map to the inner `Join` node and backoff to
-    //    `100 * 100^0.5 * 10^0.25 / 100000 ~= 0.0178`, wrongly pushing at ratio = 0.2.
-    val threeWayCrossLeaf = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
+    // 1. Unsplit inner LeftOuter join: `estimateGroupReductionRatio` traverses `Join` children so
+    //    `(a, b)` combine via same-leaf backoff (`100 * 10^0.5 ~= 316.2`) and multiply
+    //    independently by `y` (100) from `testRelation2` -> ratio ~= 0.316 (rejected at 0.2,
+    //    pushed as 1 subtree PartialAggregate at 0.4).
+    val threeWayOuterInner = testRelation1.join(testRelation2, LeftOuter, Some($"a" === $"x"))
       .join(testRelationUnique, Inner, Some($"a" === $"p"))
       .groupBy($"b", $"y")(sum($"c").as("s")).analyze
     withPushConf(ratio = 0.2) {
-      assert(partialAggs(Optimize.execute(threeWayCrossLeaf)).isEmpty)
+      assert(partialAggs(Optimize.execute(threeWayOuterInner)).isEmpty)
     }
     withPushConf(ratio = 0.4) {
-      val optThreeWay = Optimize.execute(threeWayCrossLeaf)
-      assert(partialAggs(optThreeWay).size === 1)
-      assertValidOptimized(threeWayCrossLeaf, optThreeWay)
+      val optOuter = Optimize.execute(threeWayOuterInner)
+      assert(partialAggs(optOuter).size === 1)
+      assertValidOptimized(threeWayOuterInner, optOuter)
+    }
+
+    // 2. Pure 3-way Inner Equi-Join: N-way pushdown descends through the inner join and pushes
+    //    BOTH reducible leaves (`testRelation1` and `testRelation2`, each ratio 0.316 <= 0.4)
+    //    directly before the inner join.
+    val threeWayInner = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
+      .join(testRelationUnique, Inner, Some($"a" === $"p"))
+      .groupBy($"b", $"y")(sum($"c").as("s")).analyze
+    withPushConf(ratio = 0.2) {
+      assert(partialAggs(Optimize.execute(threeWayInner)).isEmpty)
+    }
+    withPushConf(ratio = 0.4) {
+      val optInner = Optimize.execute(threeWayInner)
+      assert(partialAggs(optInner).size === 2)
+      assertValidOptimized(threeWayInner, optInner)
+      // Once-batch idempotence on a 3-way tree with pushed leaves below an inner join.
+      comparePlans(PushPartialAggregationThroughJoin(optInner), optInner)
+      comparePlans(PushPartialDeduplication(optInner), optInner)
     }
   }
 
@@ -1558,6 +1573,107 @@ class PushPartialAggregationThroughJoinSuite
       val optDupBody = PushPartialAggregationThroughJoin(qDupBody)
       assert(partialAggs(optDupBody).size === 2)
       assertValidOptimized(qDupBody, optDupBody)
+    }
+  }
+
+  test("N-way join tree: 4-way star push to fact scan, buried Q24a dim, subtree fallback & bit") {
+    val (fk1, fk2, fk3, fv) = (attr("fk1"), attr("fk2"), attr("fk3"), attr("fv"))
+    val (d1k, d1g) = (attr("d1k"), attr("d1g"))
+    val (d2k, d2g) = (attr("d2k"), attr("d2g"))
+    val (d3k, d3g) = (attr("d3k"), attr("d3g"))
+
+    // 1. 4-way star join `SMJ(BHJ(BHJ(fact, d1), d2), d3)`: `d1` and `d2` are non-expanding PK
+    //    broadcast dims while `fact` shrinks on `(fk1, fk2, fk3)`. PartialAggregate must push
+    //    straight through both inner BHJs all the way onto `fact`, leaving `d1` and `d2` alone.
+    val starFact = statsPlan(1000000, 32,
+      fk1 -> Some(colStat(10)), fk2 -> Some(colStat(10)),
+      fk3 -> Some(colStat(10)), fv -> Some(colStat(1000)))
+    val smallDim1 = statsPlan(100, 16, d1k -> Some(colStat(100)), d1g -> Some(colStat(5)))
+    val smallDim2 = statsPlan(100, 16, d2k -> Some(colStat(100)), d2g -> Some(colStat(5)))
+    val bigDim3 = statsPlan(1000000, 32, d3k -> Some(colStat(1000000)), d3g -> Some(colStat(10)))
+    val starQ = starFact
+      .join(smallDim1, Inner, Some(fk1 === d1k))
+      .join(smallDim2, Inner, Some(fk2 === d2k))
+      .join(bigDim3, Inner, Some(fk3 === d3k))
+      .groupBy(d1g, d2g, d3g)(
+        sum(fv).as("s"),
+        AggregateExpression(BitAndAgg(fv), Complete, isDistinct = false).as("ba"),
+        AggregateExpression(BitOrAgg(fv), Complete, isDistinct = false).as("bo"))
+      .analyze
+    withPushConf(ratio = 0.5, broadcastThreshold = 10L * 1024 * 1024) {
+      val opt = Optimize.execute(starQ)
+      val pas = partialAggs(opt)
+      assert(pas.size === 1, s"expected PartialAggregate pushed straight onto fact scan:\n$opt")
+      assert(pas.head.child === starFact ||
+        (pas.head.child.isInstanceOf[Project] && pas.head.child.children.head === starFact))
+      assertValidOptimized(starQ, opt)
+      comparePlans(PushPartialAggregationThroughJoin(opt), opt)
+    }
+
+    // 2. Q24a-style M:N dimension table buried BELOW the top join (`(fact JOIN addr) JOIN item`):
+    //    `addr` is NOT a direct child of the top join, yet N-way pushdown still pushes
+    //    `PartialAggregate([ak, ag], [partial_count(1)])` directly onto `addr`!
+    val (afK, afI, afV) = (attr("afK"), attr("afI"), attr("afV"))
+    val (adK, adG) = (attr("adK"), attr("adG"))
+    val (itK, itG) = (attr("itK"), attr("itG"))
+    val uniqueFact = statsPlan(10000, 24,
+      afK -> Some(colStat(10000)), afI -> Some(colStat(10000)), afV -> Some(colStat(10000)))
+    val mnAddr = statsPlan(100000, 16, adK -> Some(colStat(100)), adG -> Some(colStat(10)))
+    val uniqueItem = statsPlan(10000, 16, itK -> Some(colStat(10000)), itG -> Some(colStat(10)))
+    val buriedQ = uniqueFact
+      .join(mnAddr, Inner, Some(afK === adK))
+      .join(uniqueItem, Inner, Some(afI === itK))
+      .groupBy(afV, adG, itG)(sum(afV).as("s")).analyze
+    withPushConf(ratio = 0.5) {
+      val opt = Optimize.execute(buriedQ)
+      val pas = partialAggs(opt)
+      assert(pas.size === 1 && pas.head.child.collectLeaves() === Seq(mnAddr),
+        s"expected buried M:N addr to push below inner join:\n$opt")
+      assertValidOptimized(buriedQ, opt)
+    }
+
+    // 3. Intermediate subtree fallback: `fact` alone has ratio 1.0 on `(k1, k2)`, `d1` alone has
+    //    ratio 1.0 on `(d1k, d1g)`, yet after joining on `k1 = d1k` (dropping `k1`),
+    //    `(fact JOIN d1)` shrinks on `(d1g, k2)` -> PartialAggregate lands on `(fact JOIN d1)`.
+    val (sk1, sk2, sv) = (attr("sk1"), attr("sk2"), attr("sv"))
+    val (sd1k, sd1g) = (attr("sd1k"), attr("sd1g"))
+    val (sd2k, sd2g) = (attr("sd2k"), attr("sd2g"))
+    val highKeyFact = statsPlan(10000, 24,
+      sk1 -> Some(colStat(10000)), sk2 -> Some(colStat(10)), sv -> Some(colStat(10000)))
+    val pkDim1 = statsPlan(10000, 16, sd1k -> Some(colStat(10000)), sd1g -> Some(colStat(5)))
+    val pkDim2 = statsPlan(10000, 16, sd2k -> Some(colStat(10000)), sd2g -> Some(colStat(10)))
+    val fallbackQ = highKeyFact
+      .join(pkDim1, Inner, Some(sk1 === sd1k))
+      .join(pkDim2, Inner, Some(sk2 === sd2k))
+      .groupBy(sd1g, sd2g)(sum(sv).as("s")).analyze
+    withPushConf(ratio = 0.5) {
+      val opt = Optimize.execute(fallbackQ)
+      val pas = partialAggs(opt)
+      assert(pas.size === 1 && pas.head.child.exists(_.isInstanceOf[Join]),
+        s"expected intermediate subtree PartialAggregate on (fact JOIN d1):\n$opt")
+      assertValidOptimized(fallbackQ, opt)
+    }
+
+    // 4. All 3 leaves pushed simultaneously with chained multiplicities, plus complex join key on
+    //    a deep leaf flowing up through intermediate Project to the top join.
+    val (tk1, tk2, tv) = (attr("tk1"), attr("tk2"), attr("tv"))
+    val tfs = AttributeReference("tfs", StringType)()
+    val (td1k, td1g) = (attr("td1k"), attr("td1g"))
+    val td2s = AttributeReference("td2s", StringType)()
+    val td2g = attr("td2g")
+    val t1 = statsPlan(10000, 32, tk1 -> Some(colStat(10)), tfs -> Some(colStat(10)),
+      tv -> Some(colStat(1000)))
+    val t2 = statsPlan(10000, 16, td1k -> Some(colStat(10)), td1g -> Some(colStat(5)))
+    val t3 = statsPlan(10000, 16, td2s -> Some(colStat(10)), td2g -> Some(colStat(5)))
+    val all3Q = t1
+      .join(t2, Inner, Some(tk1 === td1k))
+      .join(t3, Inner, Some(Upper(tfs) === td2s))
+      .groupBy(td1g, td2g)(sum(tv).as("s"), count(1).as("cnt")).analyze
+    withPushConf(ratio = 0.5) {
+      val opt = Optimize.execute(all3Q)
+      assert(partialAggs(opt).size === 3, s"expected all 3 leaves pushed:\n$opt")
+      assertValidOptimized(all3Q, opt)
+      comparePlans(PushPartialAggregationThroughJoin(opt), opt)
     }
   }
 }

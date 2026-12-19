@@ -52,7 +52,7 @@ import org.apache.spark.sql.types._
   since = "1.0.0")
 // scalastyle:on line.size.limit
 case class Count(children: Seq[Expression]) extends DeclarativeAggregate
-  with QueryErrorsBase {
+  with QueryErrorsBase with SplittableAggregate {
 
   override def nullable: Boolean = false
 
@@ -102,6 +102,23 @@ case class Count(children: Seq[Expression]) extends DeclarativeAggregate
         /* count = */ If(nullableChildren.map(IsNull).reduce(Or), count, count + 1L)
       )
     }
+  }
+
+  override def needsMultiplicity: Boolean = true
+
+  override def scalePartialBuffers(
+      bufferExprs: Seq[Expression],
+      mult: Expression): Seq[Expression] =
+    Seq(SplittableAggregate.scaleCount(this, bufferExprs.head, mult))
+
+  override def scaleSingleRow(
+      mults: Seq[Expression],
+      materializeInput: Expression => Attribute,
+      materializeBuffer: Expression => Attribute): AggregateFunction = {
+    val singleCount = children.filter(_.nullable).map(IsNull).reduceOption(Or)
+      .map(If(_, Literal(0L), mults.head)).getOrElse(mults.head)
+    val scaled = mults.tail.foldLeft[Seq[Expression]](Seq(singleCount))(scalePartialBuffers)
+    MergeBuffer.of(this, scaled)
   }
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Count =

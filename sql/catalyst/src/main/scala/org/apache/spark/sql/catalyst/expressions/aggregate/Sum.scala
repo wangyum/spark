@@ -53,7 +53,8 @@ case class Sum(
   extends DeclarativeAggregate
   with ImplicitCastInputTypes
   with UnaryLike[Expression]
-  with SupportQueryContext {
+  with SupportQueryContext
+  with SplittableAggregate {
 
   def this(child: Expression) = this(child, NumericEvalContext.fromSQLConf(SQLConf.get))
 
@@ -189,6 +190,86 @@ case class Sum(
       case _ => sum
     }
   }
+
+  override def isSplittable: Boolean = child.dataType.isInstanceOf[NumericType]
+
+  override def needsMultiplicity: Boolean = true
+
+  override lazy val partialAggregateFunction: DeclarativeAggregate =
+    if ((evalContext.evalMode == EvalMode.ANSI || evalContext.evalMode == EvalMode.TRY) &&
+        resultType.isInstanceOf[IntegralType]) {
+      val deferred = CurrentOrigin.withOrigin(origin)(DeferredIntegralSum(child, evalContext))
+      deferred.copyTagsFrom(this)
+      deferred
+    } else {
+      this
+    }
+
+  override def scalePartialBuffers(
+      bufferExprs: Seq[Expression],
+      mult: Expression): Seq[Expression] = partialAggregateFunction match {
+    case _: DeferredIntegralSum =>
+      val Seq(loBuf, hiBuf, isEmptyBuf) = bufferExprs
+      DeferredIntegralSum.scale128(loBuf, hiBuf, isEmptyBuf, mult)
+    case _ => resultType match {
+      case dt: DecimalType =>
+        val Seq(sumBuf, isEmptyBuf) = bufferExprs
+        val scaled = SplittableAggregate.scaleDecimal(sumBuf, mult, dt)
+        Seq(If(isEmptyBuf, Literal.default(dt), scaled), isEmptyBuf)
+      case LongType =>
+        Seq(Multiply(bufferExprs.head, mult, SplittableAggregate.legacyEvalContext))
+      case _ =>
+        Seq(SplittableAggregate.scaleDouble(bufferExprs.head, mult))
+    }
+  }
+
+  override def scaleSingleRow(
+      mults: Seq[Expression],
+      materializeInput: Expression => Attribute,
+      materializeBuffer: Expression => Attribute): AggregateFunction =
+    partialAggregateFunction match {
+      case dis: DeferredIntegralSum =>
+        val c = if (SplittableAggregate.isLeafInput(child)) child else materializeInput(child)
+        val v = SplittableAggregate.castIfNeeded(if (c.nullable) KnownNotNull(c) else c, LongType)
+        val prodLo = Multiply(v, mults.head, SplittableAggregate.legacyEvalContext)
+        val prodHi = DeferredIntegralSum.signedMultiplyHigh(v, mults.head)
+        val baseBufs = if (c.nullable) {
+          Seq(If(IsNull(c), Literal(0L), prodLo), If(IsNull(c), Literal(0L), prodHi), IsNull(c))
+        } else {
+          Seq(prodLo, prodHi, Literal(false))
+        }
+        val scaled = mults.tail.foldLeft[Seq[Expression]](baseBufs)(scalePartialBuffers)
+        MergeBuffer.of(
+          dis, SplittableAggregate.materializeSharedBuffers(dis, scaled, materializeBuffer))
+      case _ => resultType match {
+        case dt: DecimalType =>
+          val c = if (SplittableAggregate.isLeafInput(child)) child else materializeInput(child)
+          val v = SplittableAggregate.castIfNeeded(if (c.nullable) KnownNotNull(c) else c, dt)
+          val scaledHead = SplittableAggregate.scaleDecimal(v, mults.head, dt)
+          val baseBufs = if (c.nullable) {
+            Seq(If(IsNull(c), Literal.default(dt), scaledHead), IsNull(c))
+          } else {
+            Seq(scaledHead, Literal(false))
+          }
+          val scaled = mults.tail.foldLeft[Seq[Expression]](baseBufs)(scalePartialBuffers)
+          MergeBuffer.of(
+            this, SplittableAggregate.materializeSharedBuffers(this, scaled, materializeBuffer))
+        case LongType =>
+          val scaled = mults.foldLeft(SplittableAggregate.castIfNeeded(child, LongType)) {
+            (acc, m) => Multiply(acc, m, SplittableAggregate.legacyEvalContext)
+          }
+          val rewritten = CurrentOrigin.withOrigin(origin)(copy(child = scaled))
+          rewritten.copyTagsFrom(this)
+          rewritten
+        case _ =>
+          val scaled = mults.foldLeft(SplittableAggregate.castIfNeeded(child, DoubleType)) {
+            (acc, m) => SplittableAggregate.scaleDouble(acc, m)
+          }
+          val rewritten = CurrentOrigin.withOrigin(origin)(copy(child = scaled))
+          rewritten.copyTagsFrom(this)
+          rewritten
+      }
+    }
 
   // The flag `evalMode` won't be shown in the `toString` or `toAggString` methods
   override def flatArguments: Iterator[Any] = Iterator(child)
@@ -365,7 +446,7 @@ object DeferredIntegralSum {
    * multiplicity `m >= 1`. Delegates high-word multiplication and overflow detection to
    * [[scale128HighExact]] via `StaticInvoke` so each operand is evaluated once.
    */
-  private[sql] def scale128(
+  private[aggregate] def scale128(
       loBuf: Expression,
       hiBuf: Expression,
       isEmptyBuf: Expression,
@@ -385,7 +466,7 @@ object DeferredIntegralSum {
    * [[java.lang.Math.multiplyHigh]], used when scaling a single unpushed row without 128-bit
    * [[scale128]].
    */
-  private[sql] def signedMultiplyHigh(left: Expression, right: Expression): Expression = {
+  private[aggregate] def signedMultiplyHigh(left: Expression, right: Expression): Expression = {
     StaticInvoke(
       classOf[Math],
       LongType,

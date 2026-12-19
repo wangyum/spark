@@ -67,7 +67,7 @@ abstract class BitAggregate extends DeclarativeAggregate with ExpectsInputTypes
   """,
   group = "agg_funcs",
   since = "3.0.0")
-case class BitAndAgg(child: Expression) extends BitAggregate {
+case class BitAndAgg(child: Expression) extends BitAggregate with SplittableAggregate {
 
   override def nodeName: String = "bit_and"
 
@@ -93,7 +93,7 @@ case class BitAndAgg(child: Expression) extends BitAggregate {
   """,
   group = "agg_funcs",
   since = "3.0.0")
-case class BitOrAgg(child: Expression) extends BitAggregate {
+case class BitOrAgg(child: Expression) extends BitAggregate with SplittableAggregate {
 
   override def nodeName: String = "bit_or"
 

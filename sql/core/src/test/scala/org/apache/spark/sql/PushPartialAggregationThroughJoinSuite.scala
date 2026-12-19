@@ -1437,7 +1437,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       val sortAggQ =
         """
           |SELECT ab.k, SUM(ab.v), COUNT(ab.v), AVG(ab.v), SUM(c.w)
-          |FROM (SELECT /*+ MERGE(a, b) */ a.k, a.v FROM sort_a a JOIN sort_b b ON a.k = b.k) ab
+          |FROM (SELECT /*+ MERGE(a, b) */ a.k, a.v
+          |      FROM sort_a a LEFT OUTER JOIN sort_b b ON a.k = b.k) ab
           |JOIN sort_c c ON ab.k = c.k
           |GROUP BY ab.k
         """.stripMargin
@@ -1523,6 +1524,102 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         assert(leftPa.aggregateExpressions.size === 4,
           s"expected 4 distinct partial aggregates on left side: ${leftPa.aggregateExpressions}")
         checkAnswer(dfDup, dupAndTryBase)
+      }
+    }
+  }
+
+  test("N-way join tree end-to-end: 4-way star, buried M:N dim, 3-way chained mults, BIT_AND/OR") {
+    withTempView("nw_fact", "nw_d1", "nw_d2", "nw_d3", "nw_big") {
+      spark.range(0, 400, 1, 4)
+        .selectExpr(
+          "CAST(id % 5 AS INT) AS k1",
+          "CAST(id % 4 AS INT) AS k2",
+          "CAST(id % 3 AS INT) AS k3",
+          "CAST(id % 16 AS INT) AS bits",
+          "CAST((id % 50) * 1.25 AS DECIMAL(7, 2)) AS dec_v",
+          "CAST(id - 200 AS BIGINT) AS v")
+        .createOrReplaceTempView("nw_fact")
+      Seq((0, "a"), (0, "a"), (1, "a"), (1, "b"), (2, "b"), (2, "b"), (3, "c"), (4, "c"))
+        .toDF("k1", "g1").repartition(2).createOrReplaceTempView("nw_d1")
+      Seq((0, "x"), (0, "x"), (1, "x"), (1, "y"), (2, "y"), (3, "z"), (3, "z"))
+        .toDF("k2", "g2").repartition(2).createOrReplaceTempView("nw_d2")
+      Seq((0, 10), (0, 10), (1, 20), (1, 20), (2, 30))
+        .toDF("k3", "g3").repartition(2).createOrReplaceTempView("nw_d3")
+
+      // 1. 4-way join where all 4 leaves push with chained multiplicities across SUM(BIGINT),
+      //    SUM(DECIMAL), AVG(DECIMAL), COUNT(*), BIT_AND, BIT_OR under ANSI/non-ANSI & WSCG/off.
+      val fourWayQ =
+        """
+          |SELECT d1.g1, d2.g2, d3.g3,
+          |       SUM(f.v), SUM(f.dec_v), AVG(f.dec_v), COUNT(*),
+          |       BIT_AND(f.bits), BIT_OR(f.bits)
+          |FROM nw_fact f
+          |JOIN nw_d1 d1 ON f.k1 = d1.k1
+          |JOIN nw_d2 d2 ON f.k2 = d2.k2
+          |JOIN nw_d3 d3 ON f.k3 = d3.k3
+          |GROUP BY d1.g1, d2.g2, d3.g3
+        """.stripMargin
+      Seq(true, false).foreach { ansi =>
+        val base = runBaseline(fourWayQ, ansi = ansi)
+        Seq(true, false).foreach { wholeStage =>
+          withPushConf(ratio = 1.0, ansi = ansi,
+              extra = Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> s"$wholeStage")) {
+            val df = sql(fourWayQ)
+            assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 4)
+            checkAnswer(df, base)
+          }
+        }
+      }
+
+      // 2. 3-way chained 128-bit cancellation across distinct join keys:
+      //    k1=0 has 2 rows in nw_d1, k1=2 has 2 rows in nw_d1, k2=0 has 2 rows in nw_d2.
+      //    PartialAggregate keeps (+Max) and (-Max) separate, so post-join MergeBuffer scales each
+      //    by chained m1=2, m2=2 (+4*Max + -4*Max == 0) without false 64-bit overflow!
+      Seq((0, 0, Long.MaxValue), (2, 0, -Long.MaxValue))
+        .toDF("k1", "k2", "v").repartition(2).createOrReplaceTempView("nw_big")
+      val cancel3Q =
+        """
+          |SELECT d2.g2, SUM(b.v), TRY_SUM(b.v)
+          |FROM nw_big b
+          |JOIN nw_d1 d1 ON b.k1 = d1.k1
+          |JOIN nw_d2 d2 ON b.k2 = d2.k2
+          |GROUP BY d2.g2
+        """.stripMargin
+      withPushConf(ratio = 1.0, ansi = true) {
+        val dfCancel = sql(cancel3Q)
+        assert(countPartialAggregates(dfCancel.queryExecution.optimizedPlan) === 3)
+        checkAnswer(dfCancel, Row("x", 0L, 0L) :: Nil)
+      }
+
+      // 3. Unpushed fact with 2 buried pushed M:N dims (`scaleSingleRow` with chained `Seq(m1, m2)`
+      //    on SUM(BIGINT), SUM(DECIMAL), AVG(DECIMAL), COUNT(*), SUM(DOUBLE)).
+      withTempView("nw_uf") {
+        spark.range(0, 10, 1, 2)
+          .selectExpr(
+            "CAST(id AS INT) AS id",
+            "CAST(id % 5 AS INT) AS k1",
+            "CAST(id % 4 AS INT) AS k2",
+            "CAST(id * 100000000000000000L AS BIGINT) AS bv",
+            "CAST(id * 1.5 AS DECIMAL(7, 2)) AS dv",
+            "CAST(id * 0.5 AS DOUBLE) AS flt")
+          .createOrReplaceTempView("nw_uf")
+        val chainedSingleRowQ =
+          """
+            |SELECT f.id, SUM(f.bv), SUM(f.dv), AVG(f.dv), SUM(f.flt), COUNT(*)
+            |FROM (SELECT id, k1, k2, bv, dv, flt FROM nw_uf GROUP BY id, k1, k2, bv, dv, flt) f
+            |JOIN nw_d1 d1 ON f.k1 = d1.k1
+            |JOIN nw_d2 d2 ON f.k2 = d2.k2
+            |GROUP BY f.id
+          """.stripMargin
+        Seq(true, false).foreach { ansi =>
+          val base = runBaseline(chainedSingleRowQ, ansi = ansi)
+          withPushConf(ratio = 1.0, ansi = ansi) {
+            val df = sql(chainedSingleRowQ)
+            // `f` is already an Aggregate (skipped by isAlreadyReduced); d1 and d2 both push!
+            assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+            checkAnswer(df, base)
+          }
+        }
       }
     }
   }

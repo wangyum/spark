@@ -58,7 +58,10 @@ import org.apache.spark.sql.types._
   group = "agg_funcs",
   since = "2.0.0")
 case class Last(child: Expression, ignoreNulls: Boolean)
-  extends DeclarativeAggregate with ExpectsInputTypes with UnaryLike[Expression] {
+  extends DeclarativeAggregate
+  with ExpectsInputTypes
+  with UnaryLike[Expression]
+  with SplittableAggregate {
 
   def this(child: Expression) = this(child, false)
 

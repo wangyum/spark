@@ -88,7 +88,7 @@ object PushPartialDeduplication extends Rule[LogicalPlan]
     j.joinType match {
       case Inner | LeftOuter | RightOuter | FullOuter | Cross =>
         !agg.isStreaming &&
-          !j.children.exists(_.isInstanceOf[PartialAggregate]) &&
+          !hasDirectPartialAggregate(j) &&
           isSupportedJoin(j) &&
           j.condition.forall(_.deterministic) &&
           groupingExps.forall(_.deterministic) &&
@@ -140,6 +140,19 @@ object PushPartialDeduplication extends Rule[LogicalPlan]
   // ===============================================================================================
   // Shared primitives for PartialAggregate pushdown rules
   // ===============================================================================================
+
+  /**
+   * Whether `plan` already contains a [[PartialAggregate]] reachable through [[Project]]/[[Join]]
+   * without crossing an enclosing [[Aggregate]] (used to guarantee Once-batch idempotence across
+   * multi-way join trees while still allowing nested `Aggregate -> Join` plans to optimize).
+   */
+  private[optimizer] def hasDirectPartialAggregate(plan: LogicalPlan): Boolean = plan match {
+    case _: PartialAggregate => true
+    case _: Aggregate => false
+    case Project(_, child) => hasDirectPartialAggregate(child)
+    case j: Join => hasDirectPartialAggregate(j.left) || hasDirectPartialAggregate(j.right)
+    case _ => false
+  }
 
   /** Matches a [[Join]], optionally wrapped in a [[Project]]. */
   private[optimizer] object JoinWithOptionalProject {
