@@ -599,8 +599,15 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     case _ => false
   }
 
-  private def meetsBenefitRatio(ratio: Double): Boolean =
-    ratio <= conf.partialAggregationOptimizationBenefitRatio
+  private def meetsBenefitRatio(ratioOpt: Option[Double]): Boolean = {
+    val threshold = conf.partialAggregationOptimizationBenefitRatio
+    ratioOpt match {
+      // Never push when CBO proves zero reduction (e.g. primary/unique key with ratio == 1.0),
+      // even when `threshold == 1.0`; allow missing stats (`None`) only when `threshold >= 1.0`.
+      case Some(ratio) => ratio < 1.0 && ratio <= threshold
+      case None => threshold >= 1.0
+    }
+  }
 
   private def hasExactKeyRepresentation(dataType: DataType): Boolean =
     UnsafeRowUtils.isBinaryStable(dataType) &&
@@ -644,42 +651,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def isDppProtected(side: LogicalPlan, dppProtected: Set[LogicalPlan]): Boolean =
     dppProtected.nonEmpty && dppProtected.contains(withoutDppFilters(side).canonicalized)
 
+  /**
+   * Protects every plan (and its subtree/subqueries) referenced by a [[DynamicPruningSubquery]]
+   * in `plan` so static and AQE dynamic broadcast reuse never lose their DPP build plan.
+   */
   private def dppProtectedPlans(plan: LogicalPlan): Set[LogicalPlan] = {
     if (!conf.exchangeReuseEnabled || !plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
-      return Set.empty
-    }
-    val aqeBroadcast = conf.adaptiveExecutionEnabled &&
-      conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
-        .getOrElse(conf.autoBroadcastJoinThreshold) >= 0
-    val dppCanonical = mutable.HashSet.empty[LogicalPlan]
-    val broadcastCandidates = new ArrayBuffer[LogicalPlan]()
-    forEachNodeSkippingDpp(plan) {
-      case Filter(cond, _) if cond.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
-        splitConjunctivePredicates(cond).foreach {
-          case dpp: DynamicPruningSubquery =>
-            dpp.reusablePlans.foreach(p => dppCanonical += withoutDppFilters(p).canonicalized)
-          case _ =>
-        }
-      case j: Join =>
-        getBroadcastHashJoinBuildSide(j, conf).foreach {
-          case BuildLeft => broadcastCandidates += j.left
-          case BuildRight => broadcastCandidates += j.right
-        }
-        if (aqeBroadcast &&
-            getBroadcastBuildSide(j, hintOnly = true, conf).isEmpty &&
-            !hintToSortMergeJoin(j.hint) &&
-            !hintToShuffleReplicateNL(j.hint) &&
-            getShuffleHashJoinBuildSide(j, hintOnly = true, conf).isEmpty) {
-          if (canBuildBroadcastLeft(j.joinType) && !hintToNotBroadcastLeft(j.hint)) {
-            broadcastCandidates += j.left
-          }
-          if (canBuildBroadcastRight(j.joinType) && !hintToNotBroadcastRight(j.hint)) {
-            broadcastCandidates += j.right
-          }
-        }
-      case _ =>
-    }
-    if (dppCanonical.isEmpty) {
       return Set.empty
     }
     val result = mutable.HashSet.empty[LogicalPlan]
@@ -689,10 +666,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         p.children.foreach(protectTree)
       }
     }
-    broadcastCandidates.foreach { side =>
-      if (dppCanonical.contains(withoutDppFilters(side).canonicalized)) {
-        protectTree(side)
-      }
+    forEachNodeSkippingDpp(plan) {
+      case Filter(cond, _) if cond.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
+        splitConjunctivePredicates(cond).foreach {
+          case dpp: DynamicPruningSubquery => dpp.reusablePlans.foreach(protectTree)
+          case _ =>
+        }
+      case _ =>
     }
     result.toSet
   }

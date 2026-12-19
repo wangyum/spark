@@ -1051,21 +1051,30 @@ class PushPartialAggregationThroughJoinSuite
       val rightMinIntJoin = Optimize.execute(qRightMinInt).collectFirst { case j: Join => j }.get
       assert(rightMinIntJoin.right.isInstanceOf[PartialAggregate])
 
-      // 2. Zero-reference idempotent aggregate (`MIN('abc')`) stays above the join while both
-      //    eligible sides receive buffer-free group-only PartialAggregates (no SortAgg).
+      // 2. Zero-reference idempotent aggregate (`MIN('abc')`) stays above the join while only the
+      //    reducible side receives a buffer-free group-only PartialAggregate (the unique right
+      //    side with CBO ratio == 1.0 is rejected even at threshold 1.0).
       val qZeroRefStr = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
         .groupBy($"p")(min(Literal("abc")).as("ms")).analyze
       val optZeroRefStr = Optimize.execute(qZeroRefStr)
       val zeroRefPas = partialAggs(optZeroRefStr)
-      assert(zeroRefPas.size === 2 && zeroRefPas.forall(_.bufferAttributes.isEmpty))
+      assert(zeroRefPas.size === 1 && zeroRefPas.head.bufferAttributes.isEmpty)
       assertValidOptimized(qZeroRefStr, optZeroRefStr)
 
-      // 3. Positive all-DISTINCT aggregate (`COUNT(DISTINCT c)`) deduplicates join children.
-      val qAllDistinct = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
+      // 3. Positive all-DISTINCT aggregate deduplicates reducible join children (`b` NDV = 100 ->
+      //    both sides push), while skipping a side whose CBO ratio == 1.0 even at threshold 1.0
+      //    (`c` NDV = 1000 == rowCount -> only right side pushes).
+      val qAllDistinctBoth = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
+        .groupBy($"y")(countDistinct($"b").as("cd")).analyze
+      val optDistinctBoth = Optimize.execute(qAllDistinctBoth)
+      assert(partialAggs(optDistinctBoth).size === 2)
+      assertValidOptimized(qAllDistinctBoth, optDistinctBoth)
+
+      val qAllDistinctUniqueLeft = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
         .groupBy($"y")(countDistinct($"c").as("cd")).analyze
-      val optDistinct = Optimize.execute(qAllDistinct)
-      assert(partialAggs(optDistinct).size === 2)
-      assertValidOptimized(qAllDistinct, optDistinct)
+      val optDistinctUniqueLeft = Optimize.execute(qAllDistinctUniqueLeft)
+      assert(partialAggs(optDistinctUniqueLeft).size === 1)
+      assertValidOptimized(qAllDistinctUniqueLeft, optDistinctUniqueLeft)
     }
   }
 
@@ -1390,8 +1399,8 @@ class PushPartialAggregationThroughJoinSuite
         s"DPP side eligible via adaptive.autoBroadcastJoinThreshold must stay protected: $j")
     }
 
-    // 3. When runtime broadcast is ruled out (AQE off, adaptive threshold = -1, or MERGE hint),
-    //    `largeDim` cannot become a BHJ build side and is free to push.
+    // 3. Any plan referenced by a DynamicPruningSubquery stays protected regardless of AQE / hint
+    //    configuration (and is free to push only when `exchangeReuseEnabled = false`).
     Seq(
       Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"),
       Seq(
@@ -1400,19 +1409,16 @@ class PushPartialAggregationThroughJoinSuite
     ).foreach { extraConf =>
       withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024, extra = extraConf) {
         val j = PushPartialAggregationThroughJoin(baseQ).collectFirst { case j: Join => j }.get
-        assert(j.right.isInstanceOf[PartialAggregate],
-          s"non-broadcastable DPP side should push ($extraConf): $j")
+        assert(j.left.isInstanceOf[PartialAggregate])
+        assert(!j.right.exists(_.isInstanceOf[PartialAggregate]),
+          s"DPP-referenced build plan must stay protected ($extraConf): $j")
       }
     }
     withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
-        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
-      val mergeHinted = Aggregate(
-        Seq(dg), Seq(dg, Alias(sum(fv), "s")()),
-        Join(bigFact.where(dpp), largeDim, Inner, Some(fk === dk),
-          JoinHint(Some(HintInfo(Some(SHUFFLE_MERGE))), None)))
-      val j = PushPartialAggregationThroughJoin(mergeHinted).collectFirst { case j: Join => j }.get
+        extra = Seq(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false")) {
+      val j = PushPartialAggregationThroughJoin(baseQ).collectFirst { case j: Join => j }.get
       assert(j.right.isInstanceOf[PartialAggregate],
-        s"MERGE-hinted join cannot convert to BHJ under AQE, so right side should push: $j")
+        s"with exchangeReuseEnabled = false, DPP build plan is free to push: $j")
     }
 
     // 4. SMJ -> opposite BHJ preemption guard: pushing COUNT(comment) narrows `wideFact` from
@@ -1434,17 +1440,17 @@ class PushPartialAggregationThroughJoinSuite
         "pushing probe side into a static BHJ build side must not preempt AQE DPP build side")
     }
 
-    // 5. LeftSemi deduplication respects AQE DPP protection too.
+    // 5. LeftSemi deduplication respects DPP protection unconditionally when exchange reuse is on.
     val semiQ = bigFact.where(dpp).join(largeDim, LeftSemi, Some(fk === dk))
     withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
         extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
       assert(partialAggs(PushPartialAggregationThroughJoin(semiQ)).isEmpty,
-        "LeftSemi right side eligible for AQE broadcast DPP reuse must stay undeduplicated")
+        "LeftSemi right side referenced by DPP must stay undeduplicated")
     }
     withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024,
-        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+        extra = Seq(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false")) {
       assert(partialAggs(PushPartialAggregationThroughJoin(semiQ)).size === 1,
-        "LeftSemi right side with AQE off and size > threshold should deduplicate")
+        "LeftSemi right side with exchangeReuseEnabled = false should deduplicate")
     }
   }
 

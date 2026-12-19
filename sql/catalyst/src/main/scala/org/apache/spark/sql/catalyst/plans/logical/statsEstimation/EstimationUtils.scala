@@ -508,8 +508,8 @@ object EstimationUtils {
 
   /**
    * Estimates the reduction ratio (estimated output groups / input rows, capped at 1.0) of
-   * grouping `plan` by `groupingAttrs`, returning `1.0` when row-count or column NDV statistics
-   * are unavailable.
+   * grouping `plan` by `groupingAttrs`, returning `None` when row-count or column NDV statistics
+   * are unavailable (distinguishing missing stats from proven non-reducible keys with `Some(1.0)`).
    *
    * Walks each attribute through projections, joins, and filters that do not directly constrain it
    * back to its unscaled leaf statistics and applies Yao's finite-population occupancy formula
@@ -520,7 +520,7 @@ object EstimationUtils {
    */
   def estimateGroupReductionRatio(
       groupingAttrs: Seq[Attribute],
-      plan: LogicalPlan): Double = {
+      plan: LogicalPlan): Option[Double] = {
     def constrainsAttr(cond: Expression, attr: Attribute): Boolean = cond match {
       case And(l, r) => constrainsAttr(l, attr) || constrainsAttr(r, attr)
       case _: IsNotNull | _: BloomFilterMightContain | _: DynamicPruning => false
@@ -534,7 +534,7 @@ object EstimationUtils {
       case _ => None
     }
 
-    plan.stats.rowCount.filter(_ > 0).map { rows =>
+    plan.stats.rowCount.filter(_ > 0).flatMap { rows =>
       val rowCount = rows.toDouble
       val perOriginNdvs = new IdentityHashMap[LogicalPlan, mutable.HashMap[ExprId, Double]]()
 
@@ -581,19 +581,20 @@ object EstimationUtils {
       }
 
       if (!groupingAttrs.forall(recordNdv(_, plan))) {
-        return 1.0
-      }
-      val estimatedGroups = perOriginNdvs.values().asScala.foldLeft(1.0) { (acc, ndvs) =>
-        val sorted = ndvs.values.toSeq.sortBy(-_)
-        var weight = 1.0
-        var combined = 1.0
-        sorted.foreach { d =>
-          combined *= math.pow(d.max(1.0), weight)
-          weight *= 0.5
+        None
+      } else {
+        val estimatedGroups = perOriginNdvs.values().asScala.foldLeft(1.0) { (acc, ndvs) =>
+          val sorted = ndvs.values.toSeq.sortBy(-_)
+          var weight = 1.0
+          var combined = 1.0
+          sorted.foreach { d =>
+            combined *= math.pow(d.max(1.0), weight)
+            weight *= 0.5
+          }
+          acc * combined
         }
-        acc * combined
+        Some((estimatedGroups / rowCount).min(1.0))
       }
-      (estimatedGroups / rowCount).min(1.0)
-    }.getOrElse(1.0)
+    }
   }
 }
