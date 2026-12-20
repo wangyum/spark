@@ -203,7 +203,7 @@ case class Sum(
 
   override def needsMultiplicity: Boolean = true
 
-  override lazy val partialAggregateFunction: DeclarativeAggregate =
+  override lazy val partialAggregateFunction: SplittableAggregate =
     if ((evalContext.evalMode == EvalMode.ANSI || evalContext.evalMode == EvalMode.TRY) &&
         resultType.isInstanceOf[IntegralType]) {
       val deferred = CurrentOrigin.withOrigin(origin)(DeferredIntegralSum(child, evalContext))
@@ -214,20 +214,15 @@ case class Sum(
     }
 
   override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] =
-    partialAggregateFunction match {
-      case _: DeferredIntegralSum =>
-        val Seq(loBuf, hiBuf) = bufferExprs
-        DeferredIntegralSum.scale128(loBuf, hiBuf, mult)
-      case _ => resultType match {
-        case dt: DecimalType =>
-          val Seq(sumBuf, isEmptyBuf) = bufferExprs
-          val scaled = SplittableAggregate.scaleDecimal(sumBuf, mult, dt)
-          Seq(If(isEmptyBuf, Literal.default(dt), scaled), isEmptyBuf)
-        case LongType =>
-          Seq(Multiply(bufferExprs.head, mult, SplittableAggregate.legacyEvalContext))
-        case _ =>
-          Seq(SplittableAggregate.scaleDouble(bufferExprs.head, mult))
-      }
+    resultType match {
+      case dt: DecimalType =>
+        val Seq(sumBuf, isEmptyBuf) = bufferExprs
+        val scaled = SplittableAggregate.scaleDecimal(sumBuf, mult, dt)
+        Seq(If(isEmptyBuf, Literal.default(dt), scaled), isEmptyBuf)
+      case LongType =>
+        Seq(Multiply(bufferExprs.head, mult, SplittableAggregate.legacyEvalContext))
+      case _ =>
+        Seq(SplittableAggregate.scaleDouble(bufferExprs.head, mult))
     }
 
   // The flag `evalMode` won't be shown in the `toString` or `toAggString` methods
@@ -302,7 +297,8 @@ case class DeferredIntegralSum(
   extends DeclarativeAggregate
   with ExpectsInputTypes
   with UnaryLike[Expression]
-  with SupportQueryContext {
+  with SupportQueryContext
+  with SplittableAggregate {
 
   require(
     evalContext.evalMode == EvalMode.ANSI || evalContext.evalMode == EvalMode.TRY,
@@ -332,14 +328,8 @@ case class DeferredIntegralSum(
     val base = if (child.nullable) KnownNotNull(child) else child
     val x = if (base.dataType == LongType) base else base.cast(LongType)
     val curLo = Coalesce(Seq(lo, Literal(0L, LongType)))
-    val addedLo = Add(curLo, x, DeferredIntegralSum.legacyEvalContext)
-    val addedHi = TryEval(StaticInvoke(
-      classOf[DeferredIntegralSum],
-      LongType,
-      "add128LongExact",
-      Seq(curLo, hi, x),
-      Seq(LongType, LongType, LongType),
-      returnNullable = false))
+    val addedLo = Add(curLo, x, SplittableAggregate.legacyEvalContext)
+    val addedHi = DeferredIntegralSum.invokeHighExact("add128LongExact", curLo, hi, x)
     if (child.nullable) {
       Seq(If(child.isNull, lo, addedLo), If(child.isNull, hi, addedHi))
     } else {
@@ -369,6 +359,23 @@ case class DeferredIntegralSum(
     If(lo.isNull, Literal.create(null, LongType), If(fitsInLong, lo, onOverflow))
   }
 
+  override def needsMultiplicity: Boolean = true
+
+  override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] = {
+    val Seq(loBuf, hiBuf) = bufferExprs
+    DeferredIntegralSum.scale128(loBuf, hiBuf, mult)
+  }
+
+  override def liftSingleRow: Seq[Expression] = {
+    val x = if (child.dataType == LongType) child else child.cast(LongType)
+    val hiExpr = if (child.nullable) {
+      If(x.isNull, Literal(0L, LongType), ShiftRight(KnownNotNull(x), Literal(63)))
+    } else {
+      ShiftRight(x, Literal(63))
+    }
+    Seq(x, hiExpr)
+  }
+
   override def flatArguments: Iterator[Any] = Iterator(child)
 
   override def initQueryContext(): Option[QueryContext] =
@@ -379,8 +386,14 @@ case class DeferredIntegralSum(
 }
 
 object DeferredIntegralSum {
-  private val legacyEvalContext =
-    NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)
+  private[aggregate] def invokeHighExact(method: String, args: Expression*): Expression =
+    TryEval(StaticInvoke(
+      classOf[DeferredIntegralSum],
+      LongType,
+      method,
+      args,
+      Seq.fill(args.length)(LongType),
+      returnNullable = false))
 
   /**
    * Exact signed 128-bit addition `(hi1, lo1) + (hi2, lo2)` over nullable `(sumLo, sumHi)` slots,
@@ -393,14 +406,8 @@ object DeferredIntegralSum {
       hi2: Expression): (Expression, Expression) = {
     val cLo1 = Coalesce(Seq(lo1, Literal(0L, LongType)))
     val cLo2 = Coalesce(Seq(lo2, Literal(0L, LongType)))
-    val hi = TryEval(StaticInvoke(
-      classOf[DeferredIntegralSum],
-      LongType,
-      "add128HighExact",
-      Seq(cLo1, hi1, cLo2, hi2),
-      Seq(LongType, LongType, LongType, LongType),
-      returnNullable = false))
-    (Coalesce(Seq(Add(lo1, lo2, legacyEvalContext), lo1, lo2)), hi)
+    val hi = invokeHighExact("add128HighExact", cLo1, hi1, cLo2, hi2)
+    (Coalesce(Seq(Add(lo1, lo2, SplittableAggregate.legacyEvalContext), lo1, lo2)), hi)
   }
 
   /**
@@ -413,14 +420,8 @@ object DeferredIntegralSum {
       hiBuf: Expression,
       m: Expression): Seq[Expression] = {
     val cLo = Coalesce(Seq(loBuf, Literal(0L, LongType)))
-    val prodHi = TryEval(StaticInvoke(
-      classOf[DeferredIntegralSum],
-      LongType,
-      "scale128HighExact",
-      Seq(cLo, hiBuf, m),
-      Seq(LongType, LongType, LongType),
-      returnNullable = false))
-    Seq(Multiply(loBuf, m, legacyEvalContext), prodHi)
+    val prodHi = invokeHighExact("scale128HighExact", cLo, hiBuf, m)
+    Seq(Multiply(loBuf, m, SplittableAggregate.legacyEvalContext), prodHi)
   }
 
   /**

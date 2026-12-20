@@ -466,30 +466,37 @@ private[sql] trait SplittableAggregate extends DeclarativeAggregate {
   def isSplittable: Boolean = true
 
   /**
-   * The `DeclarativeAggregate` executed in the partial phase and merged via [[MergeBuffer]]
+   * The [[SplittableAggregate]] executed in the partial phase and merged via [[MergeBuffer]]
    * (e.g. [[DeferredIntegralSum]] for ANSI/TRY integral [[Sum]]).
    */
-  def partialAggregateFunction: DeclarativeAggregate = this
+  def partialAggregateFunction: SplittableAggregate = this
 
   /** Whether row multiplicity `m >= 1` affects the merged result. */
   def needsMultiplicity: Boolean = false
 
-  /** Scales a buffer state (matching `partialAggregateFunction`) by `m >= 1`. */
+  /** Scales a buffer state of this aggregate by `m >= 1`. */
   def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] = bufferExprs
+
+  /**
+   * Lifts a single unaggregated row into a 1-row partial buffer. Defaults to substituting
+   * `initialValues` into `updateExpressions` and simplifying zero identities.
+   */
+  def liftSingleRow: Seq[Expression] = SplittableAggregate.defaultLiftSingleRow(this)
 
   /**
    * Builds the merge `AggregateFunction` consuming either pre-aggregated `bufferAttrs` (`Some`)
    * or raw child expressions lifted from an unaggregated single row (`None`), scaled by zero or
    * more positive `Long` multiplicities `mults`.
    */
-  final def mergeScaled(
+  def mergeScaled(
       bufferAttrsOpt: Option[Seq[Attribute]],
       mults: Seq[Expression]): AggregateFunction = {
-    val effectiveMults = if (needsMultiplicity) mults else Nil
+    val target = partialAggregateFunction
+    val effectiveMults = if (target.needsMultiplicity) mults else Nil
     bufferAttrsOpt match {
       case None if effectiveMults.isEmpty => this
-      case None => MergeBuffer.of(this, children, effectiveMults, fromSingleRow = true)
-      case Some(bufs) => MergeBuffer.of(this, bufs, effectiveMults, fromSingleRow = false)
+      case None => MergeBuffer.of(target, target.children, effectiveMults, fromSingleRow = true)
+      case Some(bufs) => MergeBuffer.of(target, bufs, effectiveMults, fromSingleRow = false)
     }
   }
 }
@@ -532,13 +539,9 @@ private[sql] object SplittableAggregate {
     }
   }
 
-  /**
-   * Lifts a single unaggregated row into a 1-row partial buffer by substituting `initialValues`
-   * for `aggBufferAttributes` in `targetFn.updateExpressions` and simplifying zero identities.
-   */
-  private[aggregate] def liftSingleRow(targetFn: DeclarativeAggregate): Seq[Expression] = {
-    val initMap = AttributeMap(targetFn.aggBufferAttributes.zip(targetFn.initialValues))
-    targetFn.updateExpressions.map { expr =>
+  private def defaultLiftSingleRow(fn: DeclarativeAggregate): Seq[Expression] = {
+    val initMap = AttributeMap(fn.aggBufferAttributes.zip(fn.initialValues))
+    fn.updateExpressions.map { expr =>
       simplifyZeroInit(expr.transform { case a: Attribute => initMap.getOrElse(a, a) })
     }
   }
@@ -554,12 +557,6 @@ private[sql] object SplittableAggregate {
         if d.isZero && r.dataType == dt => r
     case If(Literal(false, BooleanType), _, f) => f
     case If(Literal(true, BooleanType), t, _) => t
-    case TryEval(s: objects.StaticInvoke)
-        if s.functionName == "add128LongExact" &&
-          s.arguments.length == 3 &&
-          s.arguments.head == Literal(0L, LongType) &&
-          s.arguments(1) == Literal(0L, LongType) =>
-      ShiftRight(s.arguments(2), Literal(63))
   }
 }
 

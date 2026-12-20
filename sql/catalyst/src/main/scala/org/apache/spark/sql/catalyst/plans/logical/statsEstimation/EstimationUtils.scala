@@ -537,63 +537,78 @@ object EstimationUtils {
     plan.stats.rowCount.filter(_ > 0).flatMap { rows =>
       val rowCount = rows.toDouble
       val perOriginNdvs = new IdentityHashMap[LogicalPlan, mutable.HashMap[ExprId, Double]]()
+      val perOriginMaxRows = new IdentityHashMap[LogicalPlan, Double]()
+      // Walking through a single-reference alias `f(x)` only yields an upper bound
+      // (`NDV(f(x)) <= NDV(x)`), so reaching 1.0 through a transform cannot prove uniqueness
+      // (e.g. `id % 5` or `year(d)` over a unique column).
+      var isUpperBound = false
 
-      def recordNdv(attr: Attribute, p: LogicalPlan): Boolean = p match {
-        case Project(projectList, child) =>
-          projectList.find(_.exprId == attr.exprId) match {
-            case Some(Alias(e, _)) if e.deterministic && e.references.isEmpty =>
-              true
-            case Some(Alias(e, _)) if e.deterministic && e.references.size == 1 =>
-              recordNdv(e.references.head, child)
-            case Some(_: Alias) =>
-              false
-            case _ =>
-              recordNdv(attr, child)
-          }
-        case Filter(cond, child) if !constrainsAttr(cond, attr) =>
-          recordNdv(attr, child)
-        case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
-          recordNdv(attr, left)
-        case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
-          recordNdv(attr, right)
-        case _ =>
-          val ndvOpt = for {
-            originRows <- p.stats.rowCount if originRows > 0
-            stat <- p.stats.attributeStats.get(attr)
-            distinctCount <- stat.distinctCount
-          } yield {
-            val adjusted =
-              if (stat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
-            val n0 = originRows.toDouble
-            val d0 = adjusted.toDouble.min(n0)
-            val expected = if (rowCount < n0 && d0 > 1.0 && d0 < n0) {
-              d0 * (1.0 - math.pow(1.0 - rowCount / n0, n0 / d0))
-            } else {
-              d0.min(rowCount)
+      def recordNdv(attr: Attribute, p: LogicalPlan, branchMaxRows: Double): Boolean = {
+        val nextMaxRows = p.stats.rowCount.filter(_ > 0)
+          .fold(branchMaxRows)(r => branchMaxRows.min(r.toDouble))
+        p match {
+          case Project(projectList, child) =>
+            projectList.find(_.exprId == attr.exprId) match {
+              case Some(Alias(e, _)) if e.deterministic && e.references.isEmpty =>
+                true
+              case Some(Alias(e, _)) if e.deterministic && e.references.size == 1 =>
+                isUpperBound = true
+                recordNdv(e.references.head, child, nextMaxRows)
+              case Some(_: Alias) =>
+                false
+              case _ =>
+                recordNdv(attr, child, nextMaxRows)
             }
-            (findLeaf(p).getOrElse(p), expected)
-          }
-          ndvOpt.exists { case (origin, d) =>
-            val ndvs = perOriginNdvs.computeIfAbsent(origin, _ => mutable.HashMap.empty)
-            ndvs(attr.exprId) = ndvs.get(attr.exprId).fold(d)(_.min(d))
-            true
-          }
+          case Filter(cond, child) if !constrainsAttr(cond, attr) =>
+            recordNdv(attr, child, nextMaxRows)
+          case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
+            recordNdv(attr, left, nextMaxRows)
+          case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
+            recordNdv(attr, right, nextMaxRows)
+          case _ =>
+            val ndvOpt = for {
+              originRows <- p.stats.rowCount if originRows > 0
+              stat <- p.stats.attributeStats.get(attr)
+              distinctCount <- stat.distinctCount
+            } yield {
+              val adjusted =
+                if (stat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
+              val n0 = originRows.toDouble
+              val d0 = adjusted.toDouble.min(n0)
+              val sampleRows = nextMaxRows.min(rowCount)
+              val expected = if (sampleRows < n0 && d0 > 1.0 && d0 < n0) {
+                d0 * (1.0 - math.pow(1.0 - sampleRows / n0, n0 / d0))
+              } else {
+                d0.min(sampleRows)
+              }
+              (findLeaf(p).getOrElse(p), expected)
+            }
+            ndvOpt.exists { case (origin, d) =>
+              val ndvs = perOriginNdvs.computeIfAbsent(origin, _ => mutable.HashMap.empty)
+              ndvs(attr.exprId) = ndvs.get(attr.exprId).fold(d)(_.min(d))
+              val prevMax = Option(perOriginMaxRows.get(origin)).getOrElse(rowCount)
+              perOriginMaxRows.put(origin, prevMax.min(nextMaxRows))
+              true
+            }
+        }
       }
 
-      if (!groupingAttrs.forall(recordNdv(_, plan))) {
+      if (!groupingAttrs.forall(recordNdv(_, plan, rowCount))) {
         None
       } else {
-        val estimatedGroups = perOriginNdvs.values().asScala.foldLeft(1.0) { (acc, ndvs) =>
-          val sorted = ndvs.values.toSeq.sortBy(-_)
+        val estimatedGroups = perOriginNdvs.entrySet().asScala.foldLeft(1.0) { (acc, entry) =>
+          val sorted = entry.getValue.values.toSeq.sortBy(-_)
           var weight = 1.0
           var combined = 1.0
           sorted.foreach { d =>
             combined *= math.pow(d.max(1.0), weight)
             weight *= 0.5
           }
-          acc * combined
+          val originMaxRows = Option(perOriginMaxRows.get(entry.getKey)).getOrElse(rowCount)
+          acc * combined.min(originMaxRows)
         }
-        Some((estimatedGroups / rowCount).min(1.0))
+        val ratio = (estimatedGroups / rowCount).min(1.0)
+        if (ratio >= 1.0 && isUpperBound) None else Some(ratio)
       }
     }
   }

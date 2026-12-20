@@ -432,8 +432,9 @@ class PushPartialAggregationThroughJoinSuite
       val countMb = mergeAggs(opt).head.aggregateExpressions.flatMap(_.collect {
         case mb @ MergeBuffer(_: Count, _, _, _) => mb
       }).head
-      assert(countMb.fromSingleRow && countMb.mults.size === 2)
-      val Seq(leftMult: Attribute, rightMult: Attribute) = countMb.mults
+      assert(!countMb.fromSingleRow && countMb.bufferInputs.size === 1 && countMb.mults.size === 1)
+      val Seq(leftMult: Attribute) = countMb.bufferInputs
+      val Seq(rightMult: Attribute) = countMb.mults
       assert(leftPa.bufferAttributes.contains(leftMult))
       assert(rightPa.bufferAttributes.contains(rightMult))
       assert(countMb.toString.contains("mult=["))
@@ -1606,8 +1607,11 @@ class PushPartialAggregationThroughJoinSuite
     val (d3k, d3g) = (attr("d3k"), attr("d3g"))
 
     // 1. 4-way star join `SMJ(BHJ(BHJ(fact, d1), d2), d3)`: `d1` and `d2` are non-expanding PK
-    //    broadcast dims while `fact` shrinks on `(fk1, fk2, fk3)`. PartialAggregate must push
-    //    straight through both inner BHJs all the way onto `fact`, leaving `d1` and `d2` alone.
+    //    broadcast dims. By the Shuffle-Boundary Principle, PartialAggregate stops RIGHT ABOVE
+    //    both non-expanding BHJs (directly below `SMJ`'s Exchange), dropping `fk1`/`fk2` in favor
+    //    of low-NDV `(d1g, d2g, fk3)`. When a deeper SMJ sits below a non-expanding BHJ
+    //    (`SMJ(BHJ(SMJ(fact, bigDim1), smallDim2), bigDim3)`), pushdown descends through the BHJ
+    //    to reach the deeper SMJ shuffle boundary.
     val starFact = statsPlan(1000000, 32,
       fk1 -> Some(colStat(10)), fk2 -> Some(colStat(10)),
       fk3 -> Some(colStat(10)), fv -> Some(colStat(1000)))
@@ -1625,12 +1629,55 @@ class PushPartialAggregationThroughJoinSuite
       .analyze
     withPushConf(ratio = 0.5, broadcastThreshold = 10L * 1024 * 1024) {
       val opt = Optimize.execute(starQ)
+      val topJoin = opt.collectFirst { case j: Join => j }.get
       val pas = partialAggs(opt)
-      assert(pas.size === 1, s"expected PartialAggregate pushed straight onto fact scan:\n$opt")
-      assert(pas.head.child === starFact ||
-        (pas.head.child.isInstanceOf[Project] && pas.head.child.children.head === starFact))
+      assert(pas.size === 1 && topJoin.left.isInstanceOf[PartialAggregate],
+        s"expected PartialAggregate directly above non-expanding BHJ pipeline:\n$opt")
+      assert(AttributeSet(pas.head.groupingExpressions) === AttributeSet(Seq(fk3, d1g, d2g)))
       assertValidOptimized(starQ, opt)
       comparePlans(PushPartialAggregationThroughJoin(opt), opt)
+
+      val bigDim1 = statsPlan(1000000, 32, d1k -> Some(colStat(1000000)), d1g -> Some(colStat(5)))
+      val deepSmjQ = starFact
+        .join(bigDim1, Inner, Some(fk1 === d1k))
+        .join(smallDim2, Inner, Some(fk2 === d2k))
+        .join(bigDim3, Inner, Some(fk3 === d3k))
+        .groupBy(d1g, d2g, d3g)(sum(fv).as("s")).analyze
+      val optDeep = Optimize.execute(deepSmjQ)
+      val deepPas = partialAggs(optDeep)
+      assert(deepPas.size === 1 && deepPas.head.child.collectLeaves() === Seq(starFact),
+        s"expected PartialAggregate to descend through BHJ to deeper SMJ leaf:\n$optDeep")
+      assertValidOptimized(deepSmjQ, optDeep)
+
+      // Q24a branch-2: capping `smallStore`'s combined NDV by its 40-row `originMaxRows` brings
+      // `BHJ(smallStore, bigAddr)` to ratio 0.40 <= 0.5 so PartialAggregate lands right ABOVE the
+      // BHJ (hashing only 5k post-filter rows instead of 1M rows of `bigAddr`); at a tighter
+      // threshold (0.3), it still falls back to pushing the reducible probe side `bigAddr`.
+      val (sSk, sZip, sName) = (attr("sSk"), attr("sZip"), attr("sName"))
+      val (caZip, caState) = (attr("caZip"), attr("caState"))
+      val (ssSk, ssV) = (attr("ssSk"), attr("ssV"))
+      val smallStore = statsPlan(40, 16,
+        sSk -> Some(colStat(40)), sZip -> Some(colStat(40)), sName -> Some(colStat(40)))
+      val bigAddr = statsPlan(1000000, 16,
+        caZip -> Some(colStat(8000)), caState -> Some(colStat(50)))
+      val ssUnique = statsPlan(1000000, 24,
+        ssSk -> Some(colStat(40)), ssV -> Some(colStat(1000000)))
+      val q24Branch2 = ssUnique
+        .join(smallStore.join(bigAddr, Inner, Some(sZip === caZip)), Inner, Some(ssSk === sSk))
+        .groupBy(ssV, sName, caState)(sum(ssV).as("netpaid")).analyze
+      val optQ24B2 = Optimize.execute(q24Branch2)
+      val q24B2Join = optQ24B2.collectFirst { case j: Join => j }.get
+      assert(q24B2Join.right.isInstanceOf[PartialAggregate],
+        s"expected PartialAggregate above BHJ(smallStore, bigAddr) at ratio 0.5:\n$optQ24B2")
+      assertValidOptimized(q24Branch2, optQ24B2)
+
+      withPushConf(ratio = 0.3, broadcastThreshold = 10L * 1024 * 1024) {
+        val optQ24Fallback = Optimize.execute(q24Branch2)
+        val fbPas = partialAggs(optQ24Fallback)
+        assert(fbPas.size === 1 && fbPas.head.child.collectLeaves() === Seq(bigAddr),
+          s"expected probe-side fallback onto bigAddr at ratio 0.3:\n$optQ24Fallback")
+        assertValidOptimized(q24Branch2, optQ24Fallback)
+      }
     }
 
     // 2. Q24a-style M:N dimension table buried BELOW the top join (`(fact JOIN addr) JOIN item`):

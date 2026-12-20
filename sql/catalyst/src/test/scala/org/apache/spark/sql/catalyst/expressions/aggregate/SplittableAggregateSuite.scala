@@ -208,9 +208,12 @@ class SplittableAggregateSuite extends SparkFunSuite with SQLHelper {
       disSingle, Seq(longCol, multIn), s2, Seq(null, 4L))
     assert(evalDisSingle.eval(InternalRow.fromSeq(s3)) === 0L)
 
-    // Count(1) lifted with 1 mult simplifies `1L * m -> m` (no Multiply in updateExpressions).
+    // Count(1) with 1 mult uses the mult directly as a Count partial buffer (`merge_count(m)`).
     val cntSingle = pushable(Count(Literal(1)))
       .mergeScaled(None, Seq(multIn)).asInstanceOf[MergeBuffer]
+    assert(!cntSingle.fromSingleRow && cntSingle.mults.isEmpty &&
+      cntSingle.bufferInputs == Seq(multIn))
+    assert(cntSingle.toString === s"merge_count($multIn)")
     assert(!cntSingle.updateExpressions.head.exists(_.isInstanceOf[Multiply]))
     assert(evalMergedPartial(cntSingle, Seq(multIn), Seq(10L), Seq(5L)) === Seq(15L))
 

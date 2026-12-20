@@ -109,6 +109,17 @@ case class Count(children: Seq[Expression]) extends DeclarativeAggregate
   override def scaleBuffer(bufferExprs: Seq[Expression], mult: Expression): Seq[Expression] =
     Seq(SplittableAggregate.scaleCount(this, bufferExprs.head, mult))
 
+  override def mergeScaled(
+      bufferAttrsOpt: Option[Seq[Attribute]],
+      mults: Seq[Expression]): AggregateFunction = {
+    if (bufferAttrsOpt.isEmpty && mults.nonEmpty && children.forall(!_.nullable)) {
+      // Every emitted multiplicity `partial_count(1)` is already a valid Count partial buffer.
+      MergeBuffer.of(this, Seq(mults.head), mults.tail, fromSingleRow = false)
+    } else {
+      super.mergeScaled(bufferAttrsOpt, mults)
+    }
+  }
+
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Count =
     copy(children = newChildren)
 }
