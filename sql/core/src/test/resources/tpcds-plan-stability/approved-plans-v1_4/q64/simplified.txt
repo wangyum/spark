@@ -76,12 +76,12 @@ WholeStageCodegen (54)
                                                                                                 Sort [cs_item_sk]
                                                                                                   Project [cs_item_sk]
                                                                                                     Filter [sale,refund]
-                                                                                                      HashAggregate [cs_item_sk,sum,sum,isEmpty] [sum(UnscaledValue(cs_ext_list_price)),sum(((cr_refunded_cash + cr_reversed_charge) + cr_store_credit)),sale,refund,sum,sum,isEmpty]
+                                                                                                      HashAggregate [cs_item_sk,sumLo,sumHi,sum,isEmpty] [merge_sum(sumLoL, sumHiL, mult=[countL]),merge_sum(sum, isEmpty, mult=[countL]),sale,refund,sumLo,sumHi,sum,isEmpty]
                                                                                                         InputAdapter
                                                                                                           Exchange [cs_item_sk] #6
                                                                                                             WholeStageCodegen (8)
-                                                                                                              SortAggregate [cs_item_sk,cs_ext_list_price,cr_refunded_cash,cr_reversed_charge,cr_store_credit] [sum,sum,isEmpty,sum,sum,isEmpty]
-                                                                                                                Project [cs_item_sk,cs_ext_list_price,cr_refunded_cash,cr_reversed_charge,cr_store_credit]
+                                                                                                              SortAggregate [cs_item_sk,sumLo,sumHi,count,sum,isEmpty,count] [sumLo,sumHi,sum,isEmpty,sumLo,sumHi,sum,isEmpty]
+                                                                                                                Project [cs_item_sk,sumLo,sumHi,count,sum,isEmpty,count]
                                                                                                                   SortMergeJoin [cs_item_sk,cs_order_number,cr_item_sk,cr_order_number]
                                                                                                                     InputAdapter
                                                                                                                       WholeStageCodegen (5)
@@ -89,22 +89,24 @@ WholeStageCodegen (54)
                                                                                                                           InputAdapter
                                                                                                                             Exchange [cs_item_sk,cs_order_number] #7
                                                                                                                               WholeStageCodegen (4)
-                                                                                                                                Project [cs_item_sk,cs_order_number,cs_ext_list_price]
-                                                                                                                                  Filter [cs_item_sk,cs_order_number]
-                                                                                                                                    ColumnarToRow
-                                                                                                                                      InputAdapter
-                                                                                                                                        Scan parquet spark_catalog.default.catalog_sales [cs_item_sk,cs_order_number,cs_ext_list_price,cs_sold_date_sk]
+                                                                                                                                PartialHashAggregate [cs_item_sk,cs_order_number,cs_ext_list_price] [sumLo,sumHi,count,sumLo,sumHi,count]
+                                                                                                                                  Project [cs_item_sk,cs_order_number,cs_ext_list_price]
+                                                                                                                                    Filter [cs_item_sk,cs_order_number]
+                                                                                                                                      ColumnarToRow
+                                                                                                                                        InputAdapter
+                                                                                                                                          Scan parquet spark_catalog.default.catalog_sales [cs_item_sk,cs_order_number,cs_ext_list_price,cs_sold_date_sk]
                                                                                                                     InputAdapter
                                                                                                                       WholeStageCodegen (7)
                                                                                                                         Sort [cr_item_sk,cr_order_number]
                                                                                                                           InputAdapter
                                                                                                                             Exchange [cr_item_sk,cr_order_number] #8
                                                                                                                               WholeStageCodegen (6)
-                                                                                                                                Project [cr_item_sk,cr_order_number,cr_refunded_cash,cr_reversed_charge,cr_store_credit]
-                                                                                                                                  Filter [cr_item_sk,cr_order_number]
-                                                                                                                                    ColumnarToRow
-                                                                                                                                      InputAdapter
-                                                                                                                                        Scan parquet spark_catalog.default.catalog_returns [cr_item_sk,cr_order_number,cr_refunded_cash,cr_reversed_charge,cr_store_credit,cr_returned_date_sk]
+                                                                                                                                PartialHashAggregate [cr_item_sk,cr_order_number,cr_refunded_cash,cr_reversed_charge,cr_store_credit] [sum,isEmpty,count,sum,isEmpty,count]
+                                                                                                                                  Project [cr_item_sk,cr_order_number,cr_refunded_cash,cr_reversed_charge,cr_store_credit]
+                                                                                                                                    Filter [cr_item_sk,cr_order_number]
+                                                                                                                                      ColumnarToRow
+                                                                                                                                        InputAdapter
+                                                                                                                                          Scan parquet spark_catalog.default.catalog_returns [cr_item_sk,cr_order_number,cr_refunded_cash,cr_reversed_charge,cr_store_credit,cr_returned_date_sk]
                                                                                         InputAdapter
                                                                                           ReusedExchange [d_date_sk,d_year] #5
                                                                                     InputAdapter
@@ -252,9 +254,9 @@ WholeStageCodegen (54)
                                                                                                 Sort [cs_item_sk]
                                                                                                   Project [cs_item_sk]
                                                                                                     Filter [sale,refund]
-                                                                                                      HashAggregate [cs_item_sk,sum,sum,isEmpty] [sum(UnscaledValue(cs_ext_list_price)),sum(((cr_refunded_cash + cr_reversed_charge) + cr_store_credit)),sale,refund,sum,sum,isEmpty]
+                                                                                                      HashAggregate [cs_item_sk,sumLo,sumHi,sum,isEmpty] [merge_sum(sumLoL, sumHiL, mult=[countL]),merge_sum(sum, isEmpty, mult=[countL]),sale,refund,sumLo,sumHi,sum,isEmpty]
                                                                                                         InputAdapter
-                                                                                                          ReusedExchange [cs_item_sk,sum,sum,isEmpty] #6
+                                                                                                          ReusedExchange [cs_item_sk,sumLo,sumHi,sum,isEmpty] #6
                                                                                         InputAdapter
                                                                                           ReusedExchange [d_date_sk,d_year] #21
                                                                                     InputAdapter
