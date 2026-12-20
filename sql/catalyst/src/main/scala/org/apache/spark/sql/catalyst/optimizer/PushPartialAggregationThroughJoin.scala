@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, UserDefinedType}
+import org.apache.spark.sql.types.{DataType, Decimal, DecimalType, DoubleType, UserDefinedType}
 
 /**
  * Single-pass N-way map-side [[PartialAggregate]] pushdown through join trees:
@@ -92,7 +92,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       j: Join): Boolean = {
     !agg.isStreaming &&
       !hasDirectPartialAggregate(j) &&
-      isSupportedJoin(j) &&
+      isShuffleOrExpandingJoin(j) &&
       j.condition.forall(_.deterministic) &&
       groupingExps.forall(_.deterministic) &&
       aggExps.forall(_.deterministic) &&
@@ -200,10 +200,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   private def preferAboveNonExpandingBhj(plan: LogicalPlan): Boolean = plan match {
-    case JoinWithOptionalProject(_, j) if !isSupportedJoin(j) =>
+    case JoinWithOptionalProject(_, j) if !isShuffleOrExpandingJoin(j) =>
       getBroadcastHashJoinBuildSide(j, conf) match {
-        case Some(BuildLeft) => !containsSupportedJoin(j.right)
-        case Some(BuildRight) => !containsSupportedJoin(j.left)
+        case Some(BuildLeft) => !containsShuffleOrExpandingJoin(j.right)
+        case Some(BuildRight) => !containsShuffleOrExpandingJoin(j.left)
         case None => false
       }
     case _ => false
@@ -256,7 +256,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       case RightOuter => (false, true)
       case _ => (false, false)
     }
-    val (bhjLeft, bhjRight) = if (isRoot || isSupportedJoin(j)) {
+    val (bhjLeft, bhjRight) = if (isRoot || isShuffleOrExpandingJoin(j)) {
       (true, true)
     } else {
       getBroadcastHashJoinBuildSide(j, conf) match {
@@ -461,7 +461,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       case JoinWithOptionalProject(projOpt, j)
           if projOpt.forall(_.forall(_.deterministic)) &&
             j.condition.forall(_.deterministic) &&
-            isSupportedJoin(j) &&
+            isShuffleOrExpandingJoin(j) &&
             isSetJoinType(j.joinType) =>
         deduplicateJoinChildren(j, dppProtected).map { newJoin =>
           projOpt.map(Project(_, newJoin)).getOrElse(newJoin)
@@ -555,12 +555,44 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     if (collapsed.projectList == collapsed.child.output) collapsed.child else collapsed
   }
 
-  private def canPushUnconditionally(expr: Expression): Boolean =
-    expr.deterministic && !expr.containsPattern(PLAN_EXPRESSION) && !expr.exists {
-      case _: AttributeReference | _: Literal | _: ResolvedCollation |
-           _: If | _: CaseWhen | _: Upper | _: Lower => false
-      case e => !ExprUtils.isTotalOperator(e)
+  /**
+   * Whether `expr` can be evaluated safely on every row of a pushed join side before the join
+   * filters rows out. Combines [[ExprUtils.isTotalOperator]] with rule-local non-throwing checks
+   * in a single O(N) pass without touching shared [[Expression.isTotal]].
+   */
+  private def canPushUnconditionally(expr: Expression): Boolean = {
+    def isSafe(e: Expression): Boolean = e match {
+      case _: AttributeReference | _: Literal | _: ResolvedCollation => true
+      case _ if ExprUtils.isTotalOperator(e) || isRuleLocalNoThrow(e) =>
+        e.children.forall(isSafe)
+      case _ => false
     }
+    expr.deterministic && !expr.containsPattern(PLAN_EXPRESSION) && isSafe(expr)
+  }
+
+  private def isRuleLocalNoThrow(expr: Expression): Boolean = expr match {
+    case _: If | _: CaseWhen | _: Upper | _: Lower => true
+    case UnscaledValue(child) => child.dataType match {
+      case DecimalType.Fixed(p, s) => s >= 0 && p <= Decimal.MAX_LONG_DIGITS
+      case _ => false
+    }
+    case Divide(l, Literal(d: Double, DoubleType), _) if l.dataType == DoubleType => d != 0.0
+    case b: BinaryArithmetic => (b.left.dataType, b.right.dataType, b.dataType) match {
+      case (DecimalType.Fixed(p1, s1), DecimalType.Fixed(p2, s2), DecimalType.Fixed(outP, outS))
+          if s1 >= 0 && s2 >= 0 && outS >= 0 =>
+        val (i1, i2, outInt) = (p1 - s1, p2 - s2, outP - outS)
+        b match {
+          case _: Add | _: Subtract => outInt >= math.max(i1, i2) + 1
+          case _: Multiply => outInt >= i1 + i2 + (if (outS < s1 + s2) 1 else 0)
+          case Divide(_, Literal(d: Decimal, _), _) if !d.isZero =>
+            val divScale = if (d.abs >= Decimal.ONE) 0 else s2
+            outInt >= i1 + divScale + (if (outS < s1 - divScale) 1 else 0)
+          case _ => false
+        }
+      case _ => false
+    }
+    case _ => false
+  }
 
   private def hasDirectPartialAggregate(plan: LogicalPlan): Boolean = plan match {
     case _: PartialAggregate => true
@@ -594,16 +626,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
     }
 
-  private def isSupportedJoin(join: Join): Boolean =
+  private def isShuffleOrExpandingJoin(join: Join): Boolean =
     !canPlanAsBroadcastHashJoin(join, conf) ||
       join.stats.rowCount.exists { joinCnt =>
         join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
       }
 
-  private def containsSupportedJoin(plan: LogicalPlan): Boolean = plan match {
+  private def containsShuffleOrExpandingJoin(plan: LogicalPlan): Boolean = plan match {
     case j: Join =>
-      isSupportedJoin(j) || containsSupportedJoin(j.left) || containsSupportedJoin(j.right)
-    case Project(_, child) => containsSupportedJoin(child)
+      isShuffleOrExpandingJoin(j) ||
+        containsShuffleOrExpandingJoin(j.left) ||
+        containsShuffleOrExpandingJoin(j.right)
+    case Project(_, child) => containsShuffleOrExpandingJoin(child)
     case _ => false
   }
 

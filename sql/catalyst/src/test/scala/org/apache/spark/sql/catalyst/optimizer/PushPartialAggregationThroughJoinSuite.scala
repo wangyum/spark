@@ -394,7 +394,7 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("isSupportedJoin broadcast threshold boundaries (<= 2x skipped, > 2x pushed)") {
+  test("isShuffleOrExpandingJoin broadcast threshold boundaries (<= 2x skipped, > 2x pushed)") {
     withPushConf(broadcastThreshold = 10L * 1024 * 1024) {
       val fact = statsPlan(1000, 12,
         attr("fa") -> Some(colStat(10)),
@@ -594,13 +594,21 @@ class PushPartialAggregationThroughJoinSuite
     val qtyAttr = AttributeReference("qty", IntegerType)()
     val d7Attr = AttributeReference("d7", DecimalType(7, 2))()
     val d10Attr = AttributeReference("d10", DecimalType(10, 2))()
+    val d18Attr = AttributeReference("d18", DecimalType(18, 2))()
+    val d20s0Attr = AttributeReference("d20s0", DecimalType(20, 0))()
     val d20s2Attr = AttributeReference("d20s2", DecimalType(20, 2))()
+    val d20s10Attr = AttributeReference("d20s10", DecimalType(20, 10))()
+    val d26s10Attr = AttributeReference("d26s10", DecimalType(26, 10))()
     val d38s0Attr = AttributeReference("d38s0", DecimalType(38, 0))()
+    val d38s2Attr = AttributeReference("d38s2", DecimalType(38, 2))()
+    val d38s38Attr = AttributeReference("d38s38", DecimalType(38, 38))()
     val dblAttr = AttributeReference("dbl", DoubleType)()
     val fact = statsPlan(rowCount, 64,
       (kAttr -> Some(colStat(10))) +:
-        Seq(qtyAttr, d7Attr, d10Attr, d20s2Attr, d38s0Attr, dblAttr).map(_ -> None): _*)
-    val ansiCtx = NumericEvalContext(EvalMode.ANSI)
+        Seq(qtyAttr, d7Attr, d10Attr, d18Attr, d20s0Attr, d20s2Attr, d20s10Attr,
+          d26s10Attr, d38s0Attr, d38s2Attr, d38s38Attr, dblAttr).map(_ -> None): _*)
+    val ansiLoss = NumericEvalContext(EvalMode.ANSI, allowDecimalPrecisionLoss = true)
+    val ansiNoLoss = NumericEvalContext(EvalMode.ANSI, allowDecimalPrecisionLoss = false)
 
     def planFor(expr: Expression): LogicalPlan = {
       Optimize.execute(fact.join(testRelationUnique, Inner, Some(kAttr === uniqueAttrP))
@@ -608,20 +616,56 @@ class PushPartialAggregationThroughJoinSuite
     }
 
     withPushConf() {
+      val dec0 = Literal.create(Decimal(0, 1, 0), DecimalType(1, 0))
+      val dec1 = Literal.create(Decimal(1, 1, 0), DecimalType(1, 0))
       val dec2 = Literal.create(Decimal(2, 1, 0), DecimalType(1, 0))
+      val decHalf = Literal.create(Decimal(5, 1, 1), DecimalType(1, 1))
+      val decTiny = Literal.create(Decimal(1, 2, 2), DecimalType(2, 2))
+
+      // Provably overflow-free under ANSI mode: must push.
       Seq(
-        Multiply(Cast(qtyAttr, DecimalType(10, 0), evalMode = EvalMode.ANSI), d7Attr, ansiCtx),
-        Divide(d10Attr, dec2, ansiCtx),
-        Divide(dblAttr, Literal(2.0), ansiCtx)
+        Multiply(Cast(qtyAttr, DecimalType(10, 0), evalMode = EvalMode.ANSI), d7Attr, ansiLoss),
+        Subtract(d7Attr, d7Attr, ansiLoss),
+        Add(d7Attr, d7Attr, ansiLoss),
+        Divide(d10Attr, dec2, ansiLoss),
+        Divide(d7Attr, decHalf, ansiLoss),
+        Multiply(d20s10Attr, d20s10Attr, ansiLoss),
+        Add(d38s38Attr, d38s38Attr, ansiLoss),
+        Divide(dblAttr, Literal(2.0), ansiLoss),
+        UnscaledValue(d18Attr)
       ).foreach { expr =>
         assert(partialAggs(planFor(expr)).size === 1, s"Expected pushdown for $expr")
       }
+
+      // Can overflow or divide by zero under ANSI mode: must NOT push.
       Seq(
-        Add(d38s0Attr, d38s0Attr, ansiCtx),
-        Multiply(qtyAttr, qtyAttr, ansiCtx),
+        Add(d38s0Attr, d38s0Attr, ansiLoss),
+        Subtract(d38s0Attr, d38s0Attr, ansiLoss),
+        Add(d38s38Attr, d38s38Attr, ansiNoLoss),
+        Multiply(d20s0Attr, d20s0Attr, ansiLoss),
+        Multiply(d20s2Attr, d20s2Attr, ansiLoss),
+        // Exact +1 rounding-carry boundary: outInt = 32 == i1 + i2 (16 + 16), outS = 6 < 20.
+        Multiply(d26s10Attr, d26s10Attr, ansiLoss),
+        Divide(d38s2Attr, dec1, ansiLoss),
+        Divide(d38s0Attr, decTiny, ansiLoss),
+        Divide(d10Attr, dec0, ansiLoss),
+        Divide(d10Attr, d7Attr, ansiLoss),
+        Divide(dblAttr, Literal(0.0), ansiLoss),
+        Divide(dblAttr, Literal(-0.0), ansiLoss),
+        Multiply(qtyAttr, qtyAttr, ansiLoss),
         UnscaledValue(d20s2Attr)
       ).foreach { expr =>
         assert(partialAggs(planFor(expr)).isEmpty, s"Expected no pushdown for $expr")
+      }
+
+      // Negative-scale decimal UnscaledValue must NOT push.
+      withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+        val negScale = AttributeReference("neg", DecimalType(3, -2))()
+        val negFact = statsPlan(rowCount, 64, kAttr -> Some(colStat(10)), negScale -> None)
+        val negPlan = Optimize.execute(
+          negFact.join(testRelationUnique, Inner, Some(kAttr === uniqueAttrP))
+            .groupBy(uniqueAttrP)(sum(UnscaledValue(negScale)).as("s")).analyze)
+        assert(partialAggs(negPlan).isEmpty)
       }
     }
   }
@@ -1781,6 +1825,250 @@ class PushPartialAggregationThroughJoinSuite
         assertValidOptimized(qSemi, optSemi)
         comparePlans(PushPartialAggregationThroughJoin(optSemi), optSemi)
       }
+    }
+  }
+
+  // ===============================================================================================
+  // Set-context partial deduplication (LeftSemi/LeftAnti and DISTINCT joins)
+  // ===============================================================================================
+
+  private val dedupRel1 = LocalRelation($"a".int, $"b".int, $"c".int)
+  private val dedupRel2 = LocalRelation($"x".int, $"y".int, $"z".int)
+
+  test("Deduplicate the right side of left semi/anti join") {
+    withPushConf(ratio = 1.0) {
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val originalQuery = dedupRel1
+          .join(dedupRel2, joinType = joinType, condition = Some($"a" === $"x"))
+          .analyze
+
+        val prunedRight = dedupRel2.select($"x")
+        val correctRight = PartialAggregate(Seq($"x"), Nil, Nil, prunedRight).as("r")
+        val correctAnswer = EliminateSubqueryAliases(dedupRel1.join(correctRight,
+          joinType = joinType, condition = Some($"a" === $"x")).analyze)
+
+        val optimized = Optimize.execute(originalQuery)
+        comparePlans(optimized, correctAnswer)
+        comparePlans(PushPartialAggregationThroughJoin(optimized), optimized)
+      }
+    }
+  }
+
+  test("Deduplicate join children under distinct-only and all-DISTINCT aggregates") {
+    withPushConf(ratio = 1.0) {
+      Seq(Inner, LeftOuter, RightOuter, FullOuter, Cross).foreach { joinType =>
+        val cond = if (joinType == Cross) None else Some($"a" === $"x")
+        val q = dedupRel1.join(dedupRel2, joinType, cond)
+          .groupBy($"b", $"y")($"b", $"y").analyze
+        val opt = Optimize.execute(q)
+        val pas = partialAggs(opt)
+        assert(pas.size === 2 && pas.forall(_.aggregateExpressions.isEmpty))
+        comparePlans(PushPartialAggregationThroughJoin(opt), opt)
+      }
+
+      // Cross join with empty right output: only left side is deduplicated.
+      val crossEmptyRight = dedupRel1.join(dedupRel2, Cross, None)
+        .groupBy($"b")($"b").analyze
+      val joinNode = Optimize.execute(crossEmptyRight).collectFirst { case j: Join => j }.get
+      assert(joinNode.left.isInstanceOf[PartialAggregate])
+      assert(!joinNode.right.isInstanceOf[PartialAggregate])
+
+      // All-DISTINCT aggregate deduplicates both join children.
+      val allDistinct = dedupRel1.join(dedupRel2, LeftOuter, Some($"a" === $"x"))
+        .groupBy($"y")(countDistinct($"c").as("cd")).analyze
+      assert(partialAggs(Optimize.execute(allDistinct)).size === 2)
+
+      // Q95-style LeftSemi whose right child is an Inner Join tree: Set-context N-way recursion
+      // pushes group-only PartialAggregate directly onto both inner leaves before the inner join.
+      val t3 = LocalRelation($"p".int, $"q".int)
+      val semiJoinTree = dedupRel1.join(
+        dedupRel2.join(t3, Inner, Some($"x" === $"p")).select($"x"),
+        LeftSemi, Some($"a" === $"x")).analyze
+      val optTree = Optimize.execute(semiJoinTree)
+      val treePas = partialAggs(optTree)
+      assert(treePas.size === 2 && treePas.forall(_.child.collectLeaves().size === 1),
+        s"expected both inner leaves deduplicated before inner join:\n$optTree")
+      comparePlans(PushPartialAggregationThroughJoin(optTree), optTree)
+    }
+  }
+
+  test("Do not deduplicate if right side is already an aggregate") {
+    withPushConf(ratio = 1.0) {
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val originalQuery = dedupRel1
+          .join(dedupRel2.groupBy($"x", $"y")($"x", $"y"), joinType = joinType,
+            condition = Some($"a" === $"x"))
+          .analyze
+
+        comparePlans(Optimize.execute(originalQuery),
+          CollapseProject(ColumnPruning(originalQuery)))
+      }
+    }
+  }
+
+  test("Do not deduplicate if right side output is empty") {
+    withPushConf(ratio = 1.0) {
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val originalQuery = dedupRel1
+          .join(dedupRel2, joinType = joinType, condition = None)
+          .analyze
+
+        comparePlans(Optimize.execute(originalQuery),
+          CollapseProject(ColumnPruning(originalQuery)))
+      }
+    }
+  }
+
+  test("Do not deduplicate a non-binary-collation column") {
+    withPushConf(ratio = 1.0) {
+      val left = LocalRelation($"p".int, $"q".string("UTF8_LCASE"))
+      val right = LocalRelation($"x".int, $"s".string("UTF8_LCASE"))
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val originalQuery = left
+          .join(right, joinType = joinType, condition = Some($"p" === $"x" && $"q" === $"s"))
+          .analyze
+
+        comparePlans(Optimize.execute(originalQuery),
+          CollapseProject(ColumnPruning(originalQuery)))
+      }
+    }
+  }
+
+  test("Do not deduplicate non-orderable or floating-point columns") {
+    withPushConf(ratio = 1.0) {
+      val mapRight = LocalRelation(
+        $"x".int, AttributeReference("m", MapType(StringType, IntegerType))())
+      val variantRight = LocalRelation($"x".int, AttributeReference("v", VariantType)())
+      val doubleRight = LocalRelation($"x".int, AttributeReference("d", DoubleType)())
+      Seq(
+        (mapRight, $"a" === $"x" && EqualTo($"b", Size($"m"))),
+        (variantRight, $"a" === $"x" && EqualTo($"b", If($"v".isNull, Literal(0), Literal(1)))),
+        (doubleRight, $"a" === $"x" && $"b".cast(DoubleType) > $"d")
+      ).foreach { case (right, cond) =>
+        Seq(LeftSemi, LeftAnti).foreach { joinType =>
+          val originalQuery = dedupRel1
+            .join(right, joinType = joinType, condition = Some(cond))
+            .analyze
+
+          val optimized = Optimize.execute(originalQuery)
+          assert(!optimized.exists(_.isInstanceOf[PartialAggregate]),
+            s"expected no PartialAggregate for ${right.output}, got:\n$optimized")
+        }
+      }
+    }
+  }
+
+  test("Do not deduplicate with a non-deterministic join condition") {
+    withPushConf(ratio = 1.0) {
+      val a = dedupRel1.output.head
+      val x = dedupRel2.output.head
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val originalQuery = Join(
+          dedupRel1, dedupRel2, joinType,
+          Some((a === x) && (Rand(1L) > 0.5)), JoinHint.NONE)
+
+        assert(PushPartialAggregationThroughJoin(originalQuery) === originalQuery)
+      }
+    }
+  }
+
+  test("Do not deduplicate across a streaming join") {
+    withPushConf(ratio = 1.0) {
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val streamingRight = LocalRelation(dedupRel2.output, isStreaming = true)
+        val originalQuery = dedupRel1
+          .join(streamingRight, joinType = joinType, condition = Some($"a" === $"x"))
+          .analyze
+
+        comparePlans(Optimize.execute(originalQuery),
+          CollapseProject(ColumnPruning(originalQuery)))
+      }
+    }
+  }
+
+  test("Do not deduplicate if right side can be planned as a broadcast hash join") {
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024) {
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val originalQuery = dedupRel1
+          .join(dedupRel2, joinType = joinType, condition = Some($"a" === $"x"))
+          .analyze
+
+        comparePlans(Optimize.execute(originalQuery),
+          CollapseProject(ColumnPruning(originalQuery)))
+      }
+    }
+  }
+
+  test("CBO gating, disabled/non-semi joins, UDT, and useHashAggregation guard") {
+    val lk = attr("lk")
+    val rk = attr("rk")
+    val left = statsPlan(1000, 12, lk -> Some(colStat(1000)))
+    val lowNdvRight = statsPlan(1000, 12, rk -> Some(colStat(100)))
+    val highNdvRight = statsPlan(1000, 12, rk -> Some(colStat(800)))
+
+    withPushConf(ratio = 0.5) {
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val lowPlan = left.join(lowNdvRight, joinType, Some(lk === rk)).analyze
+        assert(Optimize.execute(lowPlan).exists(_.isInstanceOf[PartialAggregate]))
+
+        val highPlan = left.join(highNdvRight, joinType, Some(lk === rk)).analyze
+        assert(!Optimize.execute(highPlan).exists(_.isInstanceOf[PartialAggregate]))
+      }
+      Seq(Inner, LeftOuter).foreach { joinType =>
+        val nonSemi = left.join(lowNdvRight, joinType, Some(lk === rk)).analyze
+        assert(!Optimize.execute(nonSemi).exists(_.isInstanceOf[PartialAggregate]))
+      }
+    }
+
+    withPushConf(ratio = 0.0) {
+      val lowPlan = left.join(lowNdvRight, LeftSemi, Some(lk === rk)).analyze
+      assert(!Optimize.execute(lowPlan).exists(_.isInstanceOf[PartialAggregate]))
+    }
+    withPushConf(ratio = 0.5, extra = Seq(SQLConf.USE_HASH_AGG.key -> "false")) {
+      val lowPlan = left.join(lowNdvRight, LeftSemi, Some(lk === rk)).analyze
+      assert(!Optimize.execute(lowPlan).exists(_.isInstanceOf[PartialAggregate]))
+    }
+
+    withPushConf(ratio = 1.0) {
+      val udtAttr = AttributeReference("u", new TestUDT.MyDenseVectorUDT())()
+      val udtRight = LocalRelation($"x".int, udtAttr)
+      val udtPlan = dedupRel1
+        .join(udtRight, LeftSemi,
+          Some($"a" === $"x" && EqualTo($"b", If(udtAttr.isNull, Literal(0), Literal(1)))))
+        .analyze
+      assert(!Optimize.execute(udtPlan).exists(_.isInstanceOf[PartialAggregate]))
+    }
+  }
+
+  test("Defer rewriting plans rooted at Subquery and rewrite semi/anti inside subqueries") {
+    withPushConf(ratio = 1.0) {
+      val semiJoin = dedupRel1
+        .join(dedupRel2.select($"x"), LeftSemi, Some($"a" === $"x")).analyze
+
+      val wrapped = Subquery(semiJoin, correlated = false)
+      assert(PushPartialAggregationThroughJoin(wrapped) === wrapped)
+
+      val direct = PushPartialAggregationThroughJoin(semiJoin)
+      assert(direct.exists(_.isInstanceOf[PartialAggregate]))
+
+      val subAgg = semiJoin.groupBy()(count(1).as("c")).analyze
+      val outer = Filter(ScalarSubquery(subAgg) > 0L, LocalRelation($"k".int))
+      val optOuter = PushPartialAggregationThroughJoin(outer)
+      assert(optOuter.subqueriesAll.exists(_.exists(_.isInstanceOf[PartialAggregate])))
+
+      val distinctRight = Distinct(dedupRel2.select($"x"))
+      val qDistinctRight = dedupRel1
+        .join(distinctRight, LeftSemi, Some($"a" === $"x")).analyze
+      assert(!PushPartialAggregationThroughJoin(qDistinctRight)
+        .exists(_.isInstanceOf[PartialAggregate]))
+
+      val xAttr = dedupRel2.output.head
+      val projOverPa = Project(Seq(xAttr.as("x2")),
+        PartialAggregate(Seq(xAttr), Nil, Nil, dedupRel2.select(xAttr)))
+      val qProjOverPa = Join(
+        dedupRel1, projOverPa, LeftSemi,
+        Some(dedupRel1.output.head === projOverPa.output.head), JoinHint.NONE)
+      assert(PushPartialAggregationThroughJoin(qProjOverPa) === qProjOverPa)
     }
   }
 }

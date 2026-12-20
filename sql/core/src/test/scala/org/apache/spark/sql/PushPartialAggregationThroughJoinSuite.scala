@@ -1012,9 +1012,10 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       // `dpp_fact` (500 rows, 10 partitions on `store_id`) joins `dpp_dim`, which duplicates each
       // `store_id` 15x (150 rows total; 30 rows after filtering to `region = 'r0'` across 2 of 10
       // partitions). CBO estimates `500 * 30 / 10 = 1500 > max(500, 30) * 2 = 1000`, so the
-      // broadcast join expands past 2x and passes `isSupportedJoin`. Asserting `joinNode.left` IS
-      // pushed proves the rule fired on this join, while `!joinNode.right` + `SubqueryBroadcast`
-      // proves DPP protection kept the broadcast build side unwrapped and reusable end-to-end.
+      // broadcast join expands past 2x and passes `isShuffleOrExpandingJoin`. Asserting
+      // `joinNode.left` IS pushed proves the rule fired on this join, while `!joinNode.right` +
+      // `SubqueryBroadcast` proves DPP protection kept the broadcast build side unwrapped and
+      // reusable end-to-end.
       val pad = "x" * 200
       val dimPad = "y" * 500
       val factRows = (0 until 10).flatMap(s =>

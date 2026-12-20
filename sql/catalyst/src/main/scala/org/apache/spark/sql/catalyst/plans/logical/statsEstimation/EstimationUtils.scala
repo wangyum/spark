@@ -543,7 +543,7 @@ object EstimationUtils {
       // (e.g. `id % 5` or `year(d)` over a unique column).
       var isUpperBound = false
 
-      def recordNdv(attr: Attribute, p: LogicalPlan, branchMaxRows: Double): Boolean = {
+      def tryRecordNdv(attr: Attribute, p: LogicalPlan, branchMaxRows: Double): Boolean = {
         val nextMaxRows = p.stats.rowCount.filter(_ > 0)
           .fold(branchMaxRows)(r => branchMaxRows.min(r.toDouble))
         p match {
@@ -553,18 +553,18 @@ object EstimationUtils {
                 true
               case Some(Alias(e, _)) if e.deterministic && e.references.size == 1 =>
                 isUpperBound = true
-                recordNdv(e.references.head, child, nextMaxRows)
+                tryRecordNdv(e.references.head, child, nextMaxRows)
               case Some(_: Alias) =>
                 false
               case _ =>
-                recordNdv(attr, child, nextMaxRows)
+                tryRecordNdv(attr, child, nextMaxRows)
             }
           case Filter(cond, child) if !constrainsAttr(cond, attr) =>
-            recordNdv(attr, child, nextMaxRows)
+            tryRecordNdv(attr, child, nextMaxRows)
           case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
-            recordNdv(attr, left, nextMaxRows)
+            tryRecordNdv(attr, left, nextMaxRows)
           case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
-            recordNdv(attr, right, nextMaxRows)
+            tryRecordNdv(attr, right, nextMaxRows)
           case _ =>
             val ndvOpt = for {
               originRows <- p.stats.rowCount if originRows > 0
@@ -593,7 +593,7 @@ object EstimationUtils {
         }
       }
 
-      if (!groupingAttrs.forall(recordNdv(_, plan, rowCount))) {
+      if (!groupingAttrs.forall(tryRecordNdv(_, plan, rowCount))) {
         None
       } else {
         val estimatedGroups = perOriginNdvs.entrySet().asScala.foldLeft(1.0) { (acc, entry) =>

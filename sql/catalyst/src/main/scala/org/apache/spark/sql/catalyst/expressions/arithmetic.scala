@@ -349,18 +349,6 @@ abstract class BinaryArithmetic extends BinaryOperator with SupportQueryContext 
   protected def hasFloatOrDoubleOperands: Boolean =
     children.forall(e => e.dataType == FloatType || e.dataType == DoubleType)
 
-  /**
-   * Whether an Add or Subtract over non-negative-scale decimals has enough integer digits in its
-   * result type that overflow is impossible in ANSI mode.
-   */
-  protected def hasOverflowFreeDecimalAddSub: Boolean =
-    (left.dataType, right.dataType, dataType) match {
-      case (DecimalType.Fixed(p1, s1), DecimalType.Fixed(p2, s2), DecimalType.Fixed(outP, outS))
-          if outS >= 0 =>
-        outP - outS >= math.max(p1 - s1, p2 - s2) + 1
-      case _ => false
-    }
-
   private lazy val internalDataType: DataType = (left.dataType, right.dataType) match {
     case (DecimalType.Fixed(p1, s1), DecimalType.Fixed(p2, s2)) =>
       resultDecimalType(p1, s1, p2, s2)
@@ -575,10 +563,9 @@ case class Add(
 
   // Outside ANSI mode, it wraps an integral overflow in LEGACY mode and returns NULL for it in TRY
   // mode, and returns NULL on a decimal overflow. Over FLOAT and DOUBLE, it does not check for an
-  // overflow in ANSI mode either, and returns an infinity or NaN; over DECIMAL, it does unless the
-  // result type has enough integer digits to hold every possible sum.
-  override def isTotal: Boolean = hasTotalNumericOperands &&
-    (evalMode != EvalMode.ANSI || hasFloatOrDoubleOperands || hasOverflowFreeDecimalAddSub)
+  // overflow in ANSI mode either, and returns an infinity or NaN; over DECIMAL, it does.
+  override def isTotal: Boolean =
+    hasTotalNumericOperands && (evalMode != EvalMode.ANSI || hasFloatOrDoubleOperands)
 
   override def inputType: AbstractDataType = TypeCollection.NumericAndInterval
 
@@ -680,10 +667,9 @@ case class Subtract(
 
   // Outside ANSI mode, it wraps an integral overflow in LEGACY mode and returns NULL for it in TRY
   // mode, and returns NULL on a decimal overflow. Over FLOAT and DOUBLE, it does not check for an
-  // overflow in ANSI mode either, and returns an infinity or NaN; over DECIMAL, it does unless the
-  // result type has enough integer digits to hold every possible difference.
-  override def isTotal: Boolean = hasTotalNumericOperands &&
-    (evalMode != EvalMode.ANSI || hasFloatOrDoubleOperands || hasOverflowFreeDecimalAddSub)
+  // overflow in ANSI mode either, and returns an infinity or NaN; over DECIMAL, it does.
+  override def isTotal: Boolean =
+    hasTotalNumericOperands && (evalMode != EvalMode.ANSI || hasFloatOrDoubleOperands)
 
   override def inputType: AbstractDataType = TypeCollection.NumericAndInterval
 
@@ -777,19 +763,9 @@ case class Multiply(
 
   // Outside ANSI mode, it wraps an integral overflow in LEGACY mode and returns NULL for it in TRY
   // mode, and returns NULL on a decimal overflow. Over FLOAT and DOUBLE, it does not check for an
-  // overflow in ANSI mode either, and returns an infinity or NaN; over DECIMAL, it does unless the
-  // result type has enough integer digits to hold every possible product (including rounding carry
-  // when scale is reduced).
-  override def isTotal: Boolean = hasTotalNumericOperands &&
-    (evalMode != EvalMode.ANSI || hasFloatOrDoubleOperands || hasOverflowFreeDecimalMultiply)
-
-  private def hasOverflowFreeDecimalMultiply: Boolean =
-    (left.dataType, right.dataType, dataType) match {
-      case (DecimalType.Fixed(p1, s1), DecimalType.Fixed(p2, s2), DecimalType.Fixed(outP, outS))
-          if outS >= 0 =>
-        outP - outS >= (p1 - s1) + (p2 - s2) + (if (outS < s1 + s2) 1 else 0)
-      case _ => false
-    }
+  // overflow in ANSI mode either, and returns an infinity or NaN; over DECIMAL, it does.
+  override def isTotal: Boolean =
+    hasTotalNumericOperands && (evalMode != EvalMode.ANSI || hasFloatOrDoubleOperands)
 
   override def inputType: AbstractDataType = NumericType
 
@@ -1053,19 +1029,9 @@ case class Divide(
     this(left, right, NumericEvalContext.fromSQLConf(SQLConf.get))
 
   // Outside ANSI mode, it returns NULL on a division by zero or a decimal overflow: TRY mode
-  // behaves as LEGACY mode here. In ANSI mode, it raises on a zero divisor or decimal overflow
-  // unless dividing by a non-zero constant whose quotient cannot overflow the result type.
-  override def isTotal: Boolean =
-    hasTotalNumericOperands && (evalMode != EvalMode.ANSI || isSafeConstantDivide)
-
-  private def isSafeConstantDivide: Boolean = (left.dataType, right, dataType) match {
-    case (DoubleType, Literal(d: Double, DoubleType), DoubleType) => d != 0.0
-    case (DecimalType.Fixed(p1, s1), Literal(d: Decimal, DecimalType.Fixed(_, s2)),
-        DecimalType.Fixed(outP, outS)) if outS >= 0 && !d.isZero =>
-      val divScale = if (d.abs >= Decimal.ONE) 0 else s2
-      outP - outS >= (p1 - s1) + divScale + (if (outS < s1 - divScale) 1 else 0)
-    case _ => false
-  }
+  // behaves as LEGACY mode here. In ANSI mode, it raises on a zero divisor, also over FLOAT and
+  // DOUBLE.
+  override def isTotal: Boolean = hasTotalNumericOperands && evalMode != EvalMode.ANSI
 
   // `try_divide` has exactly the same behavior as the legacy divide, so here it only executes
   // the error code path when `evalMode` is `ANSI`.

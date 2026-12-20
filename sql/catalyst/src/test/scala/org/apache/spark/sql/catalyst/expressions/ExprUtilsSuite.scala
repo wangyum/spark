@@ -648,7 +648,6 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     val (legacyMode, ansiMode, tryCast) = (EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY)
     val d = AttributeReference("d", DoubleType)()
     val dec = AttributeReference("dec", DecimalType(10, 2))()
-    val wideDec = AttributeReference("wideDec", DecimalType(38, 0))()
     val s = AttributeReference("s", StringType)()
     val date = AttributeReference("date", DateType)()
     val interval = AttributeReference("i", DayTimeIntervalType())()
@@ -663,13 +662,11 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     val none = Set.empty[EvalMode.Value]
     def ctx(mode: EvalMode.Value): NumericEvalContext = NumericEvalContext(mode)
 
-    // Add, Subtract and Multiply: outside ANSI mode, over FLOAT and DOUBLE in every mode, and over
-    // DECIMAL when the result type has enough integer digits that overflow is impossible.
+    // Add, Subtract and Multiply: outside ANSI mode, and over FLOAT and DOUBLE in every mode.
     Seq[(Expression, Expression, NumericEvalContext) => Expression](Add(_, _, _),
         Subtract(_, _, _), Multiply(_, _, _)).foreach { build =>
       assert(modesOf(m => build(a, a, ctx(m))) === Set(legacyMode, tryCast))
-      assert(modesOf(m => build(wideDec, wideDec, ctx(m))) === Set(legacyMode, tryCast))
-      assert(modesOf(m => build(dec, dec, ctx(m))) === all)
+      assert(modesOf(m => build(dec, dec, ctx(m))) === Set(legacyMode, tryCast))
       assert(modesOf(m => build(d, d, ctx(m))) === all)
       assert(modesOf(m => build(interval, interval, ctx(m))) === none)
     }
@@ -752,68 +749,7 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       c != classOf[Expression] && c.getMethod("isTotal").getDeclaringClass != classOf[Expression]
     }
     assert(conditional.map(_.getSimpleName).sorted === Seq("Abs", "Add", "Cast", "Divide",
-      "IntegralDivide", "Multiply", "Pmod", "Remainder", "Subtract", "UnaryMinus", "UnscaledValue"))
-  }
-
-  test("isTotalOperator: UnscaledValue, overflow-free ANSI decimal math and constant divide") {
-    val ansiLoss = NumericEvalContext(EvalMode.ANSI, allowDecimalPrecisionLoss = true)
-    val ansiNoLoss = NumericEvalContext(EvalMode.ANSI, allowDecimalPrecisionLoss = false)
-    val d = AttributeReference("d", DoubleType)()
-    val d7 = AttributeReference("d7", DecimalType(7, 2))()
-    val d10 = AttributeReference("d10", DecimalType(10, 2))()
-    val d18 = AttributeReference("d18", DecimalType(18, 2))()
-    val d20s0 = AttributeReference("d20s0", DecimalType(20, 0))()
-    val d20s2 = AttributeReference("d20s2", DecimalType(20, 2))()
-    val d20s10 = AttributeReference("d20s10", DecimalType(20, 10))()
-    val d26s10 = AttributeReference("d26s10", DecimalType(26, 10))()
-    val d38s0 = AttributeReference("d38s0", DecimalType(38, 0))()
-    val d38s2 = AttributeReference("d38s2", DecimalType(38, 2))()
-    val d38s38 = AttributeReference("d38s38", DecimalType(38, 38))()
-    val dec0 = Literal.create(Decimal(0, 1, 0), DecimalType(1, 0))
-    val dec1 = Literal.create(Decimal(1, 1, 0), DecimalType(1, 0))
-    val dec2 = Literal.create(Decimal(2, 1, 0), DecimalType(1, 0))
-    val decHalf = Literal.create(Decimal(5, 1, 1), DecimalType(1, 1))
-    val decTiny = Literal.create(Decimal(1, 2, 2), DecimalType(2, 2))
-
-    // UnscaledValue is total for precision <= 18 with non-negative scale.
-    assert(ExprUtils.canEvaluateUnconditionally(UnscaledValue(d18)))
-    assert(!ExprUtils.canEvaluateUnconditionally(UnscaledValue(d20s2)))
-    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
-      val negScale = AttributeReference("n", DecimalType(3, -2))()
-      assert(!ExprUtils.canEvaluateUnconditionally(UnscaledValue(negScale)))
-    }
-
-    // Overflow-free ANSI decimal +/-/* are total; overflowing and rounding-carry boundary are not.
-    Seq[Expression](
-      Add(d7, d7, ansiLoss),
-      Subtract(d7, d7, ansiLoss),
-      Multiply(d7, d10, ansiLoss),
-      Multiply(d20s10, d20s10, ansiLoss),
-      Add(d38s38, d38s38, ansiLoss)
-    ).foreach(e => assert(ExprUtils.canEvaluateUnconditionally(e), e))
-    Seq[Expression](
-      Add(d38s0, d38s0, ansiLoss),
-      Subtract(d38s0, d38s0, ansiLoss),
-      Add(d38s38, d38s38, ansiNoLoss),
-      Multiply(d20s0, d20s0, ansiLoss),
-      Multiply(d20s2, d20s2, ansiLoss),
-      Multiply(d26s10, d26s10, ansiLoss)
-    ).foreach(e => assert(!ExprUtils.canEvaluateUnconditionally(e), e))
-
-    // Constant-divisor Divide is total in ANSI mode iff the divisor is non-zero and overflow-free.
-    Seq[Expression](
-      Divide(d10, dec2, ansiLoss),
-      Divide(d7, decHalf, ansiLoss),
-      Divide(d, Literal(2.0), ansiLoss)
-    ).foreach(e => assert(ExprUtils.canEvaluateUnconditionally(e), e))
-    Seq[Expression](
-      Divide(d38s2, dec1, ansiLoss),
-      Divide(d38s0, decTiny, ansiLoss),
-      Divide(d10, dec0, ansiLoss),
-      Divide(d10, d7, ansiLoss),
-      Divide(d, Literal(0.0), ansiLoss),
-      Divide(d, Literal(-0.0), ansiLoss)
-    ).foreach(e => assert(!ExprUtils.canEvaluateUnconditionally(e), e))
+      "IntegralDivide", "Multiply", "Pmod", "Remainder", "Subtract", "UnaryMinus"))
   }
 
   test("canEvaluateUnconditionally: non-deterministic expressions are excluded") {
