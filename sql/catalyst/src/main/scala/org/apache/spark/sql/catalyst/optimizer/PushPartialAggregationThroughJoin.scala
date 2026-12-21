@@ -108,6 +108,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       groupAttrs: Seq[Attribute],
       distinctAggs: Seq[AggregateExpression],
       val dppProtected: Set[LogicalPlan]) {
+    val isDistinctOnly: Boolean = distinctAggs.isEmpty
     val aliasNodes: AttributeMap[Alias] = getAliasMap(topProjList)
     val totalMultAggKeys: Set[Expression] = distinctAggs.collect {
       case ae if ae.aggregateFunction.asInstanceOf[SplittableAggregate].needsMultiplicity =>
@@ -167,7 +168,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val groupAttrs = agg.groupingExpressions.map(_.asInstanceOf[Attribute]).distinctBy(_.exprId)
     val ctx = new AggContext(topProjList, groupAttrs, distinctAggs, dppProtected)
 
-    pushIntoJoin(topJoin, Nil, shuffleDepth = 0, "", ctx).map { res =>
+    pushIntoJoin(topJoin, Nil, isTopLevel = true, "", ctx).map { res =>
       val missingTopAliases = topProjList.collect {
         case a: Alias if !res.plan.outputSet.contains(a.toAttribute) => a
       }
@@ -178,16 +179,16 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def pushSubtree(
       plan: LogicalPlan,
       parentKeys: Seq[Expression],
-      shuffleDepth: Int,
+      isTopLevel: Boolean,
       canStopHere: Boolean,
       name: String,
       ctx: AggContext): Option[PushResult] = {
     if (isDppProtected(plan, ctx.dppProtected)) {
       None
     } else {
-      pushIntoJoin(plan, parentKeys, shuffleDepth, name, ctx)
+      pushIntoJoin(plan, parentKeys, isTopLevel = false, name, ctx)
         .orElse(Option.when(canStopHere)(
-          tryPushNode(plan, parentKeys, isTopShuffleLevel = shuffleDepth == 1, name, ctx)).flatten)
+          tryPushNode(plan, parentKeys, isTopLevel, name, ctx)).flatten)
     }
   }
 
@@ -207,7 +208,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def pushIntoJoin(
       plan: LogicalPlan,
       parentKeys: Seq[Expression],
-      shuffleDepth: Int,
+      isTopLevel: Boolean,
       name: String,
       ctx: AggContext): Option[PushResult] = {
     val (innerProjOpt, j) = plan match {
@@ -226,16 +227,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     if (!allowLeft && !allowRight) {
       return None
     }
-    val nextDepth = if (isShuffleBoundary) shuffleDepth + 1 else shuffleDepth
+    // Only direct children of a top-level shuffle/expanding join qualify for speculative pushdown;
+    // descending through a top-level non-expanding BHJ or into nested joins clears `isTopLevel`.
+    val childIsTopLevel = isTopLevel && isShuffleBoundary
     val (lParentKeys, rParentKeys) = parentKeys.partition(_.references.subsetOf(j.left.outputSet))
     val resL = Option.when(allowLeft) {
       pushSubtree(
-        j.left, lParentKeys ++ lKeys, nextDepth, isShuffleBoundary,
+        j.left, lParentKeys ++ lKeys, childIsTopLevel, isShuffleBoundary,
         if (name.isEmpty) "left" else s"${name}_l", ctx)
     }.flatten
     val resR = Option.when(allowRight) {
       pushSubtree(
-        j.right, rParentKeys ++ rKeys, nextDepth, isShuffleBoundary,
+        j.right, rParentKeys ++ rKeys, childIsTopLevel, isShuffleBoundary,
         if (name.isEmpty) "right" else s"${name}_r", ctx)
     }.flatten
     val wrapperAttrs = innerProjOpt.map(_.map(_.asInstanceOf[Attribute]))
@@ -311,7 +314,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def tryPushNode(
       plan: LogicalPlan,
       joinKeys: Seq[Expression],
-      isTopShuffleLevel: Boolean,
+      isTopLevel: Boolean,
       name: String,
       ctx: AggContext): Option[PushResult] = {
     val planGroup = ctx.groupFor(plan.outputSet)
@@ -333,8 +336,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     if (isAlreadyReduced(plan, nodeGroupExps)) {
       return None
     }
-    val allowSpeculative = isTopShuffleLevel &&
-      (planAggs.nonEmpty || conf.partialAggregationOptimizationBenefitRatio == 1.0)
+    val allowSpeculative = isTopLevel &&
+      (planAggs.nonEmpty || ctx.isDistinctOnly ||
+        conf.partialAggregationOptimizationBenefitRatio == 1.0)
     if (!meetsBenefitRatio(
         estimateGroupReductionRatio(nodeGroupExps.toSeq, plan), allowSpeculative)) {
       return None
@@ -648,17 +652,23 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val (lowerOpt, upperOpt) = ratioBounds
     val threshold = conf.partialAggregationOptimizationBenefitRatio
     val uniqueBand = 1.0 - conf.ndvMaxError
-    // Never push when exact columns alone prove (near-)zero reduction within the HyperLogLog++
-    // `ndvMaxError` band (e.g. a primary key Spark has no declared uniqueness constraint for),
-    // even at `threshold == 1.0`. Otherwise push if the upper bound proves reduction `<= threshold`
-    // (below `uniqueBand`), or speculatively when `AdaptivePartialAggregation` is enabled.
-    if (lowerOpt.exists(_ >= uniqueBand)) {
-      false
-    } else {
-      upperOpt.filter(_ < uniqueBand) match {
-        case Some(ratio) => ratio <= threshold
-        case None => allowSpeculativePush && conf.adaptivePartialAggregationEnabled
-      }
+    upperOpt match {
+      case Some(_) if threshold == 1.0 =>
+        // Complete stats: 1.0 bypasses the CBO ratio and `uniqueBand` gates (keeping
+        // `isAlreadyReduced` / `distinctKeys` checks) and recurses normally through join trees.
+        true
+      case Some(ratio) if !lowerOpt.exists(_ >= uniqueBand) && ratio < uniqueBand =>
+        // Complete stats below the unique-key error band: gate on the configured threshold.
+        ratio <= threshold
+      case _ if threshold < 1.0 && lowerOpt.exists(_ >= uniqueBand) =>
+        // For thresholds < 1.0, never push when exact columns alone prove (near-)zero reduction
+        // within the HyperLogLog++ `ndvMaxError` band (even if another column lacks stats).
+        false
+      case _ =>
+        // Missing or partial stats (or transform-only upper bound in the unique band): cap at
+        // one top-level shuffle (`allowSpeculativePush`), never descending through a top-level
+        // non-expanding BHJ or into nested joins.
+        allowSpeculativePush
     }
   }
 
