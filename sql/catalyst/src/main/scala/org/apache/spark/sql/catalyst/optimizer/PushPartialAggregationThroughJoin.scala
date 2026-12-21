@@ -79,6 +79,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
       case agg @ Aggregate(_, aggExps, JoinWithOptionalProject(projectListOpt, j), _)
           if isEligibleRoot(agg, projectListOpt, j) =>
+        // Path A handles Multiset equi-joins and key-pruned Inner DISTINCT (supporting float,
+        // non-binary collation, and complex key pullout). Path B catches non-equi, cross-side
+        // GROUP BY, outer/cross DISTINCT, and all-DISTINCT aggregates via full-output dedup.
         tryPushAggThroughJoinTree(agg, j, projectListOpt, dppProtected)
           .orElse(tryDeduplicateDistinctJoin(agg, aggExps, projectListOpt, j, dppProtected))
           .getOrElse(agg)
@@ -140,12 +143,19 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       topProjList.collect { case a: Alias if attrs.contains(a.toAttribute) => a }
   }
 
+  private case class PushedBuffer(attrs: Seq[Attribute], ownMult: Option[Attribute])
+
   private case class PushResult(
       plan: LogicalPlan,
       keyRewrites: Map[Expression, Expression] = Map.empty,
-      // Keyed by `colAgg.canonicalized` -> `(ownerMultAttrOpt, partialBufferAttrs)`.
-      pushedBuffers: Map[Expression, (Option[Attribute], Seq[Attribute])] = Map.empty,
+      pushedBuffers: Map[Expression, PushedBuffer] = Map.empty,
       mults: Seq[Attribute] = Nil)
+
+  private case class JoinKeyPlan(
+      groupingAttrs: Seq[Attribute],
+      cboGroupingExps: ExpressionSet,
+      keyRewrites: Map[Expression, Expression],
+      pulledAliases: Seq[Alias])
 
   private def tryPushAggThroughJoinTree(
       agg: Aggregate,
@@ -268,6 +278,23 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
   }
 
+  private def isShuffleOrExpandingJoin(join: Join): Boolean =
+    !canPlanAsBroadcastHashJoin(join, conf) ||
+      join.stats.rowCount.exists { joinCnt =>
+        join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
+      }
+
+  private def containsShuffleOrExpandingJoin(plan: LogicalPlan): Boolean = plan match {
+    case j: Join if isShuffleOrExpandingJoin(j) => true
+    case j: Join =>
+      val (probeLeft, probeRight) = splittableProbeSides(j)
+      (probeLeft && containsShuffleOrExpandingJoin(j.left)) ||
+        (probeRight && containsShuffleOrExpandingJoin(j.right))
+    case Project(projList, child) if projList.forall(_.isInstanceOf[Attribute]) =>
+      containsShuffleOrExpandingJoin(child)
+    case _ => false
+  }
+
   private def rebuildJoin(
       j: Join,
       wrapperAttrs: Option[Seq[Attribute]],
@@ -319,78 +346,105 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         !planAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
       return None
     }
-    val aggTargets = planAggs.map { ae =>
-      (ae, ae.aggregateFunction.asInstanceOf[SplittableAggregate].partialAggregateFunction)
+    val keyPlan = resolveJoinKeys(joinKeys, planGroup, neededAliases, ctx)
+    val partialFns = planAggs.map { ae =>
+      ae -> ae.aggregateFunction.asInstanceOf[SplittableAggregate].partialAggregateFunction
     }
-    val bufAttrs = aggTargets.flatMap(_._2.aggBufferAttributes)
-    if (!Aggregate.supportsHashAggregate(bufAttrs, joinKeys ++ planGroup)) {
-      return None
-    }
-    val nodeGroupExps = effectiveGroupingExps(joinKeys, planGroup, ctx)
-    if (isAlreadyReduced(plan, nodeGroupExps)) {
+    val bufAttrs = partialFns.flatMap { case (_, fn) => fn.aggBufferAttributes }
+    if (!Aggregate.supportsHashAggregate(bufAttrs, keyPlan.groupingAttrs) ||
+        isAlreadyReduced(plan, keyPlan.cboGroupingExps)) {
       return None
     }
     val allowSpeculative = isTopLevel &&
       (planAggs.nonEmpty || ctx.isDistinctOnly ||
         conf.partialAggregationOptimizationBenefitRatio == 1.0)
     if (!meetsBenefitRatio(
-        estimateGroupReductionRatio(nodeGroupExps.toSeq, plan), allowSpeculative)) {
+        estimateGroupReductionRatio(keyPlan.cboGroupingExps.toSeq, plan), allowSpeculative)) {
       return None
     }
-    Some(buildPartialAggregate(plan, joinKeys, planGroup, aggTargets, neededAliases, ctx))
+    Some(buildPartialAggregate(plan, keyPlan, partialFns, neededAliases, ctx))
   }
 
   private def buildPartialAggregate(
       plan: LogicalPlan,
-      joinKeys: Seq[Expression],
-      planGroup: Seq[Attribute],
-      aggTargets: Seq[(AggregateExpression, DeclarativeAggregate)],
+      keyPlan: JoinKeyPlan,
+      partialFns: Seq[(AggregateExpression, DeclarativeAggregate)],
       neededAliases: Seq[Alias],
       ctx: AggContext): PushResult = {
-    val ownedKeys = aggTargets.map(_._1.canonicalized).toSet
-    val needMult = ctx.totalMultAggKeys.exists(!ownedKeys.contains(_))
-    val (keyRewrites, complexJoinKeys) = pullOutJoinKeys(joinKeys, neededAliases, planGroup)
-
-    val aggEntries = aggTargets.map { case (ae, targetFn) =>
-      (ae.canonicalized,
+    case class PartialEntry(
+        key: Expression,
+        expr: AggregateExpression,
+        buffers: Seq[Attribute])
+    val aggEntries = partialFns.map { case (ae, targetFn) =>
+      PartialEntry(
+        ae.canonicalized,
         ae.copy(aggregateFunction = targetFn, mode = Partial),
         targetFn.aggBufferAttributes.map(_.newInstance()))
     }
-    val multEntry = Option.when(needMult) {
+    val ownedKeys = aggEntries.map(_.key).toSet
+    val needMult = ctx.totalMultAggKeys.exists(!ownedKeys.contains(_))
+    val multAggOpt = Option.when(needMult) {
       val countOne = Count(Literal(1))
       (AggregateExpression(countOne, Partial, isDistinct = false),
         countOne.aggBufferAttributes.head.newInstance())
     }
-    val multAttrOpt = multEntry.map(_._2)
-    val partialAggs = aggEntries.map(_._2) ++ multEntry.map(_._1)
-    val allBuffers = aggEntries.flatMap(_._3) ++ multAttrOpt
-    val rewrittenJoinKeys = joinKeys.map(k => keyRewrites.getOrElse(k.canonicalized, k))
-    val groupingAttrs =
-      (rewrittenJoinKeys.collect { case a: Attribute => a } ++ planGroup).distinctBy(_.exprId)
-    val required = AttributeSet(groupingAttrs ++ partialAggs)
+    val ownMultOpt = multAggOpt.map { case (_, attr) => attr }
+    val partialAggs = aggEntries.map(_.expr) ++ multAggOpt.map { case (expr, _) => expr }
+    val allBuffers = aggEntries.flatMap(_.buffers) ++ ownMultOpt
+    val required = AttributeSet(keyPlan.groupingAttrs ++ partialAggs)
     val childProj = (plan.output.filter(required.contains) ++
       neededAliases.filter(a => required.contains(a.toAttribute)) ++
-      complexJoinKeys).distinctBy(_.exprId)
+      keyPlan.pulledAliases).distinctBy(_.exprId)
     val pa = PartialAggregate(
-      groupingAttrs, partialAggs, allBuffers, collapseTopProject(childProj, plan))
+      keyPlan.groupingAttrs, partialAggs, allBuffers, collapseTopProject(childProj, plan))
     PushResult(
       plan = pa,
-      keyRewrites = keyRewrites,
-      pushedBuffers = aggEntries.map { case (key, _, bufs) => key -> (multAttrOpt, bufs) }.toMap,
-      mults = multAttrOpt.toSeq)
+      keyRewrites = keyPlan.keyRewrites,
+      pushedBuffers = aggEntries.map(e => e.key -> PushedBuffer(e.buffers, ownMultOpt)).toMap,
+      mults = ownMultOpt.toSeq)
   }
 
-  private def effectiveGroupingExps(
+  private def resolveJoinKeys(
       joinKeys: Seq[Expression],
       planGroup: Seq[Attribute],
-      ctx: AggContext): ExpressionSet = {
-    val availableAttrs = AttributeSet(planGroup ++ joinKeys.collect { case a: Attribute => a })
-    val unwrappedGroup = planGroup.map(g => ctx.aliasNodes.get(g).map(_.child).getOrElse(g))
-    val keptJoinKeys = joinKeys.filterNot {
-      case _: Attribute => false
-      case o => canKeepJoinKeyOnJoin(o, availableAttrs)
+      neededAliases: Seq[Alias],
+      ctx: AggContext): JoinKeyPlan = {
+    val groupSet = AttributeSet(planGroup)
+    val availableAttrs = groupSet ++ AttributeSet(joinKeys.collect { case a: Attribute => a })
+    val groupingAliases = neededAliases.filter(a => groupSet.contains(a.toAttribute))
+    val pulled = mutable.LinkedHashMap.empty[Expression, Alias]
+    val rewrites = mutable.HashMap.empty[Expression, Expression]
+    val keyAttrs = mutable.ArrayBuffer.empty[Attribute]
+    val cboKeys = mutable.ArrayBuffer.empty[Expression]
+
+    joinKeys.foreach {
+      case a: Attribute =>
+        keyAttrs += a
+        cboKeys += a
+      case expr =>
+        // Tier 1: reuse an identical grouping alias already emitted by this node.
+        val matched = groupingAliases.find { a =>
+          a.child.semanticEquals(expr) && a.dataType == expr.dataType
+        }
+        matched match {
+          case Some(alias) =>
+            rewrites.put(expr.canonicalized, alias.toAttribute)
+          case None if canKeepJoinKeyOnJoin(expr, availableAttrs) =>
+            // Tier 2: join can evaluate `expr` directly from attributes already grouped on.
+          case None =>
+            // Tier 3: evaluate `expr` once below PartialAggregate and rewrite join to reference.
+            val alias = pulled.getOrElseUpdate(expr.canonicalized, Alias(expr, "_pullout")())
+            rewrites.put(expr.canonicalized, alias.toAttribute)
+            keyAttrs += alias.toAttribute
+            cboKeys += expr
+        }
     }
-    ExpressionSet(keptJoinKeys ++ unwrappedGroup)
+    val unwrappedGroup = planGroup.map(g => ctx.aliasNodes.get(g).map(_.child).getOrElse(g))
+    JoinKeyPlan(
+      groupingAttrs = (keyAttrs ++ planGroup).distinctBy(_.exprId).toSeq,
+      cboGroupingExps = ExpressionSet(cboKeys.toSeq ++ unwrappedGroup),
+      keyRewrites = rewrites.toMap,
+      pulledAliases = pulled.values.toSeq)
   }
 
   private def canKeepJoinKeyOnJoin(key: Expression, availableAttrs: AttributeSet): Boolean =
@@ -400,30 +454,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         (key.isInstanceOf[KnownFloatingPointNormalized] && key.references.size == 1 &&
           key.semanticEquals(NormalizeFloatingNumbers.normalize(key.references.head))))
 
-  private def pullOutJoinKeys(
-      joinKeys: Seq[Expression],
-      neededAliases: Seq[Alias],
-      planGroup: Seq[Attribute]): (Map[Expression, Expression], Seq[NamedExpression]) = {
-    val groupSet = AttributeSet(planGroup)
-    val availableAttrs = groupSet ++ AttributeSet(joinKeys.collect { case a: Attribute => a })
-    val groupingAliases = neededAliases.filter(a => groupSet.contains(a.toAttribute))
-    val complexMap = mutable.LinkedHashMap.empty[Expression, NamedExpression]
-    val rewrites = mutable.HashMap.empty[Expression, Expression]
-    joinKeys.foreach {
-      case _: Attribute =>
-      case o =>
-        val keepOnJoin = canKeepJoinKeyOnJoin(o, availableAttrs)
-        val rewrittenOpt = groupingAliases
-          .find(a => a.child.semanticEquals(o) && a.dataType == o.dataType)
-          .map(_.toAttribute)
-          .orElse(Option.when(!keepOnJoin) {
-            complexMap.getOrElseUpdate(o.canonicalized, Alias(o, "_pullout")()).toAttribute
-          })
-        rewrittenOpt.foreach(rewrites.put(o.canonicalized, _))
-    }
-    (rewrites.toMap, complexMap.values.toSeq)
-  }
-
   private def rewriteFinalAggregate(
       agg: Aggregate,
       distinctAggs: Seq[AggregateExpression],
@@ -432,11 +462,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val rewrittenByKey = distinctAggs.map { ae =>
       val key = ae.canonicalized
       val fn = ae.aggregateFunction.asInstanceOf[SplittableAggregate]
-      val ownerOpt = res.pushedBuffers.get(key)
-      val ownerMultOpt = ownerOpt.flatMap(_._1)
-      val otherMults = res.mults.filterNot(a => ownerMultOpt.exists(_.exprId == a.exprId))
+      val pushed = res.pushedBuffers.get(key)
+      val otherMults =
+        res.mults.filterNot(m => pushed.flatMap(_.ownMult).exists(_.exprId == m.exprId))
       key -> ae.copy(
-        aggregateFunction = fn.mergeScaled(ownerOpt.map(_._2), otherMults),
+        aggregateFunction = fn.mergeScaled(pushed.map(_.attrs), otherMults),
         mode = Complete)
     }.toMap
 
@@ -677,23 +707,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           plan.distinctKeys.exists(_.subsetOf(groupingExps))
     }
 
-  private def isShuffleOrExpandingJoin(join: Join): Boolean =
-    !canPlanAsBroadcastHashJoin(join, conf) ||
-      join.stats.rowCount.exists { joinCnt =>
-        join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
-      }
-
-  private def containsShuffleOrExpandingJoin(plan: LogicalPlan): Boolean = plan match {
-    case j: Join if isShuffleOrExpandingJoin(j) => true
-    case j: Join =>
-      val (probeLeft, probeRight) = splittableProbeSides(j)
-      (probeLeft && containsShuffleOrExpandingJoin(j.left)) ||
-        (probeRight && containsShuffleOrExpandingJoin(j.right))
-    case Project(projList, child) if projList.forall(_.isInstanceOf[Attribute]) =>
-      containsShuffleOrExpandingJoin(child)
-    case _ => false
-  }
-
   private def preservesBroadcastPlan(
       oldJoin: Join,
       newJoin: Join,
@@ -724,11 +737,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val result = mutable.HashSet.empty[LogicalPlan]
     def protectTree(p: LogicalPlan): Unit = {
       if (result.add(withoutDppFilters(p).canonicalized)) {
-        forEachNonDppSubquery(p)(protectTree)
+        p.subqueries.foreach(protectTree)
         p.children.foreach(protectTree)
       }
     }
-    forEachDppBearingNode(plan) {
+    plan.foreachWithSubqueriesAndPruning(_.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
       case Filter(cond, _) if cond.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
         splitConjunctivePredicates(cond).foreach {
           case dpp: DynamicPruningSubquery => dpp.reusablePlans.foreach(protectTree)
@@ -771,28 +784,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             if (newSubPlan ne e.plan) e.withNewPlan(newSubPlan) else e
         }
         f.applyOrElse(withRewrittenSubqueries, identity[LogicalPlan])
-    }
-  }
-
-  private def forEachDppBearingNode(plan: LogicalPlan)(f: LogicalPlan => Unit): Unit = {
-    if (plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
-      f(plan)
-      forEachNonDppSubquery(plan)(forEachDppBearingNode(_)(f))
-      plan.children.foreach(forEachDppBearingNode(_)(f))
-    }
-  }
-
-  private def forEachNonDppSubquery(plan: LogicalPlan)(f: LogicalPlan => Unit): Unit = {
-    if (plan.containsPattern(PLAN_EXPRESSION)) {
-      plan.expressions.foreach { expr =>
-        if (expr.containsPattern(PLAN_EXPRESSION)) {
-          expr.foreach {
-            case _: DynamicPruningSubquery =>
-            case e: PlanExpression[LogicalPlan @unchecked] => f(e.plan)
-            case _ =>
-          }
-        }
-      }
     }
   }
 }
