@@ -507,9 +507,15 @@ object EstimationUtils {
     rightNumRows: Double)
 
   /**
-   * Estimates the reduction ratio (estimated output groups / input rows, capped at 1.0) of
-   * grouping `plan` by `groupingAttrs`, returning `None` when row-count or column NDV statistics
-   * are unavailable (distinguishing missing stats from proven non-reducible keys with `Some(1.0)`).
+   * Estimates the reduction ratio interval `(lowerBound, upperBound)` (estimated output groups /
+   * input rows, capped at 1.0) of grouping `plan` by `groupingExprs`:
+   *  - `lowerBound` uses only NDV-preserving expressions (attributes, plain-string casts, and
+   *    CHAR/VARCHAR read-side padding/checks). Because adding more grouping expressions cannot
+   *    reduce distinct groups, a `lowerBound` at or near 1.0 proves non-reducibility even when
+   *    other expressions are transforms or lack column statistics.
+   *  - `upperBound` uses all grouping expressions when every expression has an exact or
+   *    single-reference upper-bound estimate (`NDV(f(x)) <= NDV(x)`), proving reduction even
+   *    through transforms such as `upper(col)` or `year(col)`.
    *
    * Walks each attribute through projections, joins, and filters that do not directly constrain it
    * back to its unscaled leaf statistics and applies Yao's finite-population occupancy formula
@@ -519,8 +525,8 @@ object EstimationUtils {
    * intra-table correlation, while columns from distinct leaf relations multiply independently.
    */
   def estimateGroupReductionRatio(
-      groupingAttrs: Seq[Attribute],
-      plan: LogicalPlan): Option[Double] = {
+      groupingExprs: Seq[Expression],
+      plan: LogicalPlan): (Option[Double], Option[Double]) = {
     def constrainsAttr(cond: Expression, attr: Attribute): Boolean = cond match {
       case And(l, r) => constrainsAttr(l, attr) || constrainsAttr(r, attr)
       case _: IsNotNull | _: BloomFilterMightContain | _: DynamicPruning => false
@@ -534,39 +540,56 @@ object EstimationUtils {
       case _ => None
     }
 
-    plan.stats.rowCount.flatMap {
-      case rows if rows <= 1 => Some(1.0)
-      case rows =>
+    plan.stats.rowCount match {
+      case None => (None, None)
+      case Some(rows) if rows <= 1 => (Some(1.0), Some(1.0))
+      case Some(rows) =>
         val rowCount = rows.toDouble
-        val perOriginNdvs = new IdentityHashMap[LogicalPlan, mutable.HashMap[ExprId, Double]]()
+        val perOriginNdvs =
+          new IdentityHashMap[LogicalPlan, mutable.HashMap[ExprId, (Double, Boolean)]]()
         val perOriginMaxRows = new IdentityHashMap[LogicalPlan, Double]()
-        // Walking through a single-reference alias `f(x)` only yields an upper bound
-        // (`NDV(f(x)) <= NDV(x)`), so reaching 1.0 through a transform cannot prove uniqueness
-        // (e.g. `id % 5` or `year(d)` over a unique column).
-        var isUpperBound = false
 
-        def tryRecordNdv(attr: Attribute, p: LogicalPlan, branchMaxRows: Double): Boolean = {
+        def tryRecordExpr(
+            expr: Expression,
+            p: LogicalPlan,
+            branchMaxRows: Double,
+            isExact: Boolean): Boolean = expr match {
+          case Alias(e, _) =>
+            tryRecordExpr(e, p, branchMaxRows, isExact)
+          case e if e.deterministic && e.references.isEmpty =>
+            true
+          // Renames, plain-string casts, and CHAR/VARCHAR read-side padding/checks preserve NDV
+          // (matching `getAliasStats`), so keep `isExact` intact.
+          case WithoutCastToPlainString(a: Attribute) =>
+            tryRecordAttr(a, p, branchMaxRows, isExact)
+          case WithoutCastToPlainString(
+              CharVarcharUtils.ReadSidePaddingOrCheck(a: Attribute, _, _)) =>
+            tryRecordAttr(a, p, branchMaxRows, isExact)
+          case e if e.deterministic && e.references.size == 1 =>
+            tryRecordAttr(e.references.head, p, branchMaxRows, isExact = false)
+          case _ =>
+            false
+        }
+
+        def tryRecordAttr(
+            attr: Attribute,
+            p: LogicalPlan,
+            branchMaxRows: Double,
+            isExact: Boolean): Boolean = {
           val nextMaxRows = p.stats.rowCount.filter(_ > 0)
             .fold(branchMaxRows)(r => branchMaxRows.min(r.toDouble))
           p match {
             case Project(projectList, child) =>
               projectList.find(_.exprId == attr.exprId) match {
-                case Some(Alias(e, _)) if e.deterministic && e.references.isEmpty =>
-                  true
-                case Some(Alias(e, _)) if e.deterministic && e.references.size == 1 =>
-                  isUpperBound = true
-                  tryRecordNdv(e.references.head, child, nextMaxRows)
-                case Some(_: Alias) =>
-                  false
-                case _ =>
-                  tryRecordNdv(attr, child, nextMaxRows)
+                case Some(Alias(e, _)) => tryRecordExpr(e, child, nextMaxRows, isExact)
+                case _ => tryRecordAttr(attr, child, nextMaxRows, isExact)
               }
             case Filter(cond, child) if !constrainsAttr(cond, attr) =>
-              tryRecordNdv(attr, child, nextMaxRows)
+              tryRecordAttr(attr, child, nextMaxRows, isExact)
             case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
-              tryRecordNdv(attr, left, nextMaxRows)
+              tryRecordAttr(attr, left, nextMaxRows, isExact)
             case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
-              tryRecordNdv(attr, right, nextMaxRows)
+              tryRecordAttr(attr, right, nextMaxRows, isExact)
             case _ =>
               val ndvOpt = for {
                 originRows <- p.stats.rowCount if originRows > 0
@@ -577,17 +600,19 @@ object EstimationUtils {
                   if (stat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
                 val n0 = originRows.toDouble
                 val d0 = adjusted.toDouble.min(n0)
-                val sampleRows = nextMaxRows.min(rowCount)
-                val expected = if (sampleRows < n0 && d0 > 1.0 && d0 < n0) {
-                  d0 * (1.0 - math.pow(1.0 - sampleRows / n0, n0 / d0))
+                val expected = if (nextMaxRows < n0 && d0 > 1.0 && d0 < n0) {
+                  -d0 * math.expm1((n0 / d0) * math.log1p(-nextMaxRows / n0))
                 } else {
-                  d0.min(sampleRows)
+                  d0.min(nextMaxRows)
                 }
                 (findLeaf(p).getOrElse(p), expected)
               }
               ndvOpt.exists { case (origin, d) =>
                 val ndvs = perOriginNdvs.computeIfAbsent(origin, _ => mutable.HashMap.empty)
-                ndvs(attr.exprId) = ndvs.get(attr.exprId).fold(d)(_.min(d))
+                ndvs(attr.exprId) = ndvs.get(attr.exprId) match {
+                  case Some((prevD, prevExact)) => (prevD.min(d), prevExact || isExact)
+                  case None => (d, isExact)
+                }
                 val prevMax = Option(perOriginMaxRows.get(origin)).getOrElse(rowCount)
                 perOriginMaxRows.put(origin, prevMax.min(nextMaxRows))
                 true
@@ -595,23 +620,38 @@ object EstimationUtils {
           }
         }
 
-        if (!groupingAttrs.forall(tryRecordNdv(_, plan, rowCount))) {
-          None
-        } else {
+        def combineRatio(exactOnly: Boolean): Option[Double] = {
+          var hasAny = false
           val estimatedGroups = perOriginNdvs.entrySet().asScala.foldLeft(1.0) { (acc, entry) =>
-            val sorted = entry.getValue.values.toSeq.sortBy(-_)
-            var weight = 1.0
-            var combined = 1.0
-            sorted.foreach { d =>
-              combined *= math.pow(d.max(1.0), weight)
-              weight *= 0.5
+            val ndvs = if (exactOnly) {
+              entry.getValue.values.collect { case (d, true) => d }.toSeq
+            } else {
+              entry.getValue.values.map(_._1).toSeq
             }
-            val originMaxRows = Option(perOriginMaxRows.get(entry.getKey)).getOrElse(rowCount)
-            acc * combined.min(originMaxRows)
+            if (ndvs.isEmpty) {
+              acc
+            } else {
+              hasAny = true
+              var weight = 1.0
+              var combined = 1.0
+              ndvs.sortBy(-_).foreach { d =>
+                combined *= math.pow(d.max(1.0), weight)
+                weight *= 0.5
+              }
+              val originMaxRows = Option(perOriginMaxRows.get(entry.getKey)).getOrElse(rowCount)
+              acc * combined.min(originMaxRows)
+            }
           }
-          val ratio = (estimatedGroups / rowCount).min(1.0)
-          if (ratio >= 1.0 && isUpperBound) None else Some(ratio)
+          if (exactOnly && !hasAny) None else Some((estimatedGroups / rowCount).min(1.0))
         }
+
+        // Visit every grouping expression without short-circuiting so `lowerBound` still proves
+        // non-reducibility when an exact subset is unique while another expression lacks stats.
+        val allRecorded = groupingExprs.map(tryRecordExpr(_, plan, rowCount, isExact = true))
+          .forall(identity)
+        val lowerOpt = combineRatio(exactOnly = true)
+        val upperOpt = if (allRecorded) combineRatio(exactOnly = false) else None
+        (lowerOpt, upperOpt)
     }
   }
 }

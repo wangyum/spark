@@ -335,7 +335,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
     val allowSpeculative = isTopShuffleLevel &&
       (planAggs.nonEmpty || conf.partialAggregationOptimizationBenefitRatio == 1.0)
-    if (!meetsBenefitRatio(estimateNodeReductionRatio(nodeGroupExps, plan), allowSpeculative)) {
+    if (!meetsBenefitRatio(
+        estimateGroupReductionRatio(nodeGroupExps.toSeq, plan), allowSpeculative)) {
       return None
     }
     Some(buildPartialAggregate(plan, joinKeys, planGroup, aggTargets, neededAliases, name, ctx))
@@ -380,31 +381,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       keyRewrites = keyRewrites,
       pushedBuffers = aggEntries.map { case (key, _, bufs) => key -> (multAttrOpt, bufs) }.toMap,
       mults = multAttrOpt.toSeq)
-  }
-
-  private def estimateNodeReductionRatio(
-      nodeGroupExps: ExpressionSet,
-      plan: LogicalPlan): Option[Double] = {
-    estimateGroupReductionRatio(AttributeSet(nodeGroupExps.toSeq).toSeq, plan).flatMap { r =>
-      if (r < 1.0 - conf.ndvMaxError) {
-        Some(r)
-      } else {
-        val bareAttrs = AttributeSet(nodeGroupExps.collect { case a: Attribute => a })
-        // A grouping expression `f(x)` from above the join (e.g. `id % 5`) only yields an upper
-        // bound via `NDV(x)`. When that upper bound saturates the HLL error band, fall back to
-        // checking bare attributes alone so a provably unique bare key still rejects while a
-        // transform over a unique key is treated as unknown (`None`).
-        val hasTransformedAttr = nodeGroupExps.exists(e =>
-          !e.isInstanceOf[Attribute] && !e.references.subsetOf(bareAttrs))
-        if (!hasTransformedAttr) {
-          Some(r)
-        } else if (bareAttrs.nonEmpty) {
-          estimateGroupReductionRatio(bareAttrs.toSeq, plan).filter(_ >= 1.0 - conf.ndvMaxError)
-        } else {
-          None
-        }
-      }
-    }
   }
 
   private def effectiveGroupingExps(
@@ -667,22 +643,22 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   private def meetsBenefitRatio(
-      ratioOpt: Option[Double],
+      ratioBounds: (Option[Double], Option[Double]),
       allowSpeculativePush: Boolean): Boolean = {
+    val (lowerOpt, upperOpt) = ratioBounds
     val threshold = conf.partialAggregationOptimizationBenefitRatio
-    ratioOpt match {
-      // Never push when CBO proves (near-)zero reduction. The HyperLogLog++ distinct-count
-      // estimate backing this ratio carries up to `conf.ndvMaxError` relative standard
-      // deviation, so a truly unique key (true ratio == 1.0, e.g. a primary key Spark has no
-      // declared uniqueness constraint for) can surface as a ratio just under 1.0 instead of
-      // exactly 1.0. Treat anything within that error band as unreduced too, even when
-      // `threshold == 1.0`. When stats are unavailable (`None`), push speculatively only when
-      // runtime `AdaptivePartialAggregation` is enabled and `allowSpeculativePush` holds (one
-      // shuffle level deep; for `threshold < 1.0`, restricted to aggregate-owning sides and Set
-      // deduplication whose pass-through adds no extra columns, while `threshold == 1.0` also
-      // permits non-aggregate multiplicity sides).
-      case Some(ratio) => ratio < 1.0 - conf.ndvMaxError && ratio <= threshold
-      case None => allowSpeculativePush && conf.adaptivePartialAggregationEnabled
+    val uniqueBand = 1.0 - conf.ndvMaxError
+    // Never push when exact columns alone prove (near-)zero reduction within the HyperLogLog++
+    // `ndvMaxError` band (e.g. a primary key Spark has no declared uniqueness constraint for),
+    // even at `threshold == 1.0`. Otherwise push if the upper bound proves reduction `<= threshold`
+    // (below `uniqueBand`), or speculatively when `AdaptivePartialAggregation` is enabled.
+    if (lowerOpt.exists(_ >= uniqueBand)) {
+      false
+    } else {
+      upperOpt.filter(_ < uniqueBand) match {
+        case Some(ratio) => ratio <= threshold
+        case None => allowSpeculativePush && conf.adaptivePartialAggregationEnabled
+      }
     }
   }
 
