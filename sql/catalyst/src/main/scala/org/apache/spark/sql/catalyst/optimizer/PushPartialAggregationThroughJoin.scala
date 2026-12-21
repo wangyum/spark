@@ -168,7 +168,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val groupAttrs = agg.groupingExpressions.map(_.asInstanceOf[Attribute]).distinctBy(_.exprId)
     val ctx = new AggContext(topProjList, groupAttrs, distinctAggs, dppProtected)
 
-    pushIntoJoin(topJoin, Nil, isTopLevel = true, "", ctx).map { res =>
+    pushIntoJoin(topJoin, Nil, isTopLevel = true, ctx).map { res =>
       val missingTopAliases = topProjList.collect {
         case a: Alias if !res.plan.outputSet.contains(a.toAttribute) => a
       }
@@ -181,14 +181,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       parentKeys: Seq[Expression],
       isTopLevel: Boolean,
       canStopHere: Boolean,
-      name: String,
       ctx: AggContext): Option[PushResult] = {
     if (isDppProtected(plan, ctx.dppProtected)) {
       None
     } else {
-      pushIntoJoin(plan, parentKeys, isTopLevel = false, name, ctx)
+      pushIntoJoin(plan, parentKeys, isTopLevel = false, ctx)
         .orElse(Option.when(canStopHere)(
-          tryPushNode(plan, parentKeys, isTopLevel, name, ctx)).flatten)
+          tryPushNode(plan, parentKeys, isTopLevel, ctx)).flatten)
     }
   }
 
@@ -209,13 +208,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       plan: LogicalPlan,
       parentKeys: Seq[Expression],
       isTopLevel: Boolean,
-      name: String,
       ctx: AggContext): Option[PushResult] = {
     val (innerProjOpt, j) = plan match {
       case JoinWithOptionalProject(projOpt, join)
           if projOpt.forall(_.forall(_.isInstanceOf[Attribute])) =>
         (projOpt, join)
-      case _ => return None
+      case _ =>
+        return None
     }
     val (lKeys, rKeys) = extractSplittableJoinKeys(j).getOrElse(return None)
     if (!ctx.canSplitAt(j, parentKeys)) {
@@ -232,14 +231,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val childIsTopLevel = isTopLevel && isShuffleBoundary
     val (lParentKeys, rParentKeys) = parentKeys.partition(_.references.subsetOf(j.left.outputSet))
     val resL = Option.when(allowLeft) {
-      pushSubtree(
-        j.left, lParentKeys ++ lKeys, childIsTopLevel, isShuffleBoundary,
-        if (name.isEmpty) "left" else s"${name}_l", ctx)
+      pushSubtree(j.left, lParentKeys ++ lKeys, childIsTopLevel, isShuffleBoundary, ctx)
     }.flatten
     val resR = Option.when(allowRight) {
-      pushSubtree(
-        j.right, rParentKeys ++ rKeys, childIsTopLevel, isShuffleBoundary,
-        if (name.isEmpty) "right" else s"${name}_r", ctx)
+      pushSubtree(j.right, rParentKeys ++ rKeys, childIsTopLevel, isShuffleBoundary, ctx)
     }.flatten
     val wrapperAttrs = innerProjOpt.map(_.map(_.asInstanceOf[Attribute]))
     rebuildJoin(j, wrapperAttrs, lKeys, rKeys, resL, resR, ctx.dppProtected)
@@ -315,7 +310,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       plan: LogicalPlan,
       joinKeys: Seq[Expression],
       isTopLevel: Boolean,
-      name: String,
       ctx: AggContext): Option[PushResult] = {
     val planGroup = ctx.groupFor(plan.outputSet)
     val planAggs = ctx.aggsFor(plan.outputSet)
@@ -343,7 +337,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         estimateGroupReductionRatio(nodeGroupExps.toSeq, plan), allowSpeculative)) {
       return None
     }
-    Some(buildPartialAggregate(plan, joinKeys, planGroup, aggTargets, neededAliases, name, ctx))
+    Some(buildPartialAggregate(plan, joinKeys, planGroup, aggTargets, neededAliases, ctx))
   }
 
   private def buildPartialAggregate(
@@ -352,11 +346,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       planGroup: Seq[Attribute],
       aggTargets: Seq[(AggregateExpression, DeclarativeAggregate)],
       neededAliases: Seq[Alias],
-      name: String,
       ctx: AggContext): PushResult = {
     val ownedKeys = aggTargets.map(_._1.canonicalized).toSet
     val needMult = ctx.totalMultAggKeys.exists(!ownedKeys.contains(_))
-    val (keyRewrites, complexJoinKeys) = pullOutJoinKeys(name, joinKeys, neededAliases, planGroup)
+    val (keyRewrites, complexJoinKeys) = pullOutJoinKeys(joinKeys, neededAliases, planGroup)
 
     val aggEntries = aggTargets.map { case (ae, targetFn) =>
       (ae.canonicalized,
@@ -408,7 +401,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           key.semanticEquals(NormalizeFloatingNumbers.normalize(key.references.head))))
 
   private def pullOutJoinKeys(
-      name: String,
       joinKeys: Seq[Expression],
       neededAliases: Seq[Alias],
       planGroup: Seq[Attribute]): (Map[Expression, Expression], Seq[NamedExpression]) = {
@@ -425,7 +417,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           .find(a => a.child.semanticEquals(o) && a.dataType == o.dataType)
           .map(_.toAttribute)
           .orElse(Option.when(!keepOnJoin) {
-            complexMap.getOrElseUpdate(o.canonicalized, Alias(o, s"_pullout_$name")()).toAttribute
+            complexMap.getOrElseUpdate(o.canonicalized, Alias(o, "_pullout")()).toAttribute
           })
         rewrittenOpt.foreach(rewrites.put(o.canonicalized, _))
     }
