@@ -508,26 +508,23 @@ object EstimationUtils {
     rightNumRows: Double)
 
   /**
-   * Estimates the reduction ratio interval `(lowerBound, upperBound)` (estimated output groups /
-   * input rows, capped at 1.0) of grouping `plan` by `groupingExprs`:
-   *  - `lowerBound` uses only NDV-preserving expressions (attributes, plain-string casts, and
-   *    CHAR/VARCHAR read-side padding/checks). Because adding more grouping expressions cannot
-   *    reduce distinct groups, a `lowerBound` at or near 1.0 proves non-reducibility even when
-   *    other expressions are transforms or lack column statistics.
-   *  - `upperBound` uses all grouping expressions when every expression has an exact or
-   *    single-reference upper-bound estimate (`NDV(f(x)) <= NDV(x)`), proving reduction even
-   *    through transforms such as `upper(col)` or `year(col)`.
+   * Estimates an upper bound on the reduction ratio (estimated output groups / input rows, capped
+   * at 1.0) of grouping `plan` by `groupingExprs`, or `None` if `plan.stats.rowCount` is missing
+   * or poisoned by a Cartesian-fallback equi-join, or if any grouping expression lacks column
+   * distinct-count statistics.
    *
-   * Walks each attribute through projections, joins, and filters that do not directly constrain it
-   * back to its unscaled leaf statistics and applies Yao's finite-population occupancy formula
+   * Single-reference deterministic expressions (such as aliases, casts, `upper`, `year`) are
+   * bounded by their referenced column's distinct count (`NDV(f(x)) <= NDV(x)`). Each attribute
+   * is walked through projections, joins, and non-constraining filters back to its unscaled leaf
+   * statistics and scaled with Yao's finite-population occupancy formula
    * `D0 * (1 - (1 - n / N0)^(N0 / D0))` to avoid the constant-ratio distortion of linear
-   * [[updateStat]] scaling. Columns originating from the same leaf relation are combined using
-   * exponential backoff (`d_1 * d_2^(1/2) * d_3^(1/4) ...` for `d_1 >= d_2 >= ...`) to model
-   * intra-table correlation, while columns from distinct leaf relations multiply independently.
+   * [[updateStat]] scaling. Columns from the same leaf relation combine with exponential backoff
+   * (`d_1 * d_2^(1/2) * d_3^(1/4) ...` for `d_1 >= d_2 >= ...`) to model intra-table correlation,
+   * while columns from distinct leaf relations multiply independently.
    */
   def estimateGroupReductionRatio(
       groupingExprs: Seq[Expression],
-      plan: LogicalPlan): (Option[Double], Option[Double]) = {
+      plan: LogicalPlan): Option[Double] = {
     def constrainsAttr(cond: Expression, attr: Attribute): Boolean = cond match {
       case And(l, r) => constrainsAttr(l, attr) || constrainsAttr(r, attr)
       case _: IsNotNull | _: BloomFilterMightContain | _: DynamicPruning => false
@@ -541,7 +538,7 @@ object EstimationUtils {
       case _ => None
     }
 
-    // If any inner equi-join feeding `plan.stats.rowCount` fell back to a Cartesian product
+    // If any equi-join feeding `plan.stats.rowCount` fell back to a Cartesian product
     // (`leftRows * rightRows`) due to missing join-key stats, `plan.stats.rowCount` is poisoned
     // and must not be trusted as the reduction-ratio denominator.
     def hasCartesianFallbackRowCount(p: LogicalPlan): Boolean = p match {
@@ -557,59 +554,40 @@ object EstimationUtils {
     }
 
     if (hasCartesianFallbackRowCount(plan)) {
-      return (None, None)
+      return None
     }
 
     plan.stats.rowCount match {
-      case None => (None, None)
-      case Some(rows) if rows <= 1 => (Some(1.0), Some(1.0))
+      case None => None
+      case Some(rows) if rows <= 1 => Some(1.0)
       case Some(rows) =>
         val rowCount = rows.toDouble
-        val perOriginNdvs =
-          new IdentityHashMap[LogicalPlan, mutable.HashMap[ExprId, (Double, Boolean)]]()
+        val perOriginNdvs = new IdentityHashMap[LogicalPlan, mutable.HashMap[ExprId, Double]]()
         val perOriginMaxRows = new IdentityHashMap[LogicalPlan, Double]()
 
-        def tryRecordExpr(
-            expr: Expression,
-            p: LogicalPlan,
-            branchMaxRows: Double,
-            isExact: Boolean): Boolean = expr match {
-          case Alias(e, _) =>
-            tryRecordExpr(e, p, branchMaxRows, isExact)
-          case e if e.deterministic && e.references.isEmpty =>
-            true
-          // Renames, plain-string casts, and CHAR/VARCHAR read-side padding/checks preserve NDV
-          // (matching `getAliasStats`), so keep `isExact` intact.
-          case WithoutCastToPlainString(a: Attribute) =>
-            tryRecordAttr(a, p, branchMaxRows, isExact)
-          case WithoutCastToPlainString(
-              CharVarcharUtils.ReadSidePaddingOrCheck(a: Attribute, _, _)) =>
-            tryRecordAttr(a, p, branchMaxRows, isExact)
-          case e if e.deterministic && e.references.size == 1 =>
-            tryRecordAttr(e.references.head, p, branchMaxRows, isExact = false)
-          case _ =>
-            false
-        }
+        def tryRecordExpr(expr: Expression, p: LogicalPlan, branchMaxRows: Double): Boolean =
+          expr match {
+            case e if e.deterministic && e.references.isEmpty => true
+            case e if e.deterministic && e.references.size == 1 =>
+              tryRecordAttr(e.references.head, p, branchMaxRows)
+            case _ => false
+          }
 
-        def tryRecordAttr(
-            attr: Attribute,
-            p: LogicalPlan,
-            branchMaxRows: Double,
-            isExact: Boolean): Boolean = {
+        def tryRecordAttr(attr: Attribute, p: LogicalPlan, branchMaxRows: Double): Boolean = {
           val nextMaxRows = p.stats.rowCount.filter(_ > 0)
             .fold(branchMaxRows)(r => branchMaxRows.min(r.toDouble))
           p match {
             case Project(projectList, child) =>
               projectList.find(_.exprId == attr.exprId) match {
-                case Some(Alias(e, _)) => tryRecordExpr(e, child, nextMaxRows, isExact)
-                case _ => tryRecordAttr(attr, child, nextMaxRows, isExact)
+                case Some(Alias(e, _)) => tryRecordExpr(e, child, nextMaxRows)
+                case _ => tryRecordAttr(attr, child, nextMaxRows)
               }
             case Filter(cond, child) if !constrainsAttr(cond, attr) =>
-              tryRecordAttr(attr, child, nextMaxRows, isExact)
+              tryRecordAttr(attr, child, nextMaxRows)
             case Join(left, _, _, _, _) if left.outputSet.contains(attr) =>
-              tryRecordAttr(attr, left, nextMaxRows, isExact)
+              tryRecordAttr(attr, left, nextMaxRows)
             case Join(_, right, _, _, _) if right.outputSet.contains(attr) =>
-              tryRecordAttr(attr, right, nextMaxRows, isExact)
+              tryRecordAttr(attr, right, nextMaxRows)
             case _ =>
               val ndvOpt = for {
                 originRows <- p.stats.rowCount if originRows > 0
@@ -629,10 +607,7 @@ object EstimationUtils {
               }
               ndvOpt.exists { case (origin, d) =>
                 val ndvs = perOriginNdvs.computeIfAbsent(origin, _ => mutable.HashMap.empty)
-                ndvs(attr.exprId) = ndvs.get(attr.exprId) match {
-                  case Some((prevD, prevExact)) => (prevD.min(d), prevExact || isExact)
-                  case None => (d, isExact)
-                }
+                ndvs(attr.exprId) = ndvs.get(attr.exprId).fold(d)(_.min(d))
                 val prevMax = Option(perOriginMaxRows.get(origin)).getOrElse(rowCount)
                 perOriginMaxRows.put(origin, prevMax.min(nextMaxRows))
                 true
@@ -640,42 +615,21 @@ object EstimationUtils {
           }
         }
 
-        def combineRatio(exactOnly: Boolean): Option[Double] = {
-          var hasAny = false
-          val estimatedGroups = perOriginNdvs.entrySet().asScala.foldLeft(1.0) { (acc, entry) =>
-            val ndvs = if (exactOnly) {
-              entry.getValue.values.collect { case (d, true) => d }.toSeq
-            } else {
-              entry.getValue.values.map(_._1).toSeq
-            }
-            if (ndvs.isEmpty) {
-              acc
-            } else {
-              hasAny = true
-              var weight = 1.0
-              var combined = 1.0
-              ndvs.sortBy(-_).foreach { d =>
-                combined *= math.pow(d.max(1.0), weight)
-                weight *= 0.5
-              }
-              val originMaxRows = Option(perOriginMaxRows.get(entry.getKey)).getOrElse(rowCount)
-              acc * combined.min(originMaxRows)
-            }
-          }
-          if (exactOnly && !hasAny) None else Some((estimatedGroups / rowCount).min(1.0))
-        }
-
-        // Visit every grouping expression without short-circuiting so `lowerBound` still proves
-        // non-reducibility when an exact subset is unique while another expression lacks stats.
-        val allRecorded = groupingExprs.map(tryRecordExpr(_, plan, rowCount, isExact = true))
-          .forall(identity)
-        val lowerOpt = if (allRecorded && perOriginNdvs.isEmpty) {
-          Some((1.0 / rowCount).min(1.0))
+        if (!groupingExprs.forall(tryRecordExpr(_, plan, rowCount))) {
+          None
         } else {
-          combineRatio(exactOnly = true)
+          val estimatedGroups = perOriginNdvs.entrySet().asScala.foldLeft(1.0) { (acc, entry) =>
+            var weight = 1.0
+            var combined = 1.0
+            entry.getValue.values.toSeq.sortBy(-_).foreach { d =>
+              combined *= math.pow(d.max(1.0), weight)
+              weight *= 0.5
+            }
+            val originMaxRows = Option(perOriginMaxRows.get(entry.getKey)).getOrElse(rowCount)
+            acc * combined.min(originMaxRows)
+          }
+          Some((estimatedGroups / rowCount).min(1.0))
         }
-        val upperOpt = if (allRecorded) combineRatio(exactOnly = false) else None
-        (lowerOpt, upperOpt)
     }
   }
 }
