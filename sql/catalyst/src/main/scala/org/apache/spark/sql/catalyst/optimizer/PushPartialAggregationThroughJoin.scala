@@ -781,18 +781,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   /**
    * Whether `expr` can be evaluated safely on every row of a pushed join side before the join
-   * filters rows out. Combines [[ExprUtils.isTotalOperator]] with rule-local non-throwing checks
-   * in a single O(N) pass without touching shared [[Expression.isTotal]].
+   * filters rows out. Delegates to [[ExprUtils.canEvaluateUnconditionally]] with rule-local
+   * non-throwing operators that do not need [[ExprUtils.isTotalOperator]]'s equality-substitution
+   * guarantee.
    */
-  private def canPushUnconditionally(expr: Expression): Boolean = {
-    def isSafe(e: Expression): Boolean = e match {
-      case _: AttributeReference | _: Literal | _: ResolvedCollation => true
-      case _ if ExprUtils.isTotalOperator(e) || isRuleLocalNoThrow(e) =>
-        e.children.forall(isSafe)
-      case _ => false
-    }
-    expr.deterministic && !expr.containsPattern(PLAN_EXPRESSION) && isSafe(expr)
-  }
+  private def canPushUnconditionally(expr: Expression): Boolean =
+    ExprUtils.canEvaluateUnconditionally(expr, isRuleLocalNoThrow)
 
   private def isRuleLocalNoThrow(expr: Expression): Boolean = expr match {
     case _: If | _: CaseWhen | _: Upper | _: Lower => true

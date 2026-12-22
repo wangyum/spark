@@ -54,7 +54,7 @@ trait LogicalPlanVisitor[T] {
 
   def visitAggregate(p: Aggregate): T
 
-  def visitPartialAggregate(p: PartialAggregate): T = default(p)
+  def visitPartialAggregate(p: PartialAggregate): T
 
   def visitDistinct(p: Distinct): T
 

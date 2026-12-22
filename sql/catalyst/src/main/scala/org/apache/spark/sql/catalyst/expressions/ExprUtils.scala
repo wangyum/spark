@@ -294,14 +294,23 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
    * non-throwing children, for example, reports non-throwable.
    */
   def canEvaluateUnconditionally(e: Expression): Boolean =
-    e.deterministic && !e.containsPattern(PLAN_EXPRESSION) &&
-      canEvaluateUnconditionallyInternal(e)
+    canEvaluateUnconditionally(e, _ => false)
 
-  private def canEvaluateUnconditionallyInternal(e: Expression): Boolean = e match {
-    // The collation of a Collate evaluates to its name; it only sets the type.
-    case _: AttributeReference | _: Literal | _: ResolvedCollation => true
-    case _ if isTotalOperator(e) => e.children.forall(canEvaluateUnconditionallyInternal)
-    case _ => false
+  /**
+   * Overload of [[canEvaluateUnconditionally(Expression)]] that also accepts operators matched by
+   * `extraTotal` (for callers that only need non-throwing evaluation without the value-equality
+   * substitution requirement of [[isTotalOperator]]).
+   */
+  def canEvaluateUnconditionally(
+      e: Expression,
+      extraTotal: Expression => Boolean): Boolean = {
+    def check(expr: Expression): Boolean = expr match {
+      // The collation of a Collate evaluates to its name; it only sets the type.
+      case _: AttributeReference | _: Literal | _: ResolvedCollation => true
+      case _ if isTotalOperator(expr) || extraTotal(expr) => expr.children.forall(check)
+      case _ => false
+    }
+    e.deterministic && !e.containsPattern(PLAN_EXPRESSION) && check(e)
   }
 
   /**
