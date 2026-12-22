@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils.estimateGroupReductionRatio
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.JoinEstimation
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.trees.TreePatternBits
@@ -228,9 +229,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
     def isShuffleBoundary(join: Join): Boolean =
       !canPlanAsBroadcastHashJoin(join, conf) ||
-        join.stats.rowCount.exists { joinCnt =>
-          join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
-        }
+        (!JoinEstimation.isCartesianFallback(join) &&
+          join.stats.rowCount.exists { joinCnt =>
+            join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
+          })
 
     def hasDeeperShuffle(plan: LogicalPlan): Boolean = plan match {
       case j: Join if isShuffleBoundary(j) => true
@@ -295,22 +297,22 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       val (lowerOpt, upperOpt) = ratioBounds
       val threshold = conf.partialAggregationOptimizationBenefitRatio
       val uniqueBand = 1.0 - conf.ndvMaxError
-      upperOpt match {
-        case Some(_) if threshold == 1.0 =>
-          // Complete stats: 1.0 bypasses the CBO ratio and `uniqueBand` gates (keeping
-          // `isAlreadyReduced` / `distinctKeys` checks) and recurses normally through join trees.
-          true
-        case Some(ratio) if !lowerOpt.exists(_ >= uniqueBand) && ratio < uniqueBand =>
-          // Complete stats below the unique-key error band: gate on the configured threshold.
-          ratio <= threshold
-        case _ if threshold < 1.0 && lowerOpt.exists(_ >= uniqueBand) =>
-          // For thresholds < 1.0, never push when exact columns alone prove (near-)zero reduction
-          // within the HyperLogLog++ `ndvMaxError` band (even if another column lacks stats).
-          false
-        case _ =>
-          // Missing or partial stats (or transform-only upper bound in the unique band): cap at
-          // one shuffle level (`allowSpeculative`), never recursing into nested shuffle joins.
-          allowSpeculative
+      if (threshold == 1.0) {
+        // Complete stats: 1.0 bypasses the CBO ratio and `uniqueBand` gates (keeping
+        // `isAlreadyReduced` / `distinctKeys` checks) and recurses normally through join trees.
+        // Missing or partial stats cap at one shuffle level (`allowSpeculative`).
+        upperOpt.isDefined || allowSpeculative
+      } else if (lowerOpt.exists(l => l > threshold || l >= uniqueBand)) {
+        // Exact columns alone already prove reduction exceeds `threshold` or sits within the
+        // HyperLogLog++ `ndvMaxError` band (even if another column is a transform or lacks stats).
+        false
+      } else if (upperOpt.exists(u => u <= threshold && u < uniqueBand)) {
+        // Complete upper bound proves reduction <= `threshold` and below `uniqueBand`.
+        true
+      } else {
+        // Missing/partial stats or transform upper bound straddling `threshold`/`uniqueBand`:
+        // cap at one shuffle level (`allowSpeculative`).
+        allowSpeculative
       }
     }
   }

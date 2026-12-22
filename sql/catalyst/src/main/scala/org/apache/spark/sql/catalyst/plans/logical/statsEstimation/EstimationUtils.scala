@@ -25,6 +25,7 @@ import scala.jdk.CollectionConverters._
 import scala.math.BigDecimal.RoundingMode
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeSet, BloomFilterMightContain, DynamicPruning, EmptyRow, Expression, ExprId, IsNotNull}
+import org.apache.spark.sql.catalyst.plans.{LeftExistence, LeftSingle}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.types.{DecimalType, _}
@@ -540,6 +541,25 @@ object EstimationUtils {
       case _ => None
     }
 
+    // If any inner equi-join feeding `plan.stats.rowCount` fell back to a Cartesian product
+    // (`leftRows * rightRows`) due to missing join-key stats, `plan.stats.rowCount` is poisoned
+    // and must not be trusted as the reduction-ratio denominator.
+    def hasCartesianFallbackRowCount(p: LogicalPlan): Boolean = p match {
+      case Join(left, _, LeftExistence(_) | LeftSingle, _, _) => hasCartesianFallbackRowCount(left)
+      case j: Join =>
+        JoinEstimation.isCartesianFallback(j) ||
+          hasCartesianFallbackRowCount(j.left) ||
+          hasCartesianFallbackRowCount(j.right)
+      case u: Union => u.children.exists(hasCartesianFallbackRowCount)
+      case _: Project | _: Filter | _: PartialAggregate | _: SubqueryAlias =>
+        hasCartesianFallbackRowCount(p.children.head)
+      case _ => false
+    }
+
+    if (hasCartesianFallbackRowCount(plan)) {
+      return (None, None)
+    }
+
     plan.stats.rowCount match {
       case None => (None, None)
       case Some(rows) if rows <= 1 => (Some(1.0), Some(1.0))
@@ -649,7 +669,11 @@ object EstimationUtils {
         // non-reducibility when an exact subset is unique while another expression lacks stats.
         val allRecorded = groupingExprs.map(tryRecordExpr(_, plan, rowCount, isExact = true))
           .forall(identity)
-        val lowerOpt = combineRatio(exactOnly = true)
+        val lowerOpt = if (allRecorded && perOriginNdvs.isEmpty) {
+          Some((1.0 / rowCount).min(1.0))
+        } else {
+          combineRatio(exactOnly = true)
+        }
         val upperOpt = if (allRecorded) combineRatio(exactOnly = false) else None
         (lowerOpt, upperOpt)
     }

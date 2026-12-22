@@ -62,7 +62,9 @@ case class JoinEstimation(join: Join) extends Logging {
       // A key cast to a STRING of its own collation is estimated as the key itself.
       val strippedLeftKeys = leftKeys.map(CharVarcharUtils.stripCastToPlainString)
       val strippedRightKeys = rightKeys.map(CharVarcharUtils.stripCastToPlainString)
-      val joinKeyPairs = extractJoinKeysWithColStats(strippedLeftKeys, strippedRightKeys)
+      val joinKeyPairs =
+        JoinEstimation.extractJoinKeysWithColStats(
+          leftStats, rightStats, strippedLeftKeys, strippedRightKeys)
       val leftSideUniqueness =
         left.distinctKeys.exists(_.subsetOf(ExpressionSet(strippedLeftKeys)))
       val rightSideUniqueness =
@@ -357,20 +359,6 @@ case class JoinEstimation(join: Join) extends Logging {
     outputAttrStats.toSeq
   }
 
-  private def extractJoinKeysWithColStats(
-      leftKeys: Seq[Expression],
-      rightKeys: Seq[Expression]): Seq[(AttributeReference, AttributeReference)] = {
-    leftKeys.zip(rightKeys).collect {
-      // Currently we don't deal with equal joins like key1 = key2 + 5.
-      // TODO(SPARK-61871): nor with keys of CHAR or VARCHAR columns of different types, which are
-      // wrapped in a cast to a CHAR or VARCHAR type, or in rpad for CHAR keys of different lengths.
-      // Note: join keys from EqualNullSafe also fall into this case (Coalesce), consider to
-      // support it in the future by using `nullCount` in column stats.
-      case (lk: AttributeReference, rk: AttributeReference)
-        if columnStatsWithCountsExist((leftStats, lk), (rightStats, rk)) => (lk, rk)
-    }
-  }
-
   private def estimateLeftSemiAntiJoin(): Option[Statistics] = {
     // TODO: It's error-prone to estimate cardinalities for LeftSemi and LeftAnti based on basic
     // column stats. Now we just propagate the statistics from left side. We should do more
@@ -386,5 +374,50 @@ case class JoinEstimation(join: Join) extends Logging {
     } else {
       None
     }
+  }
+}
+
+object JoinEstimation {
+
+  private[statsEstimation] def extractJoinKeysWithColStats(
+      leftStats: Statistics,
+      rightStats: Statistics,
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression]): Seq[(AttributeReference, AttributeReference)] = {
+    leftKeys.zip(rightKeys).collect {
+      // Currently we don't deal with equal joins like key1 = key2 + 5.
+      // TODO(SPARK-61871): nor with keys of CHAR or VARCHAR columns of different types, which are
+      // wrapped in a cast to a CHAR or VARCHAR type, or in rpad for CHAR keys of different lengths.
+      // Note: join keys from EqualNullSafe also fall into this case (Coalesce), consider to
+      // support it in the future by using `nullCount` in column stats.
+      case (lk: AttributeReference, rk: AttributeReference)
+        if columnStatsWithCountsExist((leftStats, lk), (rightStats, rk)) => (lk, rk)
+    }
+  }
+
+  /**
+   * Whether `join` is an equi-join whose CBO `rowCount` fell back to the unestimated Cartesian
+   * product `leftRows * rightRows` because no equi-join key pair had column count statistics on
+   * both sides (nor `distinctKeys` uniqueness).
+   */
+  def isCartesianFallback(join: Join): Boolean = join.joinType match {
+    case Inner | Cross | LeftOuter | RightOuter | FullOuter =>
+      join match {
+        case ExtractAllEquiJoinKeys(_, leftKeys, rightKeys, _, _, left, right, _) =>
+          val leftStats = left.stats
+          val rightStats = right.stats
+          (leftStats.rowCount, rightStats.rowCount, join.stats.rowCount) match {
+            case (Some(lRows), Some(rRows), Some(jRows))
+                if lRows > 1 && rRows > 1 && jRows >= lRows * rRows =>
+              val strippedL = leftKeys.map(CharVarcharUtils.stripCastToPlainString)
+              val strippedR = rightKeys.map(CharVarcharUtils.stripCastToPlainString)
+              extractJoinKeysWithColStats(leftStats, rightStats, strippedL, strippedR).isEmpty &&
+                !left.distinctKeys.exists(_.subsetOf(ExpressionSet(strippedL))) &&
+                !right.distinctKeys.exists(_.subsetOf(ExpressionSet(strippedR)))
+            case _ => false
+          }
+        case _ => false
+      }
+    case _ => false
   }
 }
