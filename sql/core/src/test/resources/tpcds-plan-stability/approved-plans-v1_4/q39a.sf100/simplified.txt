@@ -18,11 +18,11 @@ WholeStageCodegen (14)
                                   WholeStageCodegen (4)
                                     HashAggregate [w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy,inv_quantity_on_hand] [n,avg,m2,sum,count,n,avg,m2,sum,count]
                                       Project [inv_quantity_on_hand,i_item_sk,w_warehouse_sk,w_warehouse_name,d_moy]
-                                        BroadcastHashJoin [inv_warehouse_sk,w_warehouse_sk]
-                                          Project [inv_warehouse_sk,inv_quantity_on_hand,d_moy,i_item_sk]
-                                            BroadcastHashJoin [inv_item_sk,i_item_sk]
-                                              Project [inv_item_sk,inv_warehouse_sk,inv_quantity_on_hand,d_moy]
-                                                BroadcastHashJoin [inv_date_sk,d_date_sk]
+                                        BroadcastHashJoin [inv_date_sk,d_date_sk]
+                                          Project [inv_quantity_on_hand,inv_date_sk,i_item_sk,w_warehouse_sk,w_warehouse_name]
+                                            BroadcastHashJoin [inv_warehouse_sk,w_warehouse_sk]
+                                              Project [inv_warehouse_sk,inv_quantity_on_hand,inv_date_sk,i_item_sk]
+                                                BroadcastHashJoin [inv_item_sk,i_item_sk]
                                                   Filter [inv_item_sk,inv_warehouse_sk]
                                                     ColumnarToRow
                                                       InputAdapter
@@ -36,21 +36,21 @@ WholeStageCodegen (14)
                                                                       InputAdapter
                                                                         Scan parquet spark_catalog.default.date_dim [d_date_sk,d_year,d_moy]
                                                   InputAdapter
-                                                    ReusedExchange [d_date_sk,d_moy] #4
+                                                    BroadcastExchange #5
+                                                      WholeStageCodegen (1)
+                                                        Filter [i_item_sk]
+                                                          ColumnarToRow
+                                                            InputAdapter
+                                                              Scan parquet spark_catalog.default.item [i_item_sk]
                                               InputAdapter
-                                                BroadcastExchange #5
+                                                BroadcastExchange #6
                                                   WholeStageCodegen (2)
-                                                    Filter [i_item_sk]
+                                                    Filter [w_warehouse_sk]
                                                       ColumnarToRow
                                                         InputAdapter
-                                                          Scan parquet spark_catalog.default.item [i_item_sk]
+                                                          Scan parquet spark_catalog.default.warehouse [w_warehouse_sk,w_warehouse_name]
                                           InputAdapter
-                                            BroadcastExchange #6
-                                              WholeStageCodegen (3)
-                                                Filter [w_warehouse_sk]
-                                                  ColumnarToRow
-                                                    InputAdapter
-                                                      Scan parquet spark_catalog.default.warehouse [w_warehouse_sk,w_warehouse_name]
+                                            ReusedExchange [d_date_sk,d_moy] #4
             InputAdapter
               WholeStageCodegen (12)
                 Sort [i_item_sk,w_warehouse_sk]
@@ -65,11 +65,11 @@ WholeStageCodegen (14)
                                   WholeStageCodegen (10)
                                     HashAggregate [w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy,inv_quantity_on_hand] [n,avg,m2,sum,count,n,avg,m2,sum,count]
                                       Project [inv_quantity_on_hand,i_item_sk,w_warehouse_sk,w_warehouse_name,d_moy]
-                                        BroadcastHashJoin [inv_warehouse_sk,w_warehouse_sk]
-                                          Project [inv_warehouse_sk,inv_quantity_on_hand,d_moy,i_item_sk]
-                                            BroadcastHashJoin [inv_item_sk,i_item_sk]
-                                              Project [inv_item_sk,inv_warehouse_sk,inv_quantity_on_hand,d_moy]
-                                                BroadcastHashJoin [inv_date_sk,d_date_sk]
+                                        BroadcastHashJoin [inv_date_sk,d_date_sk]
+                                          Project [inv_quantity_on_hand,inv_date_sk,i_item_sk,w_warehouse_sk,w_warehouse_name]
+                                            BroadcastHashJoin [inv_warehouse_sk,w_warehouse_sk]
+                                              Project [inv_warehouse_sk,inv_quantity_on_hand,inv_date_sk,i_item_sk]
+                                                BroadcastHashJoin [inv_item_sk,i_item_sk]
                                                   Filter [inv_item_sk,inv_warehouse_sk]
                                                     ColumnarToRow
                                                       InputAdapter
@@ -83,8 +83,8 @@ WholeStageCodegen (14)
                                                                       InputAdapter
                                                                         Scan parquet spark_catalog.default.date_dim [d_date_sk,d_year,d_moy]
                                                   InputAdapter
-                                                    ReusedExchange [d_date_sk,d_moy] #9
+                                                    ReusedExchange [i_item_sk] #5
                                               InputAdapter
-                                                ReusedExchange [i_item_sk] #5
+                                                ReusedExchange [w_warehouse_sk,w_warehouse_name] #6
                                           InputAdapter
-                                            ReusedExchange [w_warehouse_sk,w_warehouse_name] #6
+                                            ReusedExchange [d_date_sk,d_moy] #9

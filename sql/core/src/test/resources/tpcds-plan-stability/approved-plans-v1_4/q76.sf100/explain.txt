@@ -1,48 +1,51 @@
 == Physical Plan ==
-TakeOrderedAndProject (44)
-+- * HashAggregate (43)
-   +- Exchange (42)
-      +- * HashAggregate (41)
-         +- * Union (40)
-            :- * Project (15)
-            :  +- * BroadcastHashJoin Inner BuildRight (14)
-            :     :- * Project (9)
-            :     :  +- * BroadcastHashJoin Inner BuildRight (8)
-            :     :     :- * Filter (3)
-            :     :     :  +- * ColumnarToRow (2)
-            :     :     :     +- Scan parquet spark_catalog.default.store_sales (1)
-            :     :     +- BroadcastExchange (7)
-            :     :        +- * Filter (6)
-            :     :           +- * ColumnarToRow (5)
-            :     :              +- Scan parquet spark_catalog.default.item (4)
-            :     +- BroadcastExchange (13)
-            :        +- * Filter (12)
-            :           +- * ColumnarToRow (11)
-            :              +- Scan parquet spark_catalog.default.date_dim (10)
+TakeOrderedAndProject (47)
++- * HashAggregate (46)
+   +- Exchange (45)
+      +- * HashAggregate (44)
+         +- Union (43)
+            :- * Project (18)
+            :  +- * BroadcastHashJoin Inner BuildRight (17)
+            :     :- * Project (12)
+            :     :  +- * SortMergeJoin Inner (11)
+            :     :     :- * Sort (5)
+            :     :     :  +- Exchange (4)
+            :     :     :     +- * Filter (3)
+            :     :     :        +- * ColumnarToRow (2)
+            :     :     :           +- Scan parquet spark_catalog.default.store_sales (1)
+            :     :     +- * Sort (10)
+            :     :        +- Exchange (9)
+            :     :           +- * Filter (8)
+            :     :              +- * ColumnarToRow (7)
+            :     :                 +- Scan parquet spark_catalog.default.item (6)
+            :     +- BroadcastExchange (16)
+            :        +- * Filter (15)
+            :           +- * ColumnarToRow (14)
+            :              +- Scan parquet spark_catalog.default.date_dim (13)
             :- * Project (30)
-            :  +- * BroadcastHashJoin Inner BuildLeft (29)
-            :     :- BroadcastExchange (25)
-            :     :  +- * Project (24)
-            :     :     +- * BroadcastHashJoin Inner BuildLeft (23)
-            :     :        :- BroadcastExchange (19)
-            :     :        :  +- * Filter (18)
-            :     :        :     +- * ColumnarToRow (17)
-            :     :        :        +- Scan parquet spark_catalog.default.web_sales (16)
-            :     :        +- * Filter (22)
-            :     :           +- * ColumnarToRow (21)
-            :     :              +- Scan parquet spark_catalog.default.item (20)
-            :     +- * Filter (28)
-            :        +- * ColumnarToRow (27)
-            :           +- Scan parquet spark_catalog.default.date_dim (26)
-            +- * Project (39)
-               +- * BroadcastHashJoin Inner BuildRight (38)
-                  :- * Project (36)
-                  :  +- * BroadcastHashJoin Inner BuildRight (35)
-                  :     :- * Filter (33)
-                  :     :  +- * ColumnarToRow (32)
-                  :     :     +- Scan parquet spark_catalog.default.catalog_sales (31)
-                  :     +- ReusedExchange (34)
-                  +- ReusedExchange (37)
+            :  +- * BroadcastHashJoin Inner BuildRight (29)
+            :     :- * Project (27)
+            :     :  +- * SortMergeJoin Inner (26)
+            :     :     :- * Sort (23)
+            :     :     :  +- Exchange (22)
+            :     :     :     +- * Filter (21)
+            :     :     :        +- * ColumnarToRow (20)
+            :     :     :           +- Scan parquet spark_catalog.default.web_sales (19)
+            :     :     +- * Sort (25)
+            :     :        +- ReusedExchange (24)
+            :     +- ReusedExchange (28)
+            +- * Project (42)
+               +- * BroadcastHashJoin Inner BuildRight (41)
+                  :- * Project (39)
+                  :  +- * SortMergeJoin Inner (38)
+                  :     :- * Sort (35)
+                  :     :  +- Exchange (34)
+                  :     :     +- * Filter (33)
+                  :     :        +- * ColumnarToRow (32)
+                  :     :           +- Scan parquet spark_catalog.default.catalog_sales (31)
+                  :     +- * Sort (37)
+                  :        +- ReusedExchange (36)
+                  +- ReusedExchange (40)
 
 
 (1) Scan parquet spark_catalog.default.store_sales
@@ -53,70 +56,82 @@ PartitionFilters: [isnotnull(ss_sold_date_sk#4)]
 PushedFilters: [IsNull(ss_store_sk), IsNotNull(ss_item_sk)]
 ReadSchema: struct<ss_item_sk:bigint,ss_store_sk:bigint,ss_ext_sales_price:decimal(7,2)>
 
-(2) ColumnarToRow [codegen id : 7]
+(2) ColumnarToRow [codegen id : 1]
 Input [4]: [ss_item_sk#1, ss_store_sk#2, ss_ext_sales_price#3, ss_sold_date_sk#4]
 
-(3) Filter [codegen id : 7]
+(3) Filter [codegen id : 1]
 Input [4]: [ss_item_sk#1, ss_store_sk#2, ss_ext_sales_price#3, ss_sold_date_sk#4]
 Condition : (isnull(ss_store_sk#2) AND isnotnull(ss_item_sk#1))
 
-(4) Scan parquet spark_catalog.default.item
+(4) Exchange
+Input [4]: [ss_item_sk#1, ss_store_sk#2, ss_ext_sales_price#3, ss_sold_date_sk#4]
+Arguments: hashpartitioning(ss_item_sk#1, 5), ENSURE_REQUIREMENTS, [plan_id=1]
+
+(5) Sort [codegen id : 2]
+Input [4]: [ss_item_sk#1, ss_store_sk#2, ss_ext_sales_price#3, ss_sold_date_sk#4]
+Arguments: [ss_item_sk#1 ASC NULLS FIRST], false, 0
+
+(6) Scan parquet spark_catalog.default.item
 Output [2]: [i_item_sk#5, i_category#6]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/item]
 PushedFilters: [IsNotNull(i_item_sk)]
 ReadSchema: struct<i_item_sk:bigint,i_category:string>
 
-(5) ColumnarToRow [codegen id : 1]
+(7) ColumnarToRow [codegen id : 3]
 Input [2]: [i_item_sk#5, i_category#6]
 
-(6) Filter [codegen id : 1]
+(8) Filter [codegen id : 3]
 Input [2]: [i_item_sk#5, i_category#6]
 Condition : isnotnull(i_item_sk#5)
 
-(7) BroadcastExchange
+(9) Exchange
 Input [2]: [i_item_sk#5, i_category#6]
-Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=1]
+Arguments: hashpartitioning(i_item_sk#5, 5), ENSURE_REQUIREMENTS, [plan_id=2]
 
-(8) BroadcastHashJoin [codegen id : 7]
+(10) Sort [codegen id : 4]
+Input [2]: [i_item_sk#5, i_category#6]
+Arguments: [i_item_sk#5 ASC NULLS FIRST], false, 0
+
+(11) SortMergeJoin [codegen id : 6]
 Left keys [1]: [ss_item_sk#1]
 Right keys [1]: [i_item_sk#5]
 Join type: Inner
 Join condition: None
 
-(9) Project [codegen id : 7]
+(12) Project [codegen id : 6]
 Output [4]: [ss_store_sk#2, ss_ext_sales_price#3, ss_sold_date_sk#4, i_category#6]
 Input [6]: [ss_item_sk#1, ss_store_sk#2, ss_ext_sales_price#3, ss_sold_date_sk#4, i_item_sk#5, i_category#6]
 
-(10) Scan parquet spark_catalog.default.date_dim
+(13) Scan parquet spark_catalog.default.date_dim
 Output [3]: [d_date_sk#7, d_year#8, d_qoy#9]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/date_dim]
 PushedFilters: [IsNotNull(d_date_sk)]
 ReadSchema: struct<d_date_sk:bigint,d_year:int,d_qoy:int>
 
-(11) ColumnarToRow [codegen id : 2]
+(14) ColumnarToRow [codegen id : 5]
 Input [3]: [d_date_sk#7, d_year#8, d_qoy#9]
 
-(12) Filter [codegen id : 2]
+(15) Filter [codegen id : 5]
 Input [3]: [d_date_sk#7, d_year#8, d_qoy#9]
 Condition : isnotnull(d_date_sk#7)
 
-(13) BroadcastExchange
+(16) BroadcastExchange
 Input [3]: [d_date_sk#7, d_year#8, d_qoy#9]
-Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=2]
+Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=3]
 
-(14) BroadcastHashJoin [codegen id : 7]
+(17) BroadcastHashJoin [codegen id : 6]
 Left keys [1]: [ss_sold_date_sk#4]
 Right keys [1]: [d_date_sk#7]
 Join type: Inner
 Join condition: None
 
-(15) Project [codegen id : 7]
+(18) Project [codegen id : 6]
 Output [6]: [store AS channel#10, ss_store_sk#2 AS col_name#11, d_year#8, d_qoy#9, i_category#6, ss_ext_sales_price#3 AS ext_sales_price#12]
 Input [7]: [ss_store_sk#2, ss_ext_sales_price#3, ss_sold_date_sk#4, i_category#6, d_date_sk#7, d_year#8, d_qoy#9]
 
-(16) Scan parquet spark_catalog.default.web_sales
+(19) Scan parquet spark_catalog.default.web_sales
 Output [4]: [ws_item_sk#13, ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16]
 Batched: true
 Location: InMemoryFileIndex []
@@ -124,66 +139,48 @@ PartitionFilters: [isnotnull(ws_sold_date_sk#16)]
 PushedFilters: [IsNull(ws_ship_customer_sk), IsNotNull(ws_item_sk)]
 ReadSchema: struct<ws_item_sk:bigint,ws_ship_customer_sk:bigint,ws_ext_sales_price:decimal(7,2)>
 
-(17) ColumnarToRow [codegen id : 3]
+(20) ColumnarToRow [codegen id : 7]
 Input [4]: [ws_item_sk#13, ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16]
 
-(18) Filter [codegen id : 3]
+(21) Filter [codegen id : 7]
 Input [4]: [ws_item_sk#13, ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16]
 Condition : (isnull(ws_ship_customer_sk#14) AND isnotnull(ws_item_sk#13))
 
-(19) BroadcastExchange
+(22) Exchange
 Input [4]: [ws_item_sk#13, ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16]
-Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=3]
+Arguments: hashpartitioning(ws_item_sk#13, 5), ENSURE_REQUIREMENTS, [plan_id=4]
 
-(20) Scan parquet spark_catalog.default.item
+(23) Sort [codegen id : 8]
+Input [4]: [ws_item_sk#13, ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16]
+Arguments: [ws_item_sk#13 ASC NULLS FIRST], false, 0
+
+(24) ReusedExchange [Reuses operator id: 9]
 Output [2]: [i_item_sk#17, i_category#18]
-Batched: true
-Location [not included in comparison]/{warehouse_dir}/item]
-PushedFilters: [IsNotNull(i_item_sk)]
-ReadSchema: struct<i_item_sk:bigint,i_category:string>
 
-(21) ColumnarToRow
+(25) Sort [codegen id : 10]
 Input [2]: [i_item_sk#17, i_category#18]
+Arguments: [i_item_sk#17 ASC NULLS FIRST], false, 0
 
-(22) Filter
-Input [2]: [i_item_sk#17, i_category#18]
-Condition : isnotnull(i_item_sk#17)
-
-(23) BroadcastHashJoin [codegen id : 4]
+(26) SortMergeJoin [codegen id : 12]
 Left keys [1]: [ws_item_sk#13]
 Right keys [1]: [i_item_sk#17]
 Join type: Inner
 Join condition: None
 
-(24) Project [codegen id : 4]
+(27) Project [codegen id : 12]
 Output [4]: [ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16, i_category#18]
 Input [6]: [ws_item_sk#13, ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16, i_item_sk#17, i_category#18]
 
-(25) BroadcastExchange
-Input [4]: [ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16, i_category#18]
-Arguments: HashedRelationBroadcastMode(List(input[2, bigint, true]),false), [plan_id=4]
-
-(26) Scan parquet spark_catalog.default.date_dim
+(28) ReusedExchange [Reuses operator id: 16]
 Output [3]: [d_date_sk#19, d_year#20, d_qoy#21]
-Batched: true
-Location [not included in comparison]/{warehouse_dir}/date_dim]
-PushedFilters: [IsNotNull(d_date_sk)]
-ReadSchema: struct<d_date_sk:bigint,d_year:int,d_qoy:int>
 
-(27) ColumnarToRow
-Input [3]: [d_date_sk#19, d_year#20, d_qoy#21]
-
-(28) Filter
-Input [3]: [d_date_sk#19, d_year#20, d_qoy#21]
-Condition : isnotnull(d_date_sk#19)
-
-(29) BroadcastHashJoin
+(29) BroadcastHashJoin [codegen id : 12]
 Left keys [1]: [ws_sold_date_sk#16]
 Right keys [1]: [d_date_sk#19]
 Join type: Inner
 Join condition: None
 
-(30) Project
+(30) Project [codegen id : 12]
 Output [6]: [web AS channel#22, ws_ship_customer_sk#14 AS col_name#23, d_year#20, d_qoy#21, i_category#18, ws_ext_sales_price#15 AS ext_sales_price#24]
 Input [7]: [ws_ship_customer_sk#14, ws_ext_sales_price#15, ws_sold_date_sk#16, i_category#18, d_date_sk#19, d_year#20, d_qoy#21]
 
@@ -195,60 +192,72 @@ PartitionFilters: [isnotnull(cs_sold_date_sk#28)]
 PushedFilters: [IsNull(cs_ship_addr_sk), IsNotNull(cs_item_sk)]
 ReadSchema: struct<cs_ship_addr_sk:bigint,cs_item_sk:bigint,cs_ext_sales_price:decimal(7,2)>
 
-(32) ColumnarToRow
+(32) ColumnarToRow [codegen id : 13]
 Input [4]: [cs_ship_addr_sk#25, cs_item_sk#26, cs_ext_sales_price#27, cs_sold_date_sk#28]
 
-(33) Filter
+(33) Filter [codegen id : 13]
 Input [4]: [cs_ship_addr_sk#25, cs_item_sk#26, cs_ext_sales_price#27, cs_sold_date_sk#28]
 Condition : (isnull(cs_ship_addr_sk#25) AND isnotnull(cs_item_sk#26))
 
-(34) ReusedExchange [Reuses operator id: 7]
+(34) Exchange
+Input [4]: [cs_ship_addr_sk#25, cs_item_sk#26, cs_ext_sales_price#27, cs_sold_date_sk#28]
+Arguments: hashpartitioning(cs_item_sk#26, 5), ENSURE_REQUIREMENTS, [plan_id=5]
+
+(35) Sort [codegen id : 14]
+Input [4]: [cs_ship_addr_sk#25, cs_item_sk#26, cs_ext_sales_price#27, cs_sold_date_sk#28]
+Arguments: [cs_item_sk#26 ASC NULLS FIRST], false, 0
+
+(36) ReusedExchange [Reuses operator id: 9]
 Output [2]: [i_item_sk#29, i_category#30]
 
-(35) BroadcastHashJoin
+(37) Sort [codegen id : 16]
+Input [2]: [i_item_sk#29, i_category#30]
+Arguments: [i_item_sk#29 ASC NULLS FIRST], false, 0
+
+(38) SortMergeJoin [codegen id : 18]
 Left keys [1]: [cs_item_sk#26]
 Right keys [1]: [i_item_sk#29]
 Join type: Inner
 Join condition: None
 
-(36) Project
+(39) Project [codegen id : 18]
 Output [4]: [cs_ship_addr_sk#25, cs_ext_sales_price#27, cs_sold_date_sk#28, i_category#30]
 Input [6]: [cs_ship_addr_sk#25, cs_item_sk#26, cs_ext_sales_price#27, cs_sold_date_sk#28, i_item_sk#29, i_category#30]
 
-(37) ReusedExchange [Reuses operator id: 13]
+(40) ReusedExchange [Reuses operator id: 16]
 Output [3]: [d_date_sk#31, d_year#32, d_qoy#33]
 
-(38) BroadcastHashJoin
+(41) BroadcastHashJoin [codegen id : 18]
 Left keys [1]: [cs_sold_date_sk#28]
 Right keys [1]: [d_date_sk#31]
 Join type: Inner
 Join condition: None
 
-(39) Project
+(42) Project [codegen id : 18]
 Output [6]: [catalog AS channel#34, cs_ship_addr_sk#25 AS col_name#35, d_year#32, d_qoy#33, i_category#30, cs_ext_sales_price#27 AS ext_sales_price#36]
 Input [7]: [cs_ship_addr_sk#25, cs_ext_sales_price#27, cs_sold_date_sk#28, i_category#30, d_date_sk#31, d_year#32, d_qoy#33]
 
-(40) Union [codegen id : 7]
+(43) Union
 
-(41) HashAggregate [codegen id : 7]
+(44) HashAggregate [codegen id : 19]
 Input [6]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, ext_sales_price#12]
 Keys [5]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6]
 Functions [2]: [partial_count(1), partial_sum(UnscaledValue(ext_sales_price#12))]
 Aggregate Attributes [2]: [count#37, sum#38]
 Results [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, count#39, sum#40]
 
-(42) Exchange
+(45) Exchange
 Input [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, count#39, sum#40]
-Arguments: hashpartitioning(channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, 5), ENSURE_REQUIREMENTS, [plan_id=5]
+Arguments: hashpartitioning(channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, 5), ENSURE_REQUIREMENTS, [plan_id=6]
 
-(43) HashAggregate [codegen id : 8]
+(46) HashAggregate [codegen id : 20]
 Input [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, count#39, sum#40]
 Keys [5]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6]
 Functions [2]: [count(1), sum(UnscaledValue(ext_sales_price#12))]
 Aggregate Attributes [2]: [count(1)#41, sum(UnscaledValue(ext_sales_price#12))#42]
 Results [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, count(1)#41 AS sales_cnt#43, MakeDecimal(sum(UnscaledValue(ext_sales_price#12))#42,17,2) AS sales_amt#44]
 
-(44) TakeOrderedAndProject
+(47) TakeOrderedAndProject
 Input [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, sales_cnt#43, sales_amt#44]
 Arguments: 100, [channel#10 ASC NULLS FIRST, col_name#11 ASC NULLS FIRST, d_year#8 ASC NULLS FIRST, d_qoy#9 ASC NULLS FIRST, i_category#6 ASC NULLS FIRST], [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, sales_cnt#43, sales_amt#44]
 

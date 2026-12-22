@@ -15,9 +15,9 @@ TakeOrderedAndProject [avg_quarterly_sales,sum_sales,i_manufact_id]
                             WholeStageCodegen (4)
                               HashAggregate [i_manufact_id,d_qoy,ss_sales_price] [sum,sum]
                                 Project [i_manufact_id,ss_sales_price,d_qoy]
-                                  BroadcastHashJoin [ss_sold_date_sk,d_date_sk]
-                                    Project [i_manufact_id,ss_sales_price,ss_sold_date_sk]
-                                      BroadcastHashJoin [ss_store_sk,s_store_sk]
+                                  BroadcastHashJoin [ss_store_sk,s_store_sk]
+                                    Project [i_manufact_id,ss_store_sk,ss_sales_price,d_qoy]
+                                      BroadcastHashJoin [ss_sold_date_sk,d_date_sk]
                                         Project [i_manufact_id,ss_store_sk,ss_sales_price,ss_sold_date_sk]
                                           BroadcastHashJoin [i_item_sk,ss_item_sk]
                                             InputAdapter
@@ -41,11 +41,11 @@ TakeOrderedAndProject [avg_quarterly_sales,sum_sales,i_manufact_id]
                                                                 InputAdapter
                                                                   Scan parquet spark_catalog.default.date_dim [d_date_sk,d_month_seq,d_qoy]
                                         InputAdapter
-                                          BroadcastExchange #5
-                                            WholeStageCodegen (2)
-                                              Filter [s_store_sk]
-                                                ColumnarToRow
-                                                  InputAdapter
-                                                    Scan parquet spark_catalog.default.store [s_store_sk]
+                                          ReusedExchange [d_date_sk,d_qoy] #4
                                     InputAdapter
-                                      ReusedExchange [d_date_sk,d_qoy] #4
+                                      BroadcastExchange #5
+                                        WholeStageCodegen (3)
+                                          Filter [s_store_sk]
+                                            ColumnarToRow
+                                              InputAdapter
+                                                Scan parquet spark_catalog.default.store [s_store_sk]

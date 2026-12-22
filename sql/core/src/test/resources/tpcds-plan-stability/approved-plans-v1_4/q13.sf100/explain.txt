@@ -1,38 +1,44 @@
 == Physical Plan ==
-* HashAggregate (34)
-+- Exchange (33)
-   +- * HashAggregate (32)
-      +- * Project (31)
-         +- * BroadcastHashJoin Inner BuildRight (30)
-            :- * Project (24)
-            :  +- * BroadcastHashJoin Inner BuildRight (23)
-            :     :- * Project (18)
-            :     :  +- * BroadcastHashJoin Inner BuildRight (17)
-            :     :     :- * Project (15)
-            :     :     :  +- * BroadcastHashJoin Inner BuildRight (14)
-            :     :     :     :- * Project (9)
-            :     :     :     :  +- * BroadcastHashJoin Inner BuildRight (8)
-            :     :     :     :     :- * Filter (3)
-            :     :     :     :     :  +- * ColumnarToRow (2)
-            :     :     :     :     :     +- Scan parquet spark_catalog.default.store_sales (1)
-            :     :     :     :     +- BroadcastExchange (7)
-            :     :     :     :        +- * Filter (6)
-            :     :     :     :           +- * ColumnarToRow (5)
-            :     :     :     :              +- Scan parquet spark_catalog.default.customer_demographics (4)
-            :     :     :     +- BroadcastExchange (13)
-            :     :     :        +- * Filter (12)
-            :     :     :           +- * ColumnarToRow (11)
-            :     :     :              +- Scan parquet spark_catalog.default.household_demographics (10)
-            :     :     +- ReusedExchange (16)
-            :     +- BroadcastExchange (22)
-            :        +- * Filter (21)
-            :           +- * ColumnarToRow (20)
-            :              +- Scan parquet spark_catalog.default.store (19)
-            +- BroadcastExchange (29)
-               +- * Project (28)
-                  +- * Filter (27)
-                     +- * ColumnarToRow (26)
-                        +- Scan parquet spark_catalog.default.customer_address (25)
+* HashAggregate (40)
++- Exchange (39)
+   +- * HashAggregate (38)
+      +- * Project (37)
+         +- * BroadcastHashJoin Inner BuildRight (36)
+            :- * Project (31)
+            :  +- * SortMergeJoin Inner (30)
+            :     :- * Sort (24)
+            :     :  +- Exchange (23)
+            :     :     +- * Project (22)
+            :     :        +- * BroadcastHashJoin Inner BuildRight (21)
+            :     :           :- * Project (19)
+            :     :           :  +- * SortMergeJoin Inner (18)
+            :     :           :     :- * Sort (11)
+            :     :           :     :  +- Exchange (10)
+            :     :           :     :     +- * Project (9)
+            :     :           :     :        +- * BroadcastHashJoin Inner BuildRight (8)
+            :     :           :     :           :- * Filter (3)
+            :     :           :     :           :  +- * ColumnarToRow (2)
+            :     :           :     :           :     +- Scan parquet spark_catalog.default.store_sales (1)
+            :     :           :     :           +- BroadcastExchange (7)
+            :     :           :     :              +- * Filter (6)
+            :     :           :     :                 +- * ColumnarToRow (5)
+            :     :           :     :                    +- Scan parquet spark_catalog.default.store (4)
+            :     :           :     +- * Sort (17)
+            :     :           :        +- Exchange (16)
+            :     :           :           +- * Project (15)
+            :     :           :              +- * Filter (14)
+            :     :           :                 +- * ColumnarToRow (13)
+            :     :           :                    +- Scan parquet spark_catalog.default.customer_address (12)
+            :     :           +- ReusedExchange (20)
+            :     +- * Sort (29)
+            :        +- Exchange (28)
+            :           +- * Filter (27)
+            :              +- * ColumnarToRow (26)
+            :                 +- Scan parquet spark_catalog.default.customer_demographics (25)
+            +- BroadcastExchange (35)
+               +- * Filter (34)
+                  +- * ColumnarToRow (33)
+                     +- Scan parquet spark_catalog.default.household_demographics (32)
 
 
 (1) Scan parquet spark_catalog.default.store_sales
@@ -43,190 +49,260 @@ PartitionFilters: [isnotnull(ss_sold_date_sk#10), dynamicpruningexpression(ss_so
 PushedFilters: [IsNotNull(ss_store_sk), IsNotNull(ss_addr_sk), IsNotNull(ss_cdemo_sk), IsNotNull(ss_hdemo_sk), Or(Or(And(GreaterThanOrEqual(ss_net_profit,100.00),LessThanOrEqual(ss_net_profit,200.00)),And(GreaterThanOrEqual(ss_net_profit,150.00),LessThanOrEqual(ss_net_profit,300.00))),And(GreaterThanOrEqual(ss_net_profit,50.00),LessThanOrEqual(ss_net_profit,250.00))), Or(Or(And(GreaterThanOrEqual(ss_sales_price,100.00),LessThanOrEqual(ss_sales_price,150.00)),And(GreaterThanOrEqual(ss_sales_price,50.00),LessThanOrEqual(ss_sales_price,100.00))),And(GreaterThanOrEqual(ss_sales_price,150.00),LessThanOrEqual(ss_sales_price,200.00)))]
 ReadSchema: struct<ss_cdemo_sk:bigint,ss_hdemo_sk:bigint,ss_addr_sk:bigint,ss_store_sk:bigint,ss_quantity:int,ss_sales_price:decimal(7,2),ss_ext_sales_price:decimal(7,2),ss_ext_wholesale_cost:decimal(7,2),ss_net_profit:decimal(7,2)>
 
-(2) ColumnarToRow [codegen id : 6]
+(2) ColumnarToRow [codegen id : 2]
 Input [10]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10]
 
-(3) Filter [codegen id : 6]
+(3) Filter [codegen id : 2]
 Input [10]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10]
-Condition : (((((isnotnull(ss_store_sk#4) AND isnotnull(ss_addr_sk#3)) AND isnotnull(ss_cdemo_sk#1)) AND isnotnull(ss_hdemo_sk#2)) AND ((((ss_net_profit#9 >= 100.00) AND (ss_net_profit#9 <= 200.00)) OR ((ss_net_profit#9 >= 150.00) AND (ss_net_profit#9 <= 300.00))) OR ((ss_net_profit#9 >= 50.00) AND (ss_net_profit#9 <= 250.00)))) AND ((((ss_sales_price#6 >= 100.00) AND (ss_sales_price#6 <= 150.00)) OR ((ss_sales_price#6 >= 50.00) AND (ss_sales_price#6 <= 100.00))) OR ((ss_sales_price#6 >= 150.00) AND (ss_sales_price#6 <= 200.00))))
+Condition : ((((((isnotnull(ss_store_sk#4) AND isnotnull(ss_addr_sk#3)) AND isnotnull(ss_cdemo_sk#1)) AND isnotnull(ss_hdemo_sk#2)) AND ((((ss_net_profit#9 >= 100.00) AND (ss_net_profit#9 <= 200.00)) OR ((ss_net_profit#9 >= 150.00) AND (ss_net_profit#9 <= 300.00))) OR ((ss_net_profit#9 >= 50.00) AND (ss_net_profit#9 <= 250.00)))) AND ((((ss_sales_price#6 >= 100.00) AND (ss_sales_price#6 <= 150.00)) OR ((ss_sales_price#6 >= 50.00) AND (ss_sales_price#6 <= 100.00))) OR ((ss_sales_price#6 >= 150.00) AND (ss_sales_price#6 <= 200.00)))) AND might_contain(Subquery scalar-subquery#12, [id=#1], xxhash64(ss_hdemo_sk#2, 42)))
 
-(4) Scan parquet spark_catalog.default.customer_demographics
-Output [3]: [cd_demo_sk#12, cd_marital_status#13, cd_education_status#14]
-Batched: true
-Location [not included in comparison]/{warehouse_dir}/customer_demographics]
-PushedFilters: [IsNotNull(cd_demo_sk), Or(Or(And(EqualTo(cd_marital_status,M),EqualTo(cd_education_status,Advanced Degree     )),And(EqualTo(cd_marital_status,S),EqualTo(cd_education_status,College             ))),And(EqualTo(cd_marital_status,W),EqualTo(cd_education_status,2 yr Degree         )))]
-ReadSchema: struct<cd_demo_sk:bigint,cd_marital_status:string,cd_education_status:string>
-
-(5) ColumnarToRow [codegen id : 1]
-Input [3]: [cd_demo_sk#12, cd_marital_status#13, cd_education_status#14]
-
-(6) Filter [codegen id : 1]
-Input [3]: [cd_demo_sk#12, cd_marital_status#13, cd_education_status#14]
-Condition : (isnotnull(cd_demo_sk#12) AND ((((cd_marital_status#13 = M) AND (cd_education_status#14 = Advanced Degree     )) OR ((cd_marital_status#13 = S) AND (cd_education_status#14 = College             ))) OR ((cd_marital_status#13 = W) AND (cd_education_status#14 = 2 yr Degree         ))))
-
-(7) BroadcastExchange
-Input [3]: [cd_demo_sk#12, cd_marital_status#13, cd_education_status#14]
-Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=1]
-
-(8) BroadcastHashJoin [codegen id : 6]
-Left keys [1]: [ss_cdemo_sk#1]
-Right keys [1]: [cd_demo_sk#12]
-Join type: Inner
-Join condition: ((((((cd_marital_status#13 = M) AND (cd_education_status#14 = Advanced Degree     )) AND (ss_sales_price#6 >= 100.00)) AND (ss_sales_price#6 <= 150.00)) OR ((((cd_marital_status#13 = S) AND (cd_education_status#14 = College             )) AND (ss_sales_price#6 >= 50.00)) AND (ss_sales_price#6 <= 100.00))) OR ((((cd_marital_status#13 = W) AND (cd_education_status#14 = 2 yr Degree         )) AND (ss_sales_price#6 >= 150.00)) AND (ss_sales_price#6 <= 200.00)))
-
-(9) Project [codegen id : 6]
-Output [11]: [ss_hdemo_sk#2, ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10, cd_marital_status#13, cd_education_status#14]
-Input [13]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10, cd_demo_sk#12, cd_marital_status#13, cd_education_status#14]
-
-(10) Scan parquet spark_catalog.default.household_demographics
-Output [2]: [hd_demo_sk#15, hd_dep_count#16]
-Batched: true
-Location [not included in comparison]/{warehouse_dir}/household_demographics]
-PushedFilters: [IsNotNull(hd_demo_sk), Or(EqualTo(hd_dep_count,3),EqualTo(hd_dep_count,1))]
-ReadSchema: struct<hd_demo_sk:bigint,hd_dep_count:int>
-
-(11) ColumnarToRow [codegen id : 2]
-Input [2]: [hd_demo_sk#15, hd_dep_count#16]
-
-(12) Filter [codegen id : 2]
-Input [2]: [hd_demo_sk#15, hd_dep_count#16]
-Condition : (isnotnull(hd_demo_sk#15) AND ((hd_dep_count#16 = 3) OR (hd_dep_count#16 = 1)))
-
-(13) BroadcastExchange
-Input [2]: [hd_demo_sk#15, hd_dep_count#16]
-Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=2]
-
-(14) BroadcastHashJoin [codegen id : 6]
-Left keys [1]: [ss_hdemo_sk#2]
-Right keys [1]: [hd_demo_sk#15]
-Join type: Inner
-Join condition: (((((((cd_marital_status#13 = M) AND (cd_education_status#14 = Advanced Degree     )) AND (ss_sales_price#6 >= 100.00)) AND (ss_sales_price#6 <= 150.00)) AND (hd_dep_count#16 = 3)) OR (((((cd_marital_status#13 = S) AND (cd_education_status#14 = College             )) AND (ss_sales_price#6 >= 50.00)) AND (ss_sales_price#6 <= 100.00)) AND (hd_dep_count#16 = 1))) OR (((((cd_marital_status#13 = W) AND (cd_education_status#14 = 2 yr Degree         )) AND (ss_sales_price#6 >= 150.00)) AND (ss_sales_price#6 <= 200.00)) AND (hd_dep_count#16 = 1)))
-
-(15) Project [codegen id : 6]
-Output [7]: [ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10]
-Input [13]: [ss_hdemo_sk#2, ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10, cd_marital_status#13, cd_education_status#14, hd_demo_sk#15, hd_dep_count#16]
-
-(16) ReusedExchange [Reuses operator id: 39]
-Output [1]: [d_date_sk#17]
-
-(17) BroadcastHashJoin [codegen id : 6]
-Left keys [1]: [ss_sold_date_sk#10]
-Right keys [1]: [d_date_sk#17]
-Join type: Inner
-Join condition: None
-
-(18) Project [codegen id : 6]
-Output [6]: [ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9]
-Input [8]: [ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10, d_date_sk#17]
-
-(19) Scan parquet spark_catalog.default.store
-Output [1]: [s_store_sk#18]
+(4) Scan parquet spark_catalog.default.store
+Output [1]: [s_store_sk#13]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/store]
 PushedFilters: [IsNotNull(s_store_sk)]
 ReadSchema: struct<s_store_sk:bigint>
 
-(20) ColumnarToRow [codegen id : 4]
-Input [1]: [s_store_sk#18]
+(5) ColumnarToRow [codegen id : 1]
+Input [1]: [s_store_sk#13]
 
-(21) Filter [codegen id : 4]
-Input [1]: [s_store_sk#18]
-Condition : isnotnull(s_store_sk#18)
+(6) Filter [codegen id : 1]
+Input [1]: [s_store_sk#13]
+Condition : isnotnull(s_store_sk#13)
 
-(22) BroadcastExchange
-Input [1]: [s_store_sk#18]
-Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=3]
+(7) BroadcastExchange
+Input [1]: [s_store_sk#13]
+Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=2]
 
-(23) BroadcastHashJoin [codegen id : 6]
+(8) BroadcastHashJoin [codegen id : 2]
 Left keys [1]: [ss_store_sk#4]
-Right keys [1]: [s_store_sk#18]
+Right keys [1]: [s_store_sk#13]
 Join type: Inner
 Join condition: None
 
-(24) Project [codegen id : 6]
-Output [5]: [ss_addr_sk#3, ss_quantity#5, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9]
-Input [7]: [ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, s_store_sk#18]
+(9) Project [codegen id : 2]
+Output [9]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_addr_sk#3, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10]
+Input [11]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_addr_sk#3, ss_store_sk#4, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10, s_store_sk#13]
 
-(25) Scan parquet spark_catalog.default.customer_address
-Output [3]: [ca_address_sk#19, ca_state#20, ca_country#21]
+(10) Exchange
+Input [9]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_addr_sk#3, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10]
+Arguments: hashpartitioning(ss_addr_sk#3, 5), ENSURE_REQUIREMENTS, [plan_id=3]
+
+(11) Sort [codegen id : 3]
+Input [9]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_addr_sk#3, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10]
+Arguments: [ss_addr_sk#3 ASC NULLS FIRST], false, 0
+
+(12) Scan parquet spark_catalog.default.customer_address
+Output [3]: [ca_address_sk#14, ca_state#15, ca_country#16]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/customer_address]
 PushedFilters: [IsNotNull(ca_country), EqualTo(ca_country,United States), IsNotNull(ca_address_sk), Or(Or(In(ca_state, [OH,TX]),In(ca_state, [KY,NM,OR])),In(ca_state, [MS,TX,VA]))]
 ReadSchema: struct<ca_address_sk:bigint,ca_state:string,ca_country:string>
 
-(26) ColumnarToRow [codegen id : 5]
-Input [3]: [ca_address_sk#19, ca_state#20, ca_country#21]
+(13) ColumnarToRow [codegen id : 4]
+Input [3]: [ca_address_sk#14, ca_state#15, ca_country#16]
 
-(27) Filter [codegen id : 5]
-Input [3]: [ca_address_sk#19, ca_state#20, ca_country#21]
-Condition : (((isnotnull(ca_country#21) AND (ca_country#21 = United States)) AND isnotnull(ca_address_sk#19)) AND ((ca_state#20 IN (TX,OH) OR ca_state#20 IN (OR,NM,KY)) OR ca_state#20 IN (VA,TX,MS)))
+(14) Filter [codegen id : 4]
+Input [3]: [ca_address_sk#14, ca_state#15, ca_country#16]
+Condition : (((isnotnull(ca_country#16) AND (ca_country#16 = United States)) AND isnotnull(ca_address_sk#14)) AND ((ca_state#15 IN (TX,OH) OR ca_state#15 IN (OR,NM,KY)) OR ca_state#15 IN (VA,TX,MS)))
 
-(28) Project [codegen id : 5]
-Output [2]: [ca_address_sk#19, ca_state#20]
-Input [3]: [ca_address_sk#19, ca_state#20, ca_country#21]
+(15) Project [codegen id : 4]
+Output [2]: [ca_address_sk#14, ca_state#15]
+Input [3]: [ca_address_sk#14, ca_state#15, ca_country#16]
 
-(29) BroadcastExchange
-Input [2]: [ca_address_sk#19, ca_state#20]
-Arguments: HashedRelationBroadcastMode(List(input[0, bigint, true]),false), [plan_id=4]
+(16) Exchange
+Input [2]: [ca_address_sk#14, ca_state#15]
+Arguments: hashpartitioning(ca_address_sk#14, 5), ENSURE_REQUIREMENTS, [plan_id=4]
 
-(30) BroadcastHashJoin [codegen id : 6]
+(17) Sort [codegen id : 5]
+Input [2]: [ca_address_sk#14, ca_state#15]
+Arguments: [ca_address_sk#14 ASC NULLS FIRST], false, 0
+
+(18) SortMergeJoin [codegen id : 7]
 Left keys [1]: [ss_addr_sk#3]
-Right keys [1]: [ca_address_sk#19]
+Right keys [1]: [ca_address_sk#14]
 Join type: Inner
-Join condition: ((((ca_state#20 IN (TX,OH) AND (ss_net_profit#9 >= 100.00)) AND (ss_net_profit#9 <= 200.00)) OR ((ca_state#20 IN (OR,NM,KY) AND (ss_net_profit#9 >= 150.00)) AND (ss_net_profit#9 <= 300.00))) OR ((ca_state#20 IN (VA,TX,MS) AND (ss_net_profit#9 >= 50.00)) AND (ss_net_profit#9 <= 250.00)))
+Join condition: ((((ca_state#15 IN (TX,OH) AND (ss_net_profit#9 >= 100.00)) AND (ss_net_profit#9 <= 200.00)) OR ((ca_state#15 IN (OR,NM,KY) AND (ss_net_profit#9 >= 150.00)) AND (ss_net_profit#9 <= 300.00))) OR ((ca_state#15 IN (VA,TX,MS) AND (ss_net_profit#9 >= 50.00)) AND (ss_net_profit#9 <= 250.00)))
 
-(31) Project [codegen id : 6]
+(19) Project [codegen id : 7]
+Output [7]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_sold_date_sk#10]
+Input [11]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_addr_sk#3, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ss_sold_date_sk#10, ca_address_sk#14, ca_state#15]
+
+(20) ReusedExchange [Reuses operator id: 52]
+Output [1]: [d_date_sk#17]
+
+(21) BroadcastHashJoin [codegen id : 7]
+Left keys [1]: [ss_sold_date_sk#10]
+Right keys [1]: [d_date_sk#17]
+Join type: Inner
+Join condition: None
+
+(22) Project [codegen id : 7]
+Output [6]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8]
+Input [8]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_sold_date_sk#10, d_date_sk#17]
+
+(23) Exchange
+Input [6]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8]
+Arguments: hashpartitioning(ss_cdemo_sk#1, 5), ENSURE_REQUIREMENTS, [plan_id=5]
+
+(24) Sort [codegen id : 8]
+Input [6]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8]
+Arguments: [ss_cdemo_sk#1 ASC NULLS FIRST], false, 0
+
+(25) Scan parquet spark_catalog.default.customer_demographics
+Output [3]: [cd_demo_sk#18, cd_marital_status#19, cd_education_status#20]
+Batched: true
+Location [not included in comparison]/{warehouse_dir}/customer_demographics]
+PushedFilters: [IsNotNull(cd_demo_sk), Or(Or(And(EqualTo(cd_marital_status,M),EqualTo(cd_education_status,Advanced Degree     )),And(EqualTo(cd_marital_status,S),EqualTo(cd_education_status,College             ))),And(EqualTo(cd_marital_status,W),EqualTo(cd_education_status,2 yr Degree         )))]
+ReadSchema: struct<cd_demo_sk:bigint,cd_marital_status:string,cd_education_status:string>
+
+(26) ColumnarToRow [codegen id : 9]
+Input [3]: [cd_demo_sk#18, cd_marital_status#19, cd_education_status#20]
+
+(27) Filter [codegen id : 9]
+Input [3]: [cd_demo_sk#18, cd_marital_status#19, cd_education_status#20]
+Condition : (isnotnull(cd_demo_sk#18) AND ((((cd_marital_status#19 = M) AND (cd_education_status#20 = Advanced Degree     )) OR ((cd_marital_status#19 = S) AND (cd_education_status#20 = College             ))) OR ((cd_marital_status#19 = W) AND (cd_education_status#20 = 2 yr Degree         ))))
+
+(28) Exchange
+Input [3]: [cd_demo_sk#18, cd_marital_status#19, cd_education_status#20]
+Arguments: hashpartitioning(cd_demo_sk#18, 5), ENSURE_REQUIREMENTS, [plan_id=6]
+
+(29) Sort [codegen id : 10]
+Input [3]: [cd_demo_sk#18, cd_marital_status#19, cd_education_status#20]
+Arguments: [cd_demo_sk#18 ASC NULLS FIRST], false, 0
+
+(30) SortMergeJoin [codegen id : 12]
+Left keys [1]: [ss_cdemo_sk#1]
+Right keys [1]: [cd_demo_sk#18]
+Join type: Inner
+Join condition: ((((((cd_marital_status#19 = M) AND (cd_education_status#20 = Advanced Degree     )) AND (ss_sales_price#6 >= 100.00)) AND (ss_sales_price#6 <= 150.00)) OR ((((cd_marital_status#19 = S) AND (cd_education_status#20 = College             )) AND (ss_sales_price#6 >= 50.00)) AND (ss_sales_price#6 <= 100.00))) OR ((((cd_marital_status#19 = W) AND (cd_education_status#20 = 2 yr Degree         )) AND (ss_sales_price#6 >= 150.00)) AND (ss_sales_price#6 <= 200.00)))
+
+(31) Project [codegen id : 12]
+Output [7]: [ss_hdemo_sk#2, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, cd_marital_status#19, cd_education_status#20]
+Input [9]: [ss_cdemo_sk#1, ss_hdemo_sk#2, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, cd_demo_sk#18, cd_marital_status#19, cd_education_status#20]
+
+(32) Scan parquet spark_catalog.default.household_demographics
+Output [2]: [hd_demo_sk#21, hd_dep_count#22]
+Batched: true
+Location [not included in comparison]/{warehouse_dir}/household_demographics]
+PushedFilters: [IsNotNull(hd_demo_sk), Or(EqualTo(hd_dep_count,3),EqualTo(hd_dep_count,1))]
+ReadSchema: struct<hd_demo_sk:bigint,hd_dep_count:int>
+
+(33) ColumnarToRow [codegen id : 11]
+Input [2]: [hd_demo_sk#21, hd_dep_count#22]
+
+(34) Filter [codegen id : 11]
+Input [2]: [hd_demo_sk#21, hd_dep_count#22]
+Condition : (isnotnull(hd_demo_sk#21) AND ((hd_dep_count#22 = 3) OR (hd_dep_count#22 = 1)))
+
+(35) BroadcastExchange
+Input [2]: [hd_demo_sk#21, hd_dep_count#22]
+Arguments: HashedRelationBroadcastMode(List(input[0, bigint, false]),false), [plan_id=7]
+
+(36) BroadcastHashJoin [codegen id : 12]
+Left keys [1]: [ss_hdemo_sk#2]
+Right keys [1]: [hd_demo_sk#21]
+Join type: Inner
+Join condition: (((((((cd_marital_status#19 = M) AND (cd_education_status#20 = Advanced Degree     )) AND (ss_sales_price#6 >= 100.00)) AND (ss_sales_price#6 <= 150.00)) AND (hd_dep_count#22 = 3)) OR (((((cd_marital_status#19 = S) AND (cd_education_status#20 = College             )) AND (ss_sales_price#6 >= 50.00)) AND (ss_sales_price#6 <= 100.00)) AND (hd_dep_count#22 = 1))) OR (((((cd_marital_status#19 = W) AND (cd_education_status#20 = 2 yr Degree         )) AND (ss_sales_price#6 >= 150.00)) AND (ss_sales_price#6 <= 200.00)) AND (hd_dep_count#22 = 1)))
+
+(37) Project [codegen id : 12]
 Output [3]: [ss_quantity#5, ss_ext_sales_price#7, ss_ext_wholesale_cost#8]
-Input [7]: [ss_addr_sk#3, ss_quantity#5, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, ss_net_profit#9, ca_address_sk#19, ca_state#20]
+Input [9]: [ss_hdemo_sk#2, ss_quantity#5, ss_sales_price#6, ss_ext_sales_price#7, ss_ext_wholesale_cost#8, cd_marital_status#19, cd_education_status#20, hd_demo_sk#21, hd_dep_count#22]
 
-(32) HashAggregate [codegen id : 6]
+(38) HashAggregate [codegen id : 12]
 Input [3]: [ss_quantity#5, ss_ext_sales_price#7, ss_ext_wholesale_cost#8]
 Keys: []
 Functions [4]: [partial_avg(ss_quantity#5), partial_avg(UnscaledValue(ss_ext_sales_price#7)), partial_avg(UnscaledValue(ss_ext_wholesale_cost#8)), partial_sum(UnscaledValue(ss_ext_wholesale_cost#8))]
-Aggregate Attributes [7]: [sum#22, count#23, sum#24, count#25, sum#26, count#27, sum#28]
-Results [7]: [sum#29, count#30, sum#31, count#32, sum#33, count#34, sum#35]
+Aggregate Attributes [7]: [sum#23, count#24, sum#25, count#26, sum#27, count#28, sum#29]
+Results [7]: [sum#30, count#31, sum#32, count#33, sum#34, count#35, sum#36]
 
-(33) Exchange
-Input [7]: [sum#29, count#30, sum#31, count#32, sum#33, count#34, sum#35]
-Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=5]
+(39) Exchange
+Input [7]: [sum#30, count#31, sum#32, count#33, sum#34, count#35, sum#36]
+Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=8]
 
-(34) HashAggregate [codegen id : 7]
-Input [7]: [sum#29, count#30, sum#31, count#32, sum#33, count#34, sum#35]
+(40) HashAggregate [codegen id : 13]
+Input [7]: [sum#30, count#31, sum#32, count#33, sum#34, count#35, sum#36]
 Keys: []
 Functions [4]: [avg(ss_quantity#5), avg(UnscaledValue(ss_ext_sales_price#7)), avg(UnscaledValue(ss_ext_wholesale_cost#8)), sum(UnscaledValue(ss_ext_wholesale_cost#8))]
-Aggregate Attributes [4]: [avg(ss_quantity#5)#36, avg(UnscaledValue(ss_ext_sales_price#7))#37, avg(UnscaledValue(ss_ext_wholesale_cost#8))#38, sum(UnscaledValue(ss_ext_wholesale_cost#8))#39]
-Results [4]: [avg(ss_quantity#5)#36 AS avg(ss_quantity)#40, cast((avg(UnscaledValue(ss_ext_sales_price#7))#37 / 100.0) as decimal(11,6)) AS avg(ss_ext_sales_price)#41, cast((avg(UnscaledValue(ss_ext_wholesale_cost#8))#38 / 100.0) as decimal(11,6)) AS avg(ss_ext_wholesale_cost)#42, MakeDecimal(sum(UnscaledValue(ss_ext_wholesale_cost#8))#39,17,2) AS sum(ss_ext_wholesale_cost)#43]
+Aggregate Attributes [4]: [avg(ss_quantity#5)#37, avg(UnscaledValue(ss_ext_sales_price#7))#38, avg(UnscaledValue(ss_ext_wholesale_cost#8))#39, sum(UnscaledValue(ss_ext_wholesale_cost#8))#40]
+Results [4]: [avg(ss_quantity#5)#37 AS avg(ss_quantity)#41, cast((avg(UnscaledValue(ss_ext_sales_price#7))#38 / 100.0) as decimal(11,6)) AS avg(ss_ext_sales_price)#42, cast((avg(UnscaledValue(ss_ext_wholesale_cost#8))#39 / 100.0) as decimal(11,6)) AS avg(ss_ext_wholesale_cost)#43, MakeDecimal(sum(UnscaledValue(ss_ext_wholesale_cost#8))#40,17,2) AS sum(ss_ext_wholesale_cost)#44]
 
 ===== Subqueries =====
 
-Subquery:1 Hosting operator id = 1 Hosting Expression = ss_sold_date_sk#10 IN dynamicpruning#11
-BroadcastExchange (39)
-+- * Project (38)
-   +- * Filter (37)
-      +- * ColumnarToRow (36)
-         +- Scan parquet spark_catalog.default.date_dim (35)
+Subquery:1 Hosting operator id = 3 Hosting Expression = Subquery scalar-subquery#12, [id=#1]
+ObjectHashAggregate (47)
++- Exchange (46)
+   +- ObjectHashAggregate (45)
+      +- * Project (44)
+         +- * Filter (43)
+            +- * ColumnarToRow (42)
+               +- Scan parquet spark_catalog.default.household_demographics (41)
 
 
-(35) Scan parquet spark_catalog.default.date_dim
-Output [2]: [d_date_sk#17, d_year#44]
+(41) Scan parquet spark_catalog.default.household_demographics
+Output [2]: [hd_demo_sk#21, hd_dep_count#22]
+Batched: true
+Location [not included in comparison]/{warehouse_dir}/household_demographics]
+PushedFilters: [IsNotNull(hd_demo_sk), Or(Or(EqualTo(hd_dep_count,3),EqualTo(hd_dep_count,1)),EqualTo(hd_dep_count,1))]
+ReadSchema: struct<hd_demo_sk:bigint,hd_dep_count:int>
+
+(42) ColumnarToRow [codegen id : 1]
+Input [2]: [hd_demo_sk#21, hd_dep_count#22]
+
+(43) Filter [codegen id : 1]
+Input [2]: [hd_demo_sk#21, hd_dep_count#22]
+Condition : (isnotnull(hd_demo_sk#21) AND (((hd_dep_count#22 = 3) OR (hd_dep_count#22 = 1)) OR (hd_dep_count#22 = 1)))
+
+(44) Project [codegen id : 1]
+Output [1]: [hd_demo_sk#21]
+Input [2]: [hd_demo_sk#21, hd_dep_count#22]
+
+(45) ObjectHashAggregate
+Input [1]: [hd_demo_sk#21]
+Keys: []
+Functions [1]: [partial_bloom_filter_agg(xxhash64(hd_demo_sk#21, 42), 1000000, 8388608, 0, 0)]
+Aggregate Attributes [1]: [buf#45]
+Results [1]: [buf#46]
+
+(46) Exchange
+Input [1]: [buf#46]
+Arguments: SinglePartition, ENSURE_REQUIREMENTS, [plan_id=9]
+
+(47) ObjectHashAggregate
+Input [1]: [buf#46]
+Keys: []
+Functions [1]: [bloom_filter_agg(xxhash64(hd_demo_sk#21, 42), 1000000, 8388608, 0, 0)]
+Aggregate Attributes [1]: [bloom_filter_agg(xxhash64(hd_demo_sk#21, 42), 1000000, 8388608, 0, 0)#47]
+Results [1]: [bloom_filter_agg(xxhash64(hd_demo_sk#21, 42), 1000000, 8388608, 0, 0)#47 AS bloomFilter#48]
+
+Subquery:2 Hosting operator id = 1 Hosting Expression = ss_sold_date_sk#10 IN dynamicpruning#11
+BroadcastExchange (52)
++- * Project (51)
+   +- * Filter (50)
+      +- * ColumnarToRow (49)
+         +- Scan parquet spark_catalog.default.date_dim (48)
+
+
+(48) Scan parquet spark_catalog.default.date_dim
+Output [2]: [d_date_sk#17, d_year#49]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/date_dim]
 PushedFilters: [IsNotNull(d_year), EqualTo(d_year,2001), IsNotNull(d_date_sk)]
 ReadSchema: struct<d_date_sk:bigint,d_year:int>
 
-(36) ColumnarToRow [codegen id : 1]
-Input [2]: [d_date_sk#17, d_year#44]
+(49) ColumnarToRow [codegen id : 1]
+Input [2]: [d_date_sk#17, d_year#49]
 
-(37) Filter [codegen id : 1]
-Input [2]: [d_date_sk#17, d_year#44]
-Condition : ((isnotnull(d_year#44) AND (d_year#44 = 2001)) AND isnotnull(d_date_sk#17))
+(50) Filter [codegen id : 1]
+Input [2]: [d_date_sk#17, d_year#49]
+Condition : ((isnotnull(d_year#49) AND (d_year#49 = 2001)) AND isnotnull(d_date_sk#17))
 
-(38) Project [codegen id : 1]
+(51) Project [codegen id : 1]
 Output [1]: [d_date_sk#17]
-Input [2]: [d_date_sk#17, d_year#44]
+Input [2]: [d_date_sk#17, d_year#49]
 
-(39) BroadcastExchange
+(52) BroadcastExchange
 Input [1]: [d_date_sk#17]
-Arguments: HashedRelationBroadcastMode(List(input[0, bigint, true]),false), [plan_id=6]
+Arguments: HashedRelationBroadcastMode(List(input[0, bigint, true]),false), [plan_id=10]
 
 

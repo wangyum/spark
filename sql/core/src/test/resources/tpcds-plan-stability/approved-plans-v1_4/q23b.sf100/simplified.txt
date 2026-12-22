@@ -7,11 +7,11 @@ TakeOrderedAndProject [c_last_name,c_first_name,sales]
             WholeStageCodegen (26)
               HashAggregate [c_last_name,c_first_name,cs_quantity,cs_list_price] [sum,isEmpty,sum,isEmpty]
                 Project [cs_quantity,cs_list_price,c_first_name,c_last_name]
-                  SortMergeJoin [cs_bill_customer_sk,c_customer_sk]
-                    InputAdapter
-                      WholeStageCodegen (17)
-                        Project [cs_bill_customer_sk,cs_quantity,cs_list_price]
-                          BroadcastHashJoin [cs_sold_date_sk,d_date_sk]
+                  BroadcastHashJoin [cs_sold_date_sk,d_date_sk]
+                    Project [cs_quantity,cs_list_price,cs_sold_date_sk,c_first_name,c_last_name]
+                      SortMergeJoin [cs_bill_customer_sk,c_customer_sk]
+                        InputAdapter
+                          WholeStageCodegen (16)
                             SortMergeJoin [cs_bill_customer_sk,c_customer_sk]
                               InputAdapter
                                 WholeStageCodegen (10)
@@ -92,15 +92,15 @@ TakeOrderedAndProject [c_last_name,c_first_name,sales]
                                                   HashAggregate [csales] [max,max]
                                                     SortAggregate [c_customer_sk,ss_quantity,ss_sales_price] [sum((cast(ss_quantity as decimal(10,0)) * ss_sales_price)),csales,sum,isEmpty]
                                                       Project [ss_quantity,ss_sales_price,c_customer_sk]
-                                                        SortMergeJoin [ss_customer_sk,c_customer_sk]
-                                                          InputAdapter
-                                                            WholeStageCodegen (3)
-                                                              Sort [ss_customer_sk]
-                                                                InputAdapter
-                                                                  Exchange [ss_customer_sk] #11
-                                                                    WholeStageCodegen (2)
-                                                                      Project [ss_customer_sk,ss_quantity,ss_sales_price]
-                                                                        BroadcastHashJoin [ss_sold_date_sk,d_date_sk]
+                                                        BroadcastHashJoin [ss_sold_date_sk,d_date_sk]
+                                                          Project [ss_quantity,ss_sales_price,ss_sold_date_sk,c_customer_sk]
+                                                            SortMergeJoin [ss_customer_sk,c_customer_sk]
+                                                              InputAdapter
+                                                                WholeStageCodegen (2)
+                                                                  Sort [ss_customer_sk]
+                                                                    InputAdapter
+                                                                      Exchange [ss_customer_sk] #11
+                                                                        WholeStageCodegen (1)
                                                                           Filter [ss_customer_sk]
                                                                             ColumnarToRow
                                                                               InputAdapter
@@ -113,13 +113,13 @@ TakeOrderedAndProject [c_last_name,c_first_name,sales]
                                                                                             ColumnarToRow
                                                                                               InputAdapter
                                                                                                 Scan parquet spark_catalog.default.date_dim [d_date_sk,d_year]
-                                                                          InputAdapter
-                                                                            ReusedExchange [d_date_sk] #12
+                                                              InputAdapter
+                                                                WholeStageCodegen (4)
+                                                                  Sort [c_customer_sk]
+                                                                    InputAdapter
+                                                                      ReusedExchange [c_customer_sk] #9
                                                           InputAdapter
-                                                            WholeStageCodegen (5)
-                                                              Sort [c_customer_sk]
-                                                                InputAdapter
-                                                                  ReusedExchange [c_customer_sk] #9
+                                                            ReusedExchange [d_date_sk] #12
                                       SortAggregate [c_customer_sk,ss_quantity,ss_sales_price] [sum((cast(ss_quantity as decimal(10,0)) * ss_sales_price)),ssales,sum,isEmpty]
                                         Project [ss_quantity,ss_sales_price,c_customer_sk]
                                           SortMergeJoin [ss_customer_sk,c_customer_sk]
@@ -144,39 +144,39 @@ TakeOrderedAndProject [c_last_name,c_first_name,sales]
                                                           ColumnarToRow
                                                             InputAdapter
                                                               Scan parquet spark_catalog.default.customer [c_customer_sk]
-                            InputAdapter
-                              ReusedExchange [d_date_sk] #4
+                        InputAdapter
+                          WholeStageCodegen (24)
+                            SortMergeJoin [c_customer_sk,c_customer_sk]
+                              InputAdapter
+                                WholeStageCodegen (18)
+                                  Sort [c_customer_sk]
+                                    InputAdapter
+                                      Exchange [c_customer_sk] #13
+                                        WholeStageCodegen (17)
+                                          Filter [c_customer_sk]
+                                            ColumnarToRow
+                                              InputAdapter
+                                                Scan parquet spark_catalog.default.customer [c_customer_sk,c_first_name,c_last_name]
+                              InputAdapter
+                                WholeStageCodegen (23)
+                                  Project [c_customer_sk]
+                                    Filter [ssales]
+                                      ReusedSubquery [tpcds_cmax] #3
+                                      SortAggregate [c_customer_sk,ss_quantity,ss_sales_price] [sum((cast(ss_quantity as decimal(10,0)) * ss_sales_price)),ssales,sum,isEmpty]
+                                        Project [ss_quantity,ss_sales_price,c_customer_sk]
+                                          SortMergeJoin [ss_customer_sk,c_customer_sk]
+                                            InputAdapter
+                                              WholeStageCodegen (20)
+                                                Sort [ss_customer_sk]
+                                                  InputAdapter
+                                                    ReusedExchange [ss_customer_sk,ss_quantity,ss_sales_price] #8
+                                            InputAdapter
+                                              WholeStageCodegen (22)
+                                                Sort [c_customer_sk]
+                                                  InputAdapter
+                                                    ReusedExchange [c_customer_sk] #9
                     InputAdapter
-                      WholeStageCodegen (25)
-                        SortMergeJoin [c_customer_sk,c_customer_sk]
-                          InputAdapter
-                            WholeStageCodegen (19)
-                              Sort [c_customer_sk]
-                                InputAdapter
-                                  Exchange [c_customer_sk] #13
-                                    WholeStageCodegen (18)
-                                      Filter [c_customer_sk]
-                                        ColumnarToRow
-                                          InputAdapter
-                                            Scan parquet spark_catalog.default.customer [c_customer_sk,c_first_name,c_last_name]
-                          InputAdapter
-                            WholeStageCodegen (24)
-                              Project [c_customer_sk]
-                                Filter [ssales]
-                                  ReusedSubquery [tpcds_cmax] #3
-                                  SortAggregate [c_customer_sk,ss_quantity,ss_sales_price] [sum((cast(ss_quantity as decimal(10,0)) * ss_sales_price)),ssales,sum,isEmpty]
-                                    Project [ss_quantity,ss_sales_price,c_customer_sk]
-                                      SortMergeJoin [ss_customer_sk,c_customer_sk]
-                                        InputAdapter
-                                          WholeStageCodegen (21)
-                                            Sort [ss_customer_sk]
-                                              InputAdapter
-                                                ReusedExchange [ss_customer_sk,ss_quantity,ss_sales_price] #8
-                                        InputAdapter
-                                          WholeStageCodegen (23)
-                                            Sort [c_customer_sk]
-                                              InputAdapter
-                                                ReusedExchange [c_customer_sk] #9
+                      ReusedExchange [d_date_sk] #4
     WholeStageCodegen (54)
       HashAggregate [c_last_name,c_first_name,sum,isEmpty] [sum((cast(ws_quantity as decimal(10,0)) * ws_list_price)),sales,sum,isEmpty]
         InputAdapter
@@ -184,11 +184,11 @@ TakeOrderedAndProject [c_last_name,c_first_name,sales]
             WholeStageCodegen (53)
               HashAggregate [c_last_name,c_first_name,ws_quantity,ws_list_price] [sum,isEmpty,sum,isEmpty]
                 Project [ws_quantity,ws_list_price,c_first_name,c_last_name]
-                  SortMergeJoin [ws_bill_customer_sk,c_customer_sk]
-                    InputAdapter
-                      WholeStageCodegen (44)
-                        Project [ws_bill_customer_sk,ws_quantity,ws_list_price]
-                          BroadcastHashJoin [ws_sold_date_sk,d_date_sk]
+                  BroadcastHashJoin [ws_sold_date_sk,d_date_sk]
+                    Project [ws_quantity,ws_list_price,ws_sold_date_sk,c_first_name,c_last_name]
+                      SortMergeJoin [ws_bill_customer_sk,c_customer_sk]
+                        InputAdapter
+                          WholeStageCodegen (43)
                             SortMergeJoin [ws_bill_customer_sk,c_customer_sk]
                               InputAdapter
                                 WholeStageCodegen (37)
@@ -245,31 +245,31 @@ TakeOrderedAndProject [c_last_name,c_first_name,sales]
                                                 Sort [c_customer_sk]
                                                   InputAdapter
                                                     ReusedExchange [c_customer_sk] #9
-                            InputAdapter
-                              ReusedExchange [d_date_sk] #4
+                        InputAdapter
+                          WholeStageCodegen (51)
+                            SortMergeJoin [c_customer_sk,c_customer_sk]
+                              InputAdapter
+                                WholeStageCodegen (45)
+                                  Sort [c_customer_sk]
+                                    InputAdapter
+                                      ReusedExchange [c_customer_sk,c_first_name,c_last_name] #13
+                              InputAdapter
+                                WholeStageCodegen (50)
+                                  Project [c_customer_sk]
+                                    Filter [ssales]
+                                      ReusedSubquery [tpcds_cmax] #3
+                                      SortAggregate [c_customer_sk,ss_quantity,ss_sales_price] [sum((cast(ss_quantity as decimal(10,0)) * ss_sales_price)),ssales,sum,isEmpty]
+                                        Project [ss_quantity,ss_sales_price,c_customer_sk]
+                                          SortMergeJoin [ss_customer_sk,c_customer_sk]
+                                            InputAdapter
+                                              WholeStageCodegen (47)
+                                                Sort [ss_customer_sk]
+                                                  InputAdapter
+                                                    ReusedExchange [ss_customer_sk,ss_quantity,ss_sales_price] #8
+                                            InputAdapter
+                                              WholeStageCodegen (49)
+                                                Sort [c_customer_sk]
+                                                  InputAdapter
+                                                    ReusedExchange [c_customer_sk] #9
                     InputAdapter
-                      WholeStageCodegen (52)
-                        SortMergeJoin [c_customer_sk,c_customer_sk]
-                          InputAdapter
-                            WholeStageCodegen (46)
-                              Sort [c_customer_sk]
-                                InputAdapter
-                                  ReusedExchange [c_customer_sk,c_first_name,c_last_name] #13
-                          InputAdapter
-                            WholeStageCodegen (51)
-                              Project [c_customer_sk]
-                                Filter [ssales]
-                                  ReusedSubquery [tpcds_cmax] #3
-                                  SortAggregate [c_customer_sk,ss_quantity,ss_sales_price] [sum((cast(ss_quantity as decimal(10,0)) * ss_sales_price)),ssales,sum,isEmpty]
-                                    Project [ss_quantity,ss_sales_price,c_customer_sk]
-                                      SortMergeJoin [ss_customer_sk,c_customer_sk]
-                                        InputAdapter
-                                          WholeStageCodegen (48)
-                                            Sort [ss_customer_sk]
-                                              InputAdapter
-                                                ReusedExchange [ss_customer_sk,ss_quantity,ss_sales_price] #8
-                                        InputAdapter
-                                          WholeStageCodegen (50)
-                                            Sort [c_customer_sk]
-                                              InputAdapter
-                                                ReusedExchange [c_customer_sk] #9
+                      ReusedExchange [d_date_sk] #4
