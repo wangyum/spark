@@ -309,8 +309,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           false
         case _ =>
           // Missing or partial stats (or transform-only upper bound in the unique band): cap at
-          // one top-level shuffle (`allowSpeculative`), never descending through a top-level
-          // non-expanding BHJ or into nested joins.
+          // one shuffle level (`allowSpeculative`), never recursing into nested shuffle joins.
           allowSpeculative
       }
     }
@@ -414,27 +413,28 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       }
 
       def run(): Option[LogicalPlan] =
-        pushIntoJoin(topJoin, Nil, isTopLevel = true).map(rewriteFinalAggregate)
+        pushIntoJoin(topJoin, Nil, shuffleDepth = 0).map(rewriteFinalAggregate)
 
       // --- Step 2: Join-tree descent ---
 
       private def pushSubtree(
           plan: LogicalPlan,
           parentKeys: Seq[Expression],
-          isTopLevel: Boolean,
+          shuffleDepth: Int,
           canStopHere: Boolean): Option[PushResult] = {
         if (guard.isProtected(plan)) {
           None
         } else {
-          pushIntoJoin(plan, parentKeys, isTopLevel = false)
-            .orElse(Option.when(canStopHere)(tryPushNode(plan, parentKeys, isTopLevel)).flatten)
+          pushIntoJoin(plan, parentKeys, shuffleDepth)
+            .orElse(Option.when(canStopHere)(
+              tryPushNode(plan, parentKeys, isTopShuffleLevel = shuffleDepth == 1)).flatten)
         }
       }
 
       private def pushIntoJoin(
           plan: LogicalPlan,
           parentKeys: Seq[Expression],
-          isTopLevel: Boolean): Option[PushResult] = {
+          shuffleDepth: Int): Option[PushResult] = {
         val (innerProjOpt, j) = plan match {
           case JoinWithOptionalProject(projOpt, join)
               if projOpt.forall(_.forall(_.isInstanceOf[Attribute])) =>
@@ -450,16 +450,17 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         if (!allowLeft && !allowRight) {
           return None
         }
-        // Only direct children of a top-level shuffle/expanding join qualify for speculative
-        // pushdown; descending through a top-level non-expanding BHJ or nested join clears it.
-        val childIsTopLevel = isTopLevel && isBoundary
+        // Increment only on shuffle/expanding boundaries so pipelined non-expanding BHJs above the
+        // first shuffle join (e.g. star-schema dimension broadcasts like TPC-DS Q24a without stats)
+        // still allow 1-level speculative pushdown at that first shuffle boundary.
+        val nextDepth = if (isBoundary) shuffleDepth + 1 else shuffleDepth
         val (lParentKeys, rParentKeys) =
           parentKeys.partition(_.references.subsetOf(j.left.outputSet))
         val resL = Option.when(allowLeft) {
-          pushSubtree(j.left, lParentKeys ++ lKeys, childIsTopLevel, isBoundary)
+          pushSubtree(j.left, lParentKeys ++ lKeys, nextDepth, isBoundary)
         }.flatten
         val resR = Option.when(allowRight) {
-          pushSubtree(j.right, rParentKeys ++ rKeys, childIsTopLevel, isBoundary)
+          pushSubtree(j.right, rParentKeys ++ rKeys, nextDepth, isBoundary)
         }.flatten
         val wrapperAttrs = innerProjOpt.map(_.map(_.asInstanceOf[Attribute]))
         rebuildJoin(j, wrapperAttrs, lKeys, rKeys, resL, resR)
@@ -506,7 +507,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       private def tryPushNode(
           plan: LogicalPlan,
           joinKeys: Seq[Expression],
-          isTopLevel: Boolean): Option[PushResult] = {
+          isTopShuffleLevel: Boolean): Option[PushResult] = {
         val out = plan.outputSet
         val planGroup = refGroups.collect { case (g, refs) if refs.subsetOf(out) => g }
         val planAggs = refAggs.collect { case (ae, refs) if refs.subsetOf(out) => ae }
@@ -524,7 +525,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           ae -> ae.aggregateFunction.asInstanceOf[SplittableAggregate].partialAggregateFunction
         }
         val bufAttrs = partialFns.flatMap { case (_, fn) => fn.aggBufferAttributes }
-        val allowSpeculative = isTopLevel &&
+        val allowSpeculative = isTopShuffleLevel &&
           (planAggs.nonEmpty || isDistinctOnly || policy.allowsUnaggregatedSpeculativePush)
         if (!Aggregate.supportsHashAggregate(bufAttrs, keyPlan.groupingAttrs) ||
             !policy.shouldPush(plan, keyPlan.cboGroupingExps, allowSpeculative)) {
