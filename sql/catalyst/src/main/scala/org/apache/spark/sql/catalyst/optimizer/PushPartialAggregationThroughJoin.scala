@@ -224,15 +224,56 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   private final class PushPolicy(conf: SQLConf) {
 
+    private val RecursiveBenefitRatioCap = 0.5
+
     def allowsUnaggregatedSpeculativePush: Boolean =
       conf.partialAggregationOptimizationBenefitRatio == 1.0
 
+    def isExpandingJoin(join: Join): Boolean =
+      !JoinEstimation.isCartesianFallback(join) &&
+        join.stats.rowCount.exists { joinCnt =>
+          join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
+        }
+
     def isShuffleBoundary(join: Join): Boolean =
-      !canPlanAsBroadcastHashJoin(join, conf) ||
-        (!JoinEstimation.isCartesianFallback(join) &&
-          join.stats.rowCount.exists { joinCnt =>
-            join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
-          })
+      !canPlanAsBroadcastHashJoin(join, conf) || isExpandingJoin(join)
+
+    /**
+     * Whether `plan` already produces output hash-partitioned on a subset of `parentSideKeys` from
+     * an underlying shuffle equi-join (possibly through attribute-only Projects, Filters, and
+     * non-expanding BHJ probe sides). For a non-expanding parent shuffle join, `EnsureRequirements`
+     * will not insert an `Exchange` above `plan`, so blindly inserting a `PartialAggregate` at
+     * `ratio == 1.0` saves zero shuffle and can break the child's `SortOrder`.
+     */
+    def isCoPartitionedShuffleChild(
+        plan: LogicalPlan,
+        parentSideKeys: Seq[Expression]): Boolean = {
+      val parentKeySet = ExpressionSet(parentSideKeys)
+      def check(p: LogicalPlan): Boolean = p match {
+        case Project(projList, child) if projList.forall(_.isInstanceOf[Attribute]) =>
+          check(child)
+        case Filter(_, child) =>
+          check(child)
+        case j @ ExtractEquiJoinKeys(jt, lKeys, rKeys, _, _, _, _, _)
+            if !canPlanAsBroadcastHashJoin(j, conf) =>
+          val lMatch = lKeys.nonEmpty && ExpressionSet(lKeys).subsetOf(parentKeySet)
+          val rMatch = rKeys.nonEmpty && ExpressionSet(rKeys).subsetOf(parentKeySet)
+          jt match {
+            case Inner => lMatch || rMatch
+            case LeftOuter | LeftSemi | LeftAnti => lMatch
+            case RightOuter => rMatch
+            case _ => false
+          }
+        case j: Join =>
+          getBroadcastHashJoinBuildSide(j, conf) match {
+            case Some(BuildRight) => check(j.left)
+            case Some(BuildLeft) => check(j.right)
+            case None => false
+          }
+        case _ => false
+      }
+      parentKeySet.nonEmpty && check(plan)
+    }
 
     def hasDeeperShuffle(plan: LogicalPlan): Boolean = plan match {
       case j: Join if isShuffleBoundary(j) => true
@@ -258,13 +299,40 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       }
     }
 
-    /** Unified profitability gate shared by both EquiJoinPushdown and SetDeduplication. */
+    /**
+     * Unified profitability gate shared by both EquiJoinPushdown and SetDeduplication across the
+     * four `(cboOn / cboOff) x (ratio < 1.0 / ratio == 1.0)` regimes:
+     *  - `cboOff` (or unanalyzed plan with no `rowCount`): never recurse; cap strictly at one
+     *    shuffle level (`isTopShuffleLevel && allowSpeculative`).
+     *  - `cboOn` + `ratio < 1.0`: require CBO to prove `upperOpt <= threshold && < uniqueBand`
+     *    (no speculative push on partial stats or Cartesian-fallback joins), with N-way recursion.
+     *  - `cboOn` + `ratio == 1.0`: unconditionally push at the first real shuffle/expanding
+     *    boundary (`isTopShuffleLevel && hasShuffleBoundaryAbove`); deeper recursion (or a
+     *    co-partitioned non-expanding child with no `Exchange` above it) requires CBO to prove
+     *    reduction `<= 0.5 && < uniqueBand`.
+     */
     def shouldPush(
         plan: LogicalPlan,
         groupingExps: ExpressionSet,
-        allowSpeculative: Boolean): Boolean = {
-      !isAlreadyReduced(plan, groupingExps) &&
-        meetsBenefitRatio(estimateGroupReductionRatio(groupingExps.toSeq, plan), allowSpeculative)
+        isTopShuffleLevel: Boolean,
+        allowSpeculative: Boolean,
+        hasShuffleBoundaryAbove: Boolean = true): Boolean = {
+      if (isAlreadyReduced(plan, groupingExps)) {
+        return false
+      }
+      val threshold = conf.partialAggregationOptimizationBenefitRatio
+      val uniqueBand = 1.0 - conf.ndvMaxError
+      val hasCboStats = conf.cboEnabled && plan.stats.rowCount.isDefined
+      if (!hasCboStats) {
+        isTopShuffleLevel && allowSpeculative
+      } else if (threshold == 1.0 && isTopShuffleLevel && hasShuffleBoundaryAbove) {
+        true
+      } else {
+        val cap = if (threshold == 1.0) RecursiveBenefitRatioCap else threshold
+        val (lowerOpt, upperOpt) = estimateGroupReductionRatio(groupingExps.toSeq, plan)
+        !lowerOpt.exists(l => l > cap || l >= uniqueBand) &&
+          upperOpt.exists(u => u <= cap && u < uniqueBand)
+      }
     }
 
     private def splittableSides(jt: JoinType): (Boolean, Boolean) = jt match {
@@ -290,31 +358,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           plan.stats.rowCount.exists(_ <= 1) ||
             plan.distinctKeys.exists(_.subsetOf(groupingExps))
       }
-
-    private def meetsBenefitRatio(
-        ratioBounds: (Option[Double], Option[Double]),
-        allowSpeculative: Boolean): Boolean = {
-      val (lowerOpt, upperOpt) = ratioBounds
-      val threshold = conf.partialAggregationOptimizationBenefitRatio
-      val uniqueBand = 1.0 - conf.ndvMaxError
-      if (threshold == 1.0) {
-        // Complete stats: 1.0 bypasses the CBO ratio and `uniqueBand` gates (keeping
-        // `isAlreadyReduced` / `distinctKeys` checks) and recurses normally through join trees.
-        // Missing or partial stats cap at one shuffle level (`allowSpeculative`).
-        upperOpt.isDefined || allowSpeculative
-      } else if (lowerOpt.exists(l => l > threshold || l >= uniqueBand)) {
-        // Exact columns alone already prove reduction exceeds `threshold` or sits within the
-        // HyperLogLog++ `ndvMaxError` band (even if another column is a transform or lacks stats).
-        false
-      } else if (upperOpt.exists(u => u <= threshold && u < uniqueBand)) {
-        // Complete upper bound proves reduction <= `threshold` and below `uniqueBand`.
-        true
-      } else {
-        // Missing/partial stats or transform upper bound straddling `threshold`/`uniqueBand`:
-        // cap at one shuffle level (`allowSpeculative`).
-        allowSpeculative
-      }
-    }
   }
 
   // ===============================================================================================
@@ -423,13 +466,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           plan: LogicalPlan,
           parentKeys: Seq[Expression],
           shuffleDepth: Int,
-          canStopHere: Boolean): Option[PushResult] = {
+          canStopHere: Boolean,
+          hasShuffleBoundaryAbove: Boolean): Option[PushResult] = {
         if (guard.isProtected(plan)) {
           None
         } else {
           pushIntoJoin(plan, parentKeys, shuffleDepth)
             .orElse(Option.when(canStopHere)(
-              tryPushNode(plan, parentKeys, isTopShuffleLevel = shuffleDepth == 1)).flatten)
+              tryPushNode(
+                plan,
+                parentKeys,
+                isTopShuffleLevel = shuffleDepth == 1,
+                hasShuffleBoundaryAbove = hasShuffleBoundaryAbove)).flatten)
         }
       }
 
@@ -456,13 +504,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         // first shuffle join (e.g. star-schema dimension broadcasts like TPC-DS Q24a without stats)
         // still allow 1-level speculative pushdown at that first shuffle boundary.
         val nextDepth = if (isBoundary) shuffleDepth + 1 else shuffleDepth
+        val isExpanding = policy.isExpandingJoin(j)
         val (lParentKeys, rParentKeys) =
           parentKeys.partition(_.references.subsetOf(j.left.outputSet))
         val resL = Option.when(allowLeft) {
-          pushSubtree(j.left, lParentKeys ++ lKeys, nextDepth, isBoundary)
+          val hasBoundaryL =
+            isBoundary && (isExpanding || !policy.isCoPartitionedShuffleChild(j.left, lKeys))
+          pushSubtree(j.left, lParentKeys ++ lKeys, nextDepth, isBoundary, hasBoundaryL)
         }.flatten
         val resR = Option.when(allowRight) {
-          pushSubtree(j.right, rParentKeys ++ rKeys, nextDepth, isBoundary)
+          val hasBoundaryR =
+            isBoundary && (isExpanding || !policy.isCoPartitionedShuffleChild(j.right, rKeys))
+          pushSubtree(j.right, rParentKeys ++ rKeys, nextDepth, isBoundary, hasBoundaryR)
         }.flatten
         val wrapperAttrs = innerProjOpt.map(_.map(_.asInstanceOf[Attribute]))
         rebuildJoin(j, wrapperAttrs, lKeys, rKeys, resL, resR)
@@ -509,10 +562,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       private def tryPushNode(
           plan: LogicalPlan,
           joinKeys: Seq[Expression],
-          isTopShuffleLevel: Boolean): Option[PushResult] = {
+          isTopShuffleLevel: Boolean,
+          hasShuffleBoundaryAbove: Boolean): Option[PushResult] = {
         val out = plan.outputSet
         val planGroup = refGroups.collect { case (g, refs) if refs.subsetOf(out) => g }
         val planAggs = refAggs.collect { case (ae, refs) if refs.subsetOf(out) => ae }
+        val hasOtherSideAggs = refAggs.exists { case (_, refs) => !refs.subsetOf(out) }
         val neededSet = AttributeSet(planGroup ++ planAggs)
         val neededAliases = topProjList.collect {
           case a: Alias if neededSet.contains(a.toAttribute) => a
@@ -527,10 +582,22 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           ae -> ae.aggregateFunction.asInstanceOf[SplittableAggregate].partialAggregateFunction
         }
         val bufAttrs = partialFns.flatMap { case (_, fn) => fn.aggBufferAttributes }
-        val allowSpeculative = isTopShuffleLevel &&
-          (planAggs.nonEmpty || isDistinctOnly || policy.allowsUnaggregatedSpeculativePush)
+        // Without CBO stats at `ratio < 1.0`, push a Multiset side only when it owns ALL
+        // column-referencing aggregates (`planAggs.nonEmpty && !hasOtherSideAggs`) so at most one
+        // side is pushed and no cross-side `partial_count(1)` (`mult`) widens the shuffle (e.g.
+        // TPC-DS Q64/Q49). Pure `DISTINCT` (`isDistinctOnly`) adds zero buffer columns, and
+        // `ratio == 1.0` pushes both sides one shuffle level.
+        val allowSpeculative =
+          (planAggs.nonEmpty && !hasOtherSideAggs) ||
+            isDistinctOnly ||
+            policy.allowsUnaggregatedSpeculativePush
         if (!Aggregate.supportsHashAggregate(bufAttrs, keyPlan.groupingAttrs) ||
-            !policy.shouldPush(plan, keyPlan.cboGroupingExps, allowSpeculative)) {
+            !policy.shouldPush(
+              plan,
+              keyPlan.cboGroupingExps,
+              isTopShuffleLevel,
+              allowSpeculative,
+              hasShuffleBoundaryAbove)) {
           return None
         }
         Some(buildPartialAggregate(plan, keyPlan, partialFns, neededAliases))
@@ -717,14 +784,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
     private def tryDeduplicateNode(
         plan: LogicalPlan,
-        allowSpeculative: Boolean,
+        isTopLevel: Boolean,
         policy: PushPolicy): Option[PartialAggregate] = {
       val output = plan.output.distinctBy(_.exprId)
       val safeToDeduplicate = output.nonEmpty && output.forall { a =>
         hasExactKeyRepresentation(a.dataType) && RowOrdering.isOrderable(a.dataType)
       }
       Option.when(safeToDeduplicate &&
-          policy.shouldPush(plan, ExpressionSet(output), allowSpeculative)) {
+          policy.shouldPush(
+            plan,
+            ExpressionSet(output),
+            isTopShuffleLevel = isTopLevel,
+            allowSpeculative = isTopLevel)) {
         PartialAggregate(output, Nil, Nil, plan)
       }
     }
