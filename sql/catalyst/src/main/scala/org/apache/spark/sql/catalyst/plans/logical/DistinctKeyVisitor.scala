@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.plans.logical
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, ExpressionSet, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Coalesce, Expression, ExpressionSet, IsNull, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.planning.ExtractAllEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemiOrAnti, RightOuter}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -30,10 +30,17 @@ object DistinctKeyVisitor extends LogicalPlanVisitor[Set[ExpressionSet]] {
   /**
    * The join keys that a side's distinct keys are compared with to decide whether the side is
    * unique on them. A key cast to a STRING of its own collation, as a comparison of a CHAR or
-   * VARCHAR column with a STRING adds, is unique where the column is.
+   * VARCHAR column with a STRING adds, is unique where the column is. Likewise, a
+   * `(Coalesce(e, lit), IsNull(e))` pair emitted by `ExtractEquiJoinKeys` for `EqualNullSafe`
+   * is a bijection with `e` and is unique wherever `e` is.
    */
-  def joinKeySet(keys: Seq[Expression]): ExpressionSet =
-    ExpressionSet(keys.map(CharVarcharUtils.stripCastToPlainString))
+  def joinKeySet(keys: Seq[Expression]): ExpressionSet = {
+    val rawSet = ExpressionSet(keys)
+    val unwrapped = keys.collect {
+      case Coalesce(Seq(e, _: Literal)) if rawSet.contains(IsNull(e)) => e
+    }
+    ExpressionSet((keys ++ unwrapped).map(CharVarcharUtils.stripCastToPlainString))
+  }
 
   private def projectDistinctKeys(
       keys: Set[ExpressionSet], projectList: Seq[NamedExpression]): Set[ExpressionSet] = {

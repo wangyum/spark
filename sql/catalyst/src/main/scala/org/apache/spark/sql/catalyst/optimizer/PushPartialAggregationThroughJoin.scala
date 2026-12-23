@@ -349,7 +349,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         case _: Aggregate | _: PartialAggregate | Project(_, _: PartialAggregate) => true
         case _ =>
           plan.stats.rowCount.exists(_ <= 1) ||
-            plan.distinctKeys.exists(_.subsetOf(groupingExps))
+            plan.distinctKeys.exists(_.subsetOf(
+              DistinctKeyVisitor.joinKeySet(groupingExps.toSeq)))
       }
   }
 

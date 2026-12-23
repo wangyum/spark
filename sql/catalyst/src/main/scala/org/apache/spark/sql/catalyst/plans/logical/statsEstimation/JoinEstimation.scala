@@ -21,10 +21,10 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, Expression, ExpressionSet}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.planning.ExtractAllEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
-import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Histogram, Join, Statistics}
+import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, DistinctKeyVisitor, Histogram, Join, Statistics}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 
@@ -66,9 +66,9 @@ case class JoinEstimation(join: Join) extends Logging {
         JoinEstimation.extractJoinKeysWithColStats(
           leftStats, rightStats, strippedLeftKeys, strippedRightKeys)
       val leftSideUniqueness =
-        left.distinctKeys.exists(_.subsetOf(ExpressionSet(strippedLeftKeys)))
+        left.distinctKeys.exists(_.subsetOf(DistinctKeyVisitor.joinKeySet(leftKeys)))
       val rightSideUniqueness =
-        right.distinctKeys.exists(_.subsetOf(ExpressionSet(strippedRightKeys)))
+        right.distinctKeys.exists(_.subsetOf(DistinctKeyVisitor.joinKeySet(rightKeys)))
       val (numInnerJoinedRows, keyStatsAfterJoin) =
         computeCardinalityAndStats(joinKeyPairs, leftSideUniqueness, rightSideUniqueness)
 
@@ -412,8 +412,8 @@ object JoinEstimation {
               val strippedL = leftKeys.map(CharVarcharUtils.stripCastToPlainString)
               val strippedR = rightKeys.map(CharVarcharUtils.stripCastToPlainString)
               extractJoinKeysWithColStats(leftStats, rightStats, strippedL, strippedR).isEmpty &&
-                !left.distinctKeys.exists(_.subsetOf(ExpressionSet(strippedL))) &&
-                !right.distinctKeys.exists(_.subsetOf(ExpressionSet(strippedR)))
+                !left.distinctKeys.exists(_.subsetOf(DistinctKeyVisitor.joinKeySet(leftKeys))) &&
+                !right.distinctKeys.exists(_.subsetOf(DistinctKeyVisitor.joinKeySet(rightKeys)))
             case _ => false
           }
         case _ => false

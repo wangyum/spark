@@ -2849,4 +2849,47 @@ class PushPartialAggregationThroughJoinSuite
           Optimize.execute(qNested))
     }
   }
+
+  test("isAlreadyReduced recognizes EqualNullSafe (Coalesce, IsNull) bijection on distinctKeys") {
+    // Reproduces TPC-DS Q38/Q87 (`SELECT COUNT(*) FROM (d1 INTERSECT/EXCEPT d2) INTERSECT/EXCEPT
+    // d3`): `ExtractEquiJoinKeys` rewrites `<=>` into `(Coalesce(col, default), IsNull(col))`
+    // pairs, which are a bijection with `col` and must match `plan.distinctKeys`.
+    val (l1, l2, d1) = (
+      AttributeReference("l1", StringType, nullable = true)(),
+      AttributeReference("l2", StringType, nullable = true)(),
+      AttributeReference("d1", IntegerType, nullable = true)())
+    val (r1, r2, d2) = (
+      AttributeReference("r1", StringType, nullable = true)(),
+      AttributeReference("r2", StringType, nullable = true)(),
+      AttributeReference("d2", IntegerType, nullable = true)())
+    val (t1, t2, d3) = (
+      AttributeReference("t1", StringType, nullable = true)(),
+      AttributeReference("t2", StringType, nullable = true)(),
+      AttributeReference("d3", IntegerType, nullable = true)())
+
+    val leftAgg = statsPlan(10000, 24,
+      l1 -> Some(colStat(50)), l2 -> Some(colStat(50)), d1 -> Some(colStat(10)))
+      .groupBy(l1, l2, d1)(l1, l2, d1)
+    val midAgg = statsPlan(10000, 24,
+      r1 -> Some(colStat(50)), r2 -> Some(colStat(50)), d2 -> Some(colStat(10)))
+      .groupBy(r1, r2, d2)(r1, r2, d2)
+    val rightAgg = statsPlan(10000, 24,
+      t1 -> Some(colStat(50)), t2 -> Some(colStat(50)), d3 -> Some(colStat(10)))
+      .groupBy(t1, t2, d3)(t1, t2, d3)
+
+    Seq(LeftSemi, LeftAnti).foreach { jt =>
+      val qNullSafe = leftAgg
+        .join(midAgg, jt, Some((l1 <=> r1) && (l2 <=> r2) && (d1 <=> d2)))
+        .join(rightAgg, jt, Some((l1 <=> t1) && (l2 <=> t2) && (d1 <=> d3)))
+        .groupBy()(count(Literal(1)).as("cnt")).analyze
+
+      Seq(0.5, 1.0).foreach { r =>
+        withPushConf(ratio = r) {
+          assert(partialAggs(Optimize.execute(qNullSafe)).isEmpty,
+            s"already-distinct $jt with EqualNullSafe must not push PA at ratio=$r:\n" +
+              Optimize.execute(qNullSafe))
+        }
+      }
+    }
+  }
 }

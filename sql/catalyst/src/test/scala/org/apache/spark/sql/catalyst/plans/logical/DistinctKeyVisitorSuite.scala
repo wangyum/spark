@@ -266,4 +266,15 @@ class DistinctKeyVisitorSuite extends PlanTest {
     checkDistinctAttributes(WithCTE(Distinct(t1), mutable.ArrayBuffer.empty[CTERelationDef].toSeq),
       Set(ExpressionSet(Seq(a, b, c))))
   }
+
+  test("Join with EqualNullSafe keys preserves distinct attributes") {
+    val g1 = t1.groupBy($"a")($"a")
+    val g2 = t2.groupBy($"x")($"x")
+    checkDistinctAttributes(
+      g1.join(g2, Inner, Some($"a" <=> $"x")),
+      Set(ExpressionSet(Seq(a)), ExpressionSet(Seq(x))))
+    checkDistinctAttributes(
+      g1.join(g2, LeftOuter, Some($"a" <=> $"x")),
+      Set(ExpressionSet(Seq(a))))
+  }
 }
