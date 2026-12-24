@@ -32,8 +32,9 @@ import org.apache.spark.sql.types.{DataType, LongType}
  * `updateExpressions` by delegating polymorphically to [[SplittableAggregate.scaleBuffer]] and
  * [[SplittableAggregate.liftSingleRow]], keeping `MergeBuffer` function-agnostic and keeping
  * logical plans / `EXPLAIN` output free of synthetic buffer projections or internal scaling calls.
- * Construct via [[MergeBuffer.of]] so `aggFunc`'s original children are stripped to typed null
- * placeholders and `MergeBuffer.references` contains only `bufferInputs ++ mults`.
+ * Construct via [[MergeBuffer.of]] so `aggFunc`'s original children are stripped to attribute-free
+ * placeholders (`Count(Literal(1))` for `Count` with `fromSingleRow = false`, typed nulls
+ * otherwise) and `MergeBuffer.references` contains only `bufferInputs ++ mults`.
  */
 case class MergeBuffer(
     aggFunc: DeclarativeAggregate,
