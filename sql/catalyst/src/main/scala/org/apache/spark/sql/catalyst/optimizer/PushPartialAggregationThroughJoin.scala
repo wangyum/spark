@@ -71,7 +71,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           if !j.isStreaming &&
             cond.forall(_.deterministic) &&
             !canPlanAsBroadcastHashJoin(j, conf) =>
-        SetDeduplication.deduplicate(right, isTopLevel = true, guard, policy)
+        SetDeduplication.deduplicate(
+          right, shuffleDepth = 1, canStopHere = true, guard, policy)
           .map(r => j.copy(right = r)).getOrElse(j)
 
       case agg @ Aggregate(_, _, JoinWithOptionalProject(projOpt, j), _)
@@ -386,25 +387,55 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       val distinctAggs = agg.aggregateExpressions
         .flatMap(_.collect { case ae: AggregateExpression => ae })
         .distinctBy(_.canonicalized)
-      // Non-Inner distinct-only joins (e.g. LeftOuter/FullOuter/Cross with no aggregates) defer to
-      // `SetDeduplication` so both sides can be deduplicated.
+      // Distinct-only join trees containing outer/cross joins defer to `SetDeduplication` so both
+      // sides of outer/cross joins can be deduplicated without pulling post-join aliases (such as
+      // `COALESCE` over a null-supplying side) below an outer join.
+      def hasOuterOrCross(p: LogicalPlan): Boolean = p match {
+        case j: Join =>
+          j.joinType match {
+            case LeftOuter | RightOuter | FullOuter | Cross => true
+            case _ => hasOuterOrCross(j.left) || hasOuterOrCross(j.right)
+          }
+        case Project(_, child) => hasOuterOrCross(child)
+        case _ => false
+      }
       if (distinctAggs.exists(SplittableAggregate.unapply(_).isEmpty) ||
-          (distinctAggs.isEmpty && topJoin.joinType != Inner)) {
+          (distinctAggs.isEmpty && hasOuterOrCross(topJoin))) {
         return None
       }
       new Session(agg, topJoin, topProjOpt, distinctAggs, guard, policy).run()
     }
 
+    private case class EquiKeyPair(
+        left: Expression,
+        right: Expression,
+        isNullSafe: Boolean) {
+      def toCondition(newLeft: Expression, newRight: Expression): Expression =
+        if (isNullSafe) EqualNullSafe(newLeft, newRight) else EqualTo(newLeft, newRight)
+    }
+
     private def extractEquiJoinKeys(
-        join: Join): Option[(Seq[Expression], Seq[Expression])] = join match {
+        join: Join): Option[(Seq[EquiKeyPair], Seq[Expression], Seq[Expression])] = join match {
       case ExtractEquiJoinKeys(
           Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
-          leftKeys, rightKeys, None, _, _, _, _)
+          physLeftKeys, physRightKeys, None, Some(keyCond), left, right, _)
           if !join.isStreaming &&
             join.condition.forall(_.deterministic) &&
-            !join.condition.exists(_.containsPattern(PLAN_EXPRESSION)) &&
-            ExtractEquiJoinKeys.nullSafeKeysWithNullDefault(leftKeys).isEmpty =>
-        Some((leftKeys, rightKeys))
+            !join.condition.exists(_.containsPattern(PLAN_EXPRESSION)) =>
+        val preds = splitConjunctivePredicates(keyCond)
+        val pairs = preds.flatMap {
+          case e @ Equality(l, r) if l.references.nonEmpty && r.references.nonEmpty =>
+            val isNullSafe = e.isInstanceOf[EqualNullSafe]
+            if (canEvaluate(l, left) && canEvaluate(r, right)) {
+              Some(EquiKeyPair(l, r, isNullSafe))
+            } else if (canEvaluate(l, right) && canEvaluate(r, left)) {
+              Some(EquiKeyPair(r, l, isNullSafe))
+            } else {
+              None
+            }
+          case _ => None
+        }
+        Option.when(pairs.length == preds.length)((pairs, physLeftKeys, physRightKeys))
       case _ => None
     }
 
@@ -461,13 +492,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           parentKeys: Seq[Expression],
           shuffleDepth: Int,
           canStopHere: Boolean,
-          isTopShuffleLevel: Boolean): Option[PushResult] = {
+          isTopShuffleLevel: Boolean,
+          isPreferredNoRefAggSide: Boolean): Option[PushResult] = {
         if (guard.isProtected(plan)) {
           None
         } else {
           pushIntoJoin(plan, parentKeys, shuffleDepth)
             .orElse(Option.when(canStopHere)(
-              tryPushNode(plan, parentKeys, isTopShuffleLevel)).flatten)
+              tryPushNode(plan, parentKeys, isTopShuffleLevel, isPreferredNoRefAggSide)).flatten)
         }
       }
 
@@ -481,7 +513,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             (projOpt, join)
           case _ => return None
         }
-        val (lKeys, rKeys) = extractEquiJoinKeys(j).getOrElse(return None)
+        val (keyPairs, physLeftKeys, physRightKeys) = extractEquiJoinKeys(j).getOrElse(return None)
         if (!canSplitAt(j, parentKeys)) {
           return None
         }
@@ -493,6 +525,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         val isExpanding = policy.isExpandingJoin(j)
         val (lParentKeys, rParentKeys) =
           parentKeys.partition(_.references.subsetOf(j.left.outputSet))
+        val lKeys = keyPairs.map(_.left)
+        val rKeys = keyPairs.map(_.right)
+        val leftSize = j.left.stats.sizeInBytes
+        val rightSize = j.right.stats.sizeInBytes
         // Count only actual `Exchange` or >2x expansion boundaries so pipelined broadcast joins
         // and co-partitioned shuffle edges are traversed without consuming the depth-1 budget.
         // A co-partitioned shuffle child may still stop here if descending fails and CBO proves
@@ -501,41 +537,47 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         def descendSide(
             side: LogicalPlan,
             sideParentKeys: Seq[Expression],
-            sideKeys: Seq[Expression]): Option[PushResult] = {
+            sideKeys: Seq[Expression],
+            sidePhysKeys: Seq[Expression],
+            isPreferredNoRefAggSide: Boolean): Option[PushResult] = {
           val isCoPart =
-            isBoundary && !isExpanding && policy.isCoPartitionedShuffleChild(side, sideKeys)
+            isBoundary && !isExpanding && policy.isCoPartitionedShuffleChild(side, sidePhysKeys)
           val nextDepth = if (isBoundary && !isCoPart) shuffleDepth + 1 else shuffleDepth
           pushSubtree(
             side,
             sideParentKeys ++ sideKeys,
             nextDepth,
             canStopHere = isBoundary,
-            isTopShuffleLevel = nextDepth == 1 && !isCoPart)
+            isTopShuffleLevel = nextDepth == 1 && !isCoPart,
+            isPreferredNoRefAggSide = isPreferredNoRefAggSide)
         }
-        val resL = Option.when(allowLeft)(descendSide(j.left, lParentKeys, lKeys)).flatten
-        val resR = Option.when(allowRight)(descendSide(j.right, rParentKeys, rKeys)).flatten
+        val resL = Option.when(allowLeft)(
+          descendSide(j.left, lParentKeys, lKeys, physLeftKeys, leftSize >= rightSize)).flatten
+        val resR = Option.when(allowRight)(
+          descendSide(j.right, rParentKeys, rKeys, physRightKeys, rightSize > leftSize)).flatten
         val wrapperAttrs = innerProjOpt.map(_.map(_.asInstanceOf[Attribute]))
-        rebuildJoin(j, wrapperAttrs, lKeys, rKeys, resL, resR)
+        rebuildJoin(j, wrapperAttrs, keyPairs, resL, resR)
       }
 
       private def rebuildJoin(
           j: Join,
           wrapperAttrs: Option[Seq[Attribute]],
-          lKeys: Seq[Expression],
-          rKeys: Seq[Expression],
+          keyPairs: Seq[EquiKeyPair],
           resL: Option[PushResult],
           resR: Option[PushResult]): Option[PushResult] = {
         guard.safeRebuildJoin(j, resL, resR) { (optL, optR) =>
           val rL = optL.getOrElse(PushResult(j.left))
           val rR = optR.getOrElse(PushResult(j.right))
-          val newLKeys = lKeys.map(k => rL.keyRewrites.getOrElse(k.canonicalized, k))
-          val newRKeys = rKeys.map(k => rR.keyRewrites.getOrElse(k.canonicalized, k))
-          val newCond = if (newLKeys == lKeys && newRKeys == rKeys) {
+          val rewritten = keyPairs.map { pair =>
+            val newL = rL.keyRewrites.getOrElse(pair.left.canonicalized, pair.left)
+            val newR = rR.keyRewrites.getOrElse(pair.right.canonicalized, pair.right)
+            (pair, newL, newR)
+          }
+          val changed = rewritten.exists { case (p, l, r) => (l ne p.left) || (r ne p.right) }
+          val newCond = if (!changed) {
             j.condition
           } else {
-            newLKeys.zip(newRKeys)
-              .map { case (l, r) => EqualTo(l, r): Expression }
-              .reduceLeftOption(And)
+            rewritten.map { case (p, l, r) => p.toCondition(l, r) }.reduceLeftOption(And)
           }
           val newJoin = j.copy(left = rL.plan, right = rR.plan, condition = newCond)
           val outPlan = wrapperAttrs match {
@@ -559,7 +601,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       private def tryPushNode(
           plan: LogicalPlan,
           joinKeys: Seq[Expression],
-          isTopShuffleLevel: Boolean): Option[PushResult] = {
+          isTopShuffleLevel: Boolean,
+          isPreferredNoRefAggSide: Boolean): Option[PushResult] = {
         val out = plan.outputSet
         val planGroup = refGroups.collect { case (g, refs) if refs.subsetOf(out) => g }
         val planAggs = refAggs.collect { case (ae, refs) if refs.subsetOf(out) => ae }
@@ -579,11 +622,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         }
         val bufAttrs = partialFns.flatMap { case (_, fn) => fn.aggBufferAttributes }
         // Without CBO stats at `ratio < 1.0`, push a Multiset side only when it owns all
-        // column-referencing aggregates so at most one side is pushed and no cross-side
-        // `partial_count(1)` multiplicity column widens the shuffle. Pure `DISTINCT` adds zero
-        // buffer columns, and `ratio == 1.0` pushes both sides.
+        // column-referencing aggregates (or is the larger side when all aggregates are column-free,
+        // e.g. `COUNT(*)`) so at most one side is pushed and no cross-side `partial_count(1)`
+        // multiplicity column widens the shuffle. Pure `DISTINCT` adds zero buffer columns, and
+        // `ratio == 1.0` pushes both sides.
         val allowNoStatsPush =
           (planAggs.nonEmpty && !hasOtherSideAggs) ||
+            (refAggs.isEmpty && isPreferredNoRefAggSide) ||
             isDistinctOnly ||
             policy.allowsUnaggregatedNoStatsPush
         if (!Aggregate.supportsHashAggregate(bufAttrs, keyPlan.groupingAttrs) ||
@@ -714,9 +759,24 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   private object SetDeduplication {
 
-    private def isSetJoinType(jt: JoinType): Boolean = jt match {
-      case Inner | LeftOuter | RightOuter | FullOuter | Cross => true
-      case _ => false
+    private def allowedSides(
+        join: Join,
+        isBoundary: Boolean,
+        policy: PushPolicy): (Boolean, Boolean) = {
+      val (sideLeft, sideRight) = join.joinType match {
+        case Inner | LeftOuter | RightOuter | FullOuter | Cross => (true, true)
+        case LeftSemi | LeftAnti => (true, false)
+        case _ => (false, false)
+      }
+      if (isBoundary) {
+        (sideLeft, sideRight)
+      } else {
+        getBroadcastHashJoinBuildSide(join, conf) match {
+          case Some(BuildLeft) => (false, sideRight && policy.hasDeeperShuffle(join.right))
+          case Some(BuildRight) => (sideLeft && policy.hasDeeperShuffle(join.left), false)
+          case None => (false, false)
+        }
+      }
     }
 
     def deduplicateDistinctJoin(
@@ -729,8 +789,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         case ae: AggregateExpression => !ae.isDistinct
         case _ => false
       })
-      if (policy.isShuffleBoundary(j) && isSetJoinType(j.joinType) && allDistinct) {
-        deduplicateJoinChildren(j, isTopLevel = true, guard, policy).map { newJoin =>
+      if (allDistinct) {
+        deduplicateJoinChildren(j, shuffleDepth = 0, guard, policy).map { newJoin =>
           agg.copy(child = projOpt.map(Project(_, newJoin)).getOrElse(newJoin))
         }
       } else {
@@ -740,7 +800,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
     def deduplicate(
         plan: LogicalPlan,
-        isTopLevel: Boolean,
+        shuffleDepth: Int,
+        canStopHere: Boolean,
         guard: SafetyGuard,
         policy: PushPolicy): Option[LogicalPlan] = {
       if (plan.isStreaming || guard.isProtected(plan) || hasDirectPartialAggregate(plan)) {
@@ -749,24 +810,32 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       val descended = plan match {
         case JoinWithOptionalProject(projOpt, j)
             if projOpt.forall(_.forall(_.deterministic)) &&
-              j.condition.forall(_.deterministic) &&
-              policy.isShuffleBoundary(j) &&
-              isSetJoinType(j.joinType) =>
-          deduplicateJoinChildren(j, isTopLevel = false, guard, policy).map { newJoin =>
+              j.condition.forall(_.deterministic) =>
+          deduplicateJoinChildren(j, shuffleDepth, guard, policy).map { newJoin =>
             projOpt.map(Project(_, newJoin)).getOrElse(newJoin)
           }
         case _ => None
       }
-      descended.orElse(tryDeduplicateNode(plan, isTopLevel, policy))
+      descended.orElse(
+        Option.when(canStopHere)(
+          tryDeduplicateNode(plan, isTopLevel = shuffleDepth == 1, policy)).flatten)
     }
 
     private def deduplicateJoinChildren(
         join: Join,
-        isTopLevel: Boolean,
+        shuffleDepth: Int,
         guard: SafetyGuard,
         policy: PushPolicy): Option[Join] = {
-      val newLeft = deduplicate(join.left, isTopLevel, guard, policy)
-      val newRight = deduplicate(join.right, isTopLevel, guard, policy)
+      val isBoundary = policy.isShuffleBoundary(join)
+      val (allowLeft, allowRight) = allowedSides(join, isBoundary, policy)
+      if (!allowLeft && !allowRight) {
+        return None
+      }
+      val nextDepth = if (isBoundary) shuffleDepth + 1 else shuffleDepth
+      val newLeft = Option.when(allowLeft)(
+        deduplicate(join.left, nextDepth, canStopHere = isBoundary, guard, policy)).flatten
+      val newRight = Option.when(allowRight)(
+        deduplicate(join.right, nextDepth, canStopHere = isBoundary, guard, policy)).flatten
       guard.safeRebuildJoin(join, newLeft, newRight) { (l, r) =>
         val newJoin = join.copy(left = l.getOrElse(join.left), right = r.getOrElse(join.right))
         (newJoin, newJoin)

@@ -19,7 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.SparkArithmeticException
 import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain,
-  DynamicPruningExpression, KnownFloatingPointNormalized, RaiseError}
+  DynamicPruningExpression, EqualNullSafe, KnownFloatingPointNormalized, RaiseError}
 import org.apache.spark.sql.catalyst.expressions.aggregate.MergeBuffer
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, PartialAggregate}
 import org.apache.spark.sql.execution.{FileSourceScanExec, FormattedMode, InSubqueryExec,
@@ -1775,19 +1775,18 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         countStarQ, distinctQ, nestedJoinQ, topBhjOverSmjQ, topSmjOverBhjQ, semiNestedQ, dualAggQ)
       val baselines = allQueries.map(runBaseline(_))
 
-      // 1. `ratio = 0.5`: pushes 1 top-level shuffle on the sole aggregate-owning side (never
-      //    unaggregated dims, dual-sided agg joins needing cross-side `mult`, COUNT(*)-only, or
-      //    into nested joins) and 1 level on Set deduplication.
+      // 1. `ratio = 0.5`: pushes 1 top-level shuffle on the sole aggregate-owning side (or the
+      //    larger side for COUNT(*)-only, never unaggregated dims, dual-sided agg joins needing
+      //    cross-side `mult`, or into nested joins) and 1 level on Set deduplication.
       withPushConf(ratio = 0.5) {
-        factAggQueries.zip(baselines).foreach { case (q, base) =>
+        (factAggQueries :+ countStarQ).zip(baselines).foreach { case (q, base) =>
           val df = sql(q)
           val j = df.queryExecution.optimizedPlan.collectFirst { case join: Join => join }.get
           assert(j.left.isInstanceOf[PartialAggregate] && !j.right.isInstanceOf[PartialAggregate],
-            s"expected aggregate-owning left side only at ratio 0.5 for $q:\n" +
+            s"expected single-sided left push at ratio 0.5 for $q:\n" +
               df.queryExecution.optimizedPlan)
           checkAnswer(df, base)
         }
-        assert(countPartialAggregates(sql(countStarQ).queryExecution.optimizedPlan) === 0)
         assert(countPartialAggregates(sql(dualAggQ).queryExecution.optimizedPlan) === 0)
 
         val dfDist = sql(distinctQ)
@@ -1881,6 +1880,90 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           semi10.right.isInstanceOf[PartialAggregate] &&
           countPartialAggregates(semi10.right.asInstanceOf[PartialAggregate].child) === 0)
         checkAnswer(dfSemi10, baselines(7))
+      }
+    }
+  }
+
+  test("EqualNullSafe (<=>) preserves null-safe semantics for StructType, NullType, and exprs") {
+    withTempView("eq_l", "eq_r") {
+      sql(
+        """
+          |SELECT * FROM VALUES
+          |  (1, named_struct('a', 1, 'b', CAST(NULL AS INT)), CAST(NULL AS VOID), 'ab', 10L),
+          |  (1, named_struct('a', 1, 'b', CAST(NULL AS INT)), CAST(NULL AS VOID), 'AB', 20L),
+          |  (2, CAST(NULL AS STRUCT<a: INT, b: INT>),
+          |   CAST(NULL AS VOID), CAST(NULL AS STRING), 30L),
+          |  (2, CAST(NULL AS STRUCT<a: INT, b: INT>),
+          |   CAST(NULL AS VOID), CAST(NULL AS STRING), 40L),
+          |  (3, named_struct('a', 1, 'b', 2), CAST(NULL AS VOID), 'cd', 50L)
+          |AS t(g, s, n, txt, v)
+        """.stripMargin).repartition(2).createOrReplaceTempView("eq_l")
+      sql(
+        """
+          |SELECT * FROM VALUES
+          |  (named_struct('a', 1, 'b', CAST(NULL AS INT)), CAST(NULL AS VOID), 'Ab'),
+          |  (named_struct('a', 1, 'b', CAST(NULL AS INT)), CAST(NULL AS VOID), 'aB'),
+          |  (CAST(NULL AS STRUCT<a: INT, b: INT>), CAST(NULL AS VOID), CAST(NULL AS STRING)),
+          |  (named_struct('a', 1, 'b', 99), CAST(NULL AS VOID), 'CD')
+          |AS t(s, n, txt)
+        """.stripMargin).repartition(2).createOrReplaceTempView("eq_r")
+
+      val queries = Seq(
+        "SELECT l.g, SUM(l.v), COUNT(*) FROM eq_l l JOIN eq_r r ON l.s <=> r.s GROUP BY l.g",
+        "SELECT l.g, SUM(l.v) FROM eq_l l JOIN eq_r r ON l.n <=> r.n GROUP BY l.g",
+        "SELECT l.g, SUM(l.v) FROM eq_l l JOIN eq_r r ON UPPER(l.txt) <=> UPPER(r.txt) GROUP BY l.g"
+      )
+      val baselines = queries.map(runBaseline(_))
+      withPushConf(ratio = 1.0) {
+        queries.zip(baselines).foreach { case (q, base) =>
+          val df = sql(q)
+          val j = df.queryExecution.optimizedPlan.collectFirst { case join: Join => join }.get
+          assert(j.condition.exists(_.isInstanceOf[EqualNullSafe]),
+            s"EqualNullSafe must not be downgraded to EqualTo for $q:\n" +
+              df.queryExecution.optimizedPlan)
+          assert(j.left.isInstanceOf[PartialAggregate] && j.right.isInstanceOf[PartialAggregate])
+          checkAnswer(df, base)
+        }
+      }
+    }
+  }
+
+  test("SetDeduplication traverses top-level BHJ for COUNT(DISTINCT) and LeftOuter DISTINCT") {
+    withTempView("sd_f1", "sd_f2", "sd_dim") {
+      Seq((1, 10, 100), (1, 10, 100), (1, 10, 200), (2, 20, 300), (2, 20, 300), (3, 20, 400))
+        .toDF("k", "dk", "v").repartition(2).createOrReplaceTempView("sd_f1")
+      Seq((1, 1000), (1, 1000), (2, 2000))
+        .toDF("k", "w").repartition(2).createOrReplaceTempView("sd_f2")
+      Seq((10, "g1"), (20, "g2"))
+        .toDF("dk", "g").createOrReplaceTempView("sd_dim")
+
+      val qCountDistinct =
+        """
+          |SELECT /*+ BROADCAST(d) */ d.g, COUNT(DISTINCT f1.v)
+          |FROM (sd_f1 f1 JOIN sd_f2 f2 ON f1.k = f2.k)
+          |JOIN sd_dim d ON f1.dk = d.dk
+          |GROUP BY d.g
+        """.stripMargin
+      val qLeftOuterDistinct =
+        """
+          |SELECT /*+ BROADCAST(d) */ DISTINCT d.g, f1.v, COALESCE(f2.w, -1)
+          |FROM (sd_f1 f1 LEFT OUTER JOIN sd_f2 f2 ON f1.k = f2.k)
+          |JOIN sd_dim d ON f1.dk = d.dk
+        """.stripMargin
+      val baseCD = runBaseline(qCountDistinct)
+      val baseLO = runBaseline(qLeftOuterDistinct)
+
+      withPushConf(ratio = 0.5) {
+        Seq((qCountDistinct, baseCD), (qLeftOuterDistinct, baseLO)).foreach { case (q, base) =>
+          val df = sql(q)
+          val topBhj = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+          val innerSmj = topBhj.left.collectFirst { case j: Join => j }.get
+          assert(!topBhj.left.isInstanceOf[PartialAggregate] &&
+            !topBhj.right.isInstanceOf[PartialAggregate])
+          assert(innerSmj.left.isInstanceOf[PartialAggregate] &&
+            innerSmj.right.isInstanceOf[PartialAggregate])
+          checkAnswer(df, base)
+        }
       }
     }
   }

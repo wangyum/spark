@@ -548,8 +548,12 @@ object EstimationUtils {
           hasCartesianFallbackRowCount(j.left) ||
           hasCartesianFallbackRowCount(j.right)
       case u: Union => u.children.exists(hasCartesianFallbackRowCount)
-      case _: Project | _: Filter | _: PartialAggregate | _: SubqueryAlias =>
-        hasCartesianFallbackRowCount(p.children.head)
+      case i: Intersect =>
+        val chosen = if (i.left.stats.sizeInBytes < i.right.stats.sizeInBytes) i.left else i.right
+        hasCartesianFallbackRowCount(chosen)
+      case _: Aggregate | _: Distinct | _: GlobalLimit | _: LocalLimit | _: Tail | _: Sample =>
+        false
+      case u: UnaryNode => hasCartesianFallbackRowCount(u.child)
       case _ => false
     }
 

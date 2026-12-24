@@ -1239,7 +1239,9 @@ class PushPartialAggregationThroughJoinSuite
         s"safe UPPER join key must still push: $optUpper")
     }
 
-    // 2. NullType EqualNullSafe (<=>) must not be rewritten to EqualTo.
+    // 2. EqualNullSafe (<=>) keeps EqualNullSafe intact (never downgrades to EqualTo), including
+    //    NullType keys, plain attribute keys (1 grouping col, not Coalesce+IsNull), and complex
+    //    expressions (1 pulled-out col).
     withPushConf(ratio = 1.0) {
       val nk1 = AttributeReference("nk1", NullType)()
       val nk2 = AttributeReference("nk2", NullType)()
@@ -1248,7 +1250,22 @@ class PushPartialAggregationThroughJoinSuite
       val qNullSafe = Aggregate(
         Nil, Seq(Alias(sum(vAttr), "sv")()),
         Join(lNull, rNull, Inner, Some(EqualNullSafe(nk1, nk2)), JoinHint.NONE))
-      assert(partialAggs(PushPartialAggregationThroughJoin(qNullSafe)).isEmpty)
+      val optNull = PushPartialAggregationThroughJoin(qNullSafe)
+      val jNull = optNull.collectFirst { case j: Join => j }.get
+      assert(jNull.condition === Some(EqualNullSafe(nk1, nk2)))
+      assert(jNull.left.asInstanceOf[PartialAggregate].groupingExpressions === Seq(nk1))
+      assert(jNull.right.asInstanceOf[PartialAggregate].groupingExpressions === Seq(nk2))
+
+      val qUpperNullSafe = Aggregate(
+        Nil, Seq(Alias(sum(vAttr), "sv")()),
+        Join(leftRel, rightRel, Inner, Some(EqualNullSafe(Upper(sAttr), dsAttr)), JoinHint.NONE))
+      val optUpperNullSafe = PushPartialAggregationThroughJoin(qUpperNullSafe)
+      val jUpper = optUpperNullSafe.collectFirst { case j: Join => j }.get
+      val lPa = jUpper.left.asInstanceOf[PartialAggregate]
+      val rPa = jUpper.right.asInstanceOf[PartialAggregate]
+      assert(lPa.groupingExpressions.size === 1)
+      assert(rPa.groupingExpressions === Seq(dsAttr))
+      assert(jUpper.condition === Some(EqualNullSafe(lPa.groupingExpressions.head, dsAttr)))
     }
   }
 
@@ -2198,18 +2215,17 @@ class PushPartialAggregationThroughJoinSuite
       .join(noStat3, LeftOuter, Some($"b" === $"p"))
       .groupBy($"b", $"q")($"b", $"q").analyze
 
-    // 1. `ratio < 1.0` (0.5): pushes 1 top-level shuffle ONLY on aggregate-owning Multiset sides
-    //    and Set deduplication; skips non-aggregate multiplicity sides, COUNT(*)-only, and nested
-    //    join recursion.
+    // 1. `ratio < 1.0` (0.5): pushes 1 top-level shuffle ONLY on sole aggregate-owning Multiset
+    //    sides, the larger side for column-free aggregates like COUNT(*), and Set deduplication;
+    //    skips non-aggregate multiplicity sides and nested join recursion.
     withPushConf(ratio = 0.5) {
-      Seq(qSameKey, qExtraKey, qGlobal).foreach { q =>
+      Seq(qSameKey, qExtraKey, qGlobal, qCountStar).foreach { q =>
         val opt = Optimize.execute(q)
         val j = opt.collectFirst { case join: Join => join }.get
         assert(j.left.isInstanceOf[PartialAggregate] && !j.right.isInstanceOf[PartialAggregate],
-          s"expected aggregate-owning left side only at ratio 0.5:\n$opt")
+          s"expected single-sided left push at ratio 0.5:\n$opt")
         assertValidOptimized(q, opt)
       }
-      assert(partialAggs(Optimize.execute(qCountStar)).isEmpty)
 
       // `qNestedDiffKey` has a real `Exchange [b]` above the inner join (`a = x`), so missing-stats
       // 1-level pushdown stops directly below that Exchange without recursing.
@@ -2890,6 +2906,96 @@ class PushPartialAggregationThroughJoinSuite
               Optimize.execute(qNullSafe))
         }
       }
+    }
+  }
+
+  test("SetDeduplication traverses non-expanding BHJ to deduplicate deeper SMJ children") {
+    val (f1k, f1d, f1v) = (attr("f1k"), attr("f1d"), attr("f1v"))
+    val (f2k, f2v) = (attr("f2k"), attr("f2v"))
+    val (dk, dg) = (attr("dk"), attr("dg"))
+    val fact1 = statsPlan(rowCount, 16,
+      f1k -> Some(colStat(50)), f1d -> Some(colStat(20)), f1v -> Some(colStat(20)))
+    val fact2 = statsPlan(rowCount, 16, f2k -> Some(colStat(50)), f2v -> Some(colStat(20)))
+    val dim = statsPlan(100, 16, dk -> Some(colStat(100)), dg -> Some(colStat(10)))
+
+    // 1. COUNT(DISTINCT) over (fact1 SMJ fact2) BHJ dim: top join is non-expanding BHJ.
+    val qCountDistinct = fact1.join(fact2, Inner, Some(f1k === f2k))
+      .join(dim, Inner, Some(f1d === dk))
+      .groupBy(dg)(countDistinct(f1v).as("cd")).analyze
+    // 2. DISTINCT over (fact1 LeftOuter fact2) BHJ dim: LeftOuter defers to SetDeduplication.
+    val qLeftOuterDistinct = fact1.join(fact2, LeftOuter, Some(f1k === f2k))
+      .join(dim, Inner, Some(f1d === dk))
+      .groupBy(dg, f1v, f2v)(dg, f1v, f2v).analyze
+
+    Seq(true, false).foreach { cbo =>
+      val extra = Seq(
+        SQLConf.CBO_ENABLED.key -> cbo.toString,
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10000")
+      withPushConf(ratio = 0.5, extra = extra) {
+        Seq(qCountDistinct, qLeftOuterDistinct).foreach { q =>
+          val opt = Optimize.execute(q)
+          val topBhj = opt.collectFirst { case j: Join => j }.get
+          val innerSmj = topBhj.left.collectFirst { case j: Join => j }.get
+          assert(!topBhj.left.isInstanceOf[PartialAggregate] &&
+            !topBhj.right.isInstanceOf[PartialAggregate],
+            s"must not push directly onto top BHJ (cbo=$cbo):\n$opt")
+          assert(innerSmj.left.isInstanceOf[PartialAggregate] &&
+            innerSmj.right.isInstanceOf[PartialAggregate],
+            s"must traverse BHJ to deduplicate deeper SMJ children (cbo=$cbo):\n$opt")
+          assertValidOptimized(q, opt)
+        }
+      }
+    }
+  }
+
+  test("cboOff 0.5 COUNT(*)-only pushes only the larger side and skips small LeftSemi left side") {
+    val (sk, sg) = (attr("sk"), attr("sg"))
+    val (bk, bg) = (attr("bk"), attr("bg"))
+    val small = statsPlan(10000, 16, sk -> Some(colStat(100)), sg -> Some(colStat(10)))
+    val big = statsPlan(100000, 16, bk -> Some(colStat(100)), bg -> Some(colStat(10)))
+
+    val qInnerCountStar = small.join(big, Inner, Some(sk === bk))
+      .groupBy(sg)(count(Literal(1)).as("cnt")).analyze
+    val qSemiCountStar = small.join(big, LeftSemi, Some(sk === bk))
+      .groupBy(sg)(count(Literal(1)).as("cnt")).analyze
+
+    val cboOff = Seq(SQLConf.CBO_ENABLED.key -> "false")
+    withPushConf(ratio = 0.5, extra = cboOff) {
+      val jInner = Optimize.execute(qInnerCountStar).collectFirst { case j: Join => j }.get
+      assert(!jInner.left.isInstanceOf[PartialAggregate] &&
+        jInner.right.isInstanceOf[PartialAggregate],
+        s"COUNT(*)-only at cboOff 0.5 must push only the larger side:\n$jInner")
+
+      val jSemi = Optimize.execute(qSemiCountStar).collectFirst { case j: Join => j }.get
+      assert(!jSemi.left.isInstanceOf[PartialAggregate] &&
+        jSemi.right.isInstanceOf[PartialAggregate],
+        s"LeftSemi(small, big) COUNT(*) at cboOff 0.5 must not push smaller left side:\n$jSemi")
+    }
+    withPushConf(ratio = 1.0, extra = cboOff) {
+      val jInner10 = Optimize.execute(qInnerCountStar).collectFirst { case j: Join => j }.get
+      assert(jInner10.left.isInstanceOf[PartialAggregate] &&
+        jInner10.right.isInstanceOf[PartialAggregate])
+      val jSemi10 = Optimize.execute(qSemiCountStar).collectFirst { case j: Join => j }.get
+      assert(jSemi10.left.isInstanceOf[PartialAggregate] &&
+        jSemi10.right.isInstanceOf[PartialAggregate])
+    }
+  }
+
+  test("hasCartesianFallbackRowCount rejects poisoned rowCount through UnaryNode and Intersect") {
+    val (lk, lv) = (attr("lk"), attr("lv"))
+    val (rk, rv) = (attr("rk"), attr("rv"))
+    val (ok, ov) = (attr("ok"), attr("ov"))
+    // Missing join-key stats on `lk = rk` triggers Cartesian fallback (10000 * 10000 = 1e8).
+    val leftNoKeyStat = statsPlan(10000, 16, lk -> None, lv -> Some(colStat(10000)))
+    val rightNoKeyStat = statsPlan(10000, 16, rk -> None, rv -> Some(colStat(10000)))
+    val poisonedJoin = Join(leftNoKeyStat, rightNoKeyStat, Inner, Some(lk === rk), JoinHint.NONE)
+    val other = statsPlan(500000000L, 16, ok -> Some(colStat(500000000L)), ov -> None)
+
+    val viaDeduplicate = Deduplicate(Seq(lk, lv), Project(Seq(lk, lv), poisonedJoin))
+    val viaIntersect = Intersect(Project(Seq(lk, lv), poisonedJoin), other, isAll = false)
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      assert(EstimationUtils.estimateGroupReductionRatio(Seq(lk, lv), viaDeduplicate).isEmpty)
+      assert(EstimationUtils.estimateGroupReductionRatio(Seq(lk, lv), viaIntersect).isEmpty)
     }
   }
 }
