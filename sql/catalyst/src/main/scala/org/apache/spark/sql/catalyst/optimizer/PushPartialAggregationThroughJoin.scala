@@ -64,24 +64,22 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       return plan
     }
 
-    val guard = SafetyGuard(plan, conf)
-    val policy = new PushPolicy(conf)
+    val guard = SafetyGuard(plan)
     guard.traverse(plan, targetPattern) {
       case j @ Join(_, right, LeftSemiOrAnti(_), cond, _)
           if !j.isStreaming &&
             cond.forall(_.deterministic) &&
             !canPlanAsBroadcastHashJoin(j, conf) =>
-        SetDeduplication.deduplicate(
-          right, shuffleDepth = 1, canStopHere = true, guard, policy)
+        SetDeduplication.deduplicate(right, shuffleDepth = 1, canStopHere = true, guard)
           .map(r => j.copy(right = r)).getOrElse(j)
 
       case agg @ Aggregate(_, _, JoinWithOptionalProject(projOpt, j), _)
-          if isEligibleAggRoot(agg, projOpt, j, policy) =>
+          if isEligibleAggRoot(agg, projOpt, j) =>
         // EquiJoinPushdown handles Multiset equi-joins and key-pruned Inner DISTINCT (supporting
         // float, non-binary collation, and complex key pullout). SetDeduplication catches
         // non-equi, cross-side GROUP BY, outer/cross DISTINCT, and all-DISTINCT aggregates.
-        EquiJoinPushdown.push(agg, j, projOpt, guard, policy)
-          .orElse(SetDeduplication.deduplicateDistinctJoin(agg, projOpt, j, guard, policy))
+        EquiJoinPushdown.push(agg, j, projOpt, guard)
+          .orElse(SetDeduplication.deduplicateDistinctJoin(agg, projOpt, j, guard))
           .getOrElse(agg)
     }
   }
@@ -89,11 +87,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   private def isEligibleAggRoot(
       agg: Aggregate,
       projOpt: Option[Seq[NamedExpression]],
-      j: Join,
-      policy: PushPolicy): Boolean = {
+      j: Join): Boolean = {
     !agg.isStreaming &&
       !hasDirectPartialAggregate(j) &&
-      policy.hasDeeperShuffle(j) &&
+      PushPolicy.hasDeeperShuffle(j) &&
       j.condition.forall(_.deterministic) &&
       agg.groupingExpressions.forall(_.deterministic) &&
       agg.aggregateExpressions.forall(_.deterministic) &&
@@ -105,7 +102,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   // ===============================================================================================
 
   private object SafetyGuard {
-    def apply(plan: LogicalPlan, conf: SQLConf): SafetyGuard = {
+    def apply(plan: LogicalPlan): SafetyGuard = {
       val protectedPlans = if (!conf.exchangeReuseEnabled ||
           !plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
         Set.empty[LogicalPlan]
@@ -129,7 +126,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         }
         result.toSet
       }
-      new SafetyGuard(protectedPlans, conf)
+      new SafetyGuard(protectedPlans)
     }
 
     private def withoutDppFilters(plan: LogicalPlan): LogicalPlan = {
@@ -151,7 +148,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
   }
 
-  private final class SafetyGuard(protectedPlans: Set[LogicalPlan], conf: SQLConf) {
+  private final class SafetyGuard(protectedPlans: Set[LogicalPlan]) {
 
     def isProtected(side: LogicalPlan): Boolean =
       protectedPlans.nonEmpty &&
@@ -223,10 +220,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   // 2. PushPolicy: Shuffle-Boundary Principle, reducibility, and CBO benefit-ratio gating
   // ===============================================================================================
 
-  private final class PushPolicy(conf: SQLConf) {
-
-    def allowsUnaggregatedNoStatsPush: Boolean =
-      conf.partialAggregationOptimizationBenefitRatio == 1.0
+  private object PushPolicy {
 
     def isExpandingJoin(join: Join): Boolean =
       !JoinEstimation.isCartesianFallback(join) &&
@@ -276,7 +270,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     def hasDeeperShuffle(plan: LogicalPlan): Boolean = plan match {
       case j: Join if isShuffleBoundary(j) => true
       case j: Join =>
-        val (probeLeft, probeRight) = splittableProbeSides(j)
+        val (probeLeft, probeRight) = splittableProbeSides(j, duplicateAgnostic = false)
         (probeLeft && hasDeeperShuffle(j.left)) || (probeRight && hasDeeperShuffle(j.right))
       case Project(projList, child) if projList.forall(_.isInstanceOf[Attribute]) =>
         hasDeeperShuffle(child)
@@ -288,11 +282,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
      * on a non-expanding BHJ, never descend into its build side and only descend into its probe
      * side if a deeper shuffle or expanding join lies beneath it.
      */
-    def allowedSides(join: Join, isBoundary: Boolean): (Boolean, Boolean) = {
+    def allowedSides(
+        join: Join,
+        isBoundary: Boolean,
+        duplicateAgnostic: Boolean = false): (Boolean, Boolean) = {
       if (isBoundary) {
-        splittableSides(join.joinType)
+        splittableSides(join.joinType, duplicateAgnostic)
       } else {
-        val (probeLeft, probeRight) = splittableProbeSides(join)
+        val (probeLeft, probeRight) = splittableProbeSides(join, duplicateAgnostic)
         (probeLeft && hasDeeperShuffle(join.left), probeRight && hasDeeperShuffle(join.right))
       }
     }
@@ -300,8 +297,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     /**
      * Unified profitability gate shared by both EquiJoinPushdown and SetDeduplication:
      *  - Without CBO row-count stats (`!cboEnabled` or unanalyzed plan): push at most one shuffle
-     *    boundary (`isTopShuffleLevel && allowNoStatsPush`), never recursing across nested
-     *    shuffles.
+     *    boundary (`isTopShuffleLevel && (threshold == 1.0 || allowConservativeNoStatsPush)`),
+     *    never recursing across nested shuffles.
      *  - With CBO row-count stats:
      *    - `threshold < 1.0`: push iff CBO estimates reduction `<= threshold` and `< uniqueBand`
      *      (full N-way recursion).
@@ -313,14 +310,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         plan: LogicalPlan,
         groupingExps: ExpressionSet,
         isTopShuffleLevel: Boolean,
-        allowNoStatsPush: Boolean): Boolean = {
+        allowConservativeNoStatsPush: Boolean = true): Boolean = {
       if (isAlreadyReduced(plan, groupingExps)) {
         return false
       }
       val threshold = conf.partialAggregationOptimizationBenefitRatio
       val uniqueBand = 1.0 - conf.ndvMaxError
       if (!conf.cboEnabled || plan.stats.rowCount.isEmpty) {
-        isTopShuffleLevel && allowNoStatsPush
+        isTopShuffleLevel && (threshold == 1.0 || allowConservativeNoStatsPush)
       } else if (threshold == 1.0 && isTopShuffleLevel) {
         true
       } else {
@@ -329,15 +326,20 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       }
     }
 
-    private def splittableSides(jt: JoinType): (Boolean, Boolean) = jt match {
+    private def splittableSides(
+        jt: JoinType,
+        duplicateAgnostic: Boolean): (Boolean, Boolean) = jt match {
       case Inner => (true, true)
+      case LeftOuter | RightOuter | FullOuter | Cross if duplicateAgnostic => (true, true)
       case LeftOuter | LeftSemi | LeftAnti => (true, false)
       case RightOuter => (false, true)
       case _ => (false, false)
     }
 
-    private def splittableProbeSides(j: Join): (Boolean, Boolean) = {
-      val (sideLeft, sideRight) = splittableSides(j.joinType)
+    private def splittableProbeSides(
+        j: Join,
+        duplicateAgnostic: Boolean): (Boolean, Boolean) = {
+      val (sideLeft, sideRight) = splittableSides(j.joinType, duplicateAgnostic)
       getBroadcastHashJoinBuildSide(j, conf) match {
         case Some(BuildLeft) => (false, sideRight)
         case Some(BuildRight) => (sideLeft, false)
@@ -379,8 +381,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         agg: Aggregate,
         topJoin: Join,
         topProjOpt: Option[Seq[NamedExpression]],
-        guard: SafetyGuard,
-        policy: PushPolicy): Option[LogicalPlan] = {
+        guard: SafetyGuard): Option[LogicalPlan] = {
       if (!agg.groupingExpressions.forall(_.isInstanceOf[Attribute])) {
         return None
       }
@@ -403,7 +404,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           (distinctAggs.isEmpty && hasOuterOrCross(topJoin))) {
         return None
       }
-      new Session(agg, topJoin, topProjOpt, distinctAggs, guard, policy).run()
+      new Session(agg, topJoin, topProjOpt, distinctAggs, guard).run()
     }
 
     private case class EquiKeyPair(
@@ -451,8 +452,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         topJoin: Join,
         topProjOpt: Option[Seq[NamedExpression]],
         distinctAggs: Seq[AggregateExpression],
-        guard: SafetyGuard,
-        policy: PushPolicy) {
+        guard: SafetyGuard) {
 
       // --- Step 1: Root query demands ---
 
@@ -517,18 +517,17 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         if (!canSplitAt(j, parentKeys)) {
           return None
         }
-        val isBoundary = policy.isShuffleBoundary(j)
-        val (allowLeft, allowRight) = policy.allowedSides(j, isBoundary)
+        val isBoundary = PushPolicy.isShuffleBoundary(j)
+        val (allowLeft, allowRight) = PushPolicy.allowedSides(j, isBoundary)
         if (!allowLeft && !allowRight) {
           return None
         }
-        val isExpanding = policy.isExpandingJoin(j)
+        val isExpanding = PushPolicy.isExpandingJoin(j)
         val (lParentKeys, rParentKeys) =
           parentKeys.partition(_.references.subsetOf(j.left.outputSet))
         val lKeys = keyPairs.map(_.left)
         val rKeys = keyPairs.map(_.right)
-        val leftSize = j.left.stats.sizeInBytes
-        val rightSize = j.right.stats.sizeInBytes
+        lazy val leftNoSmaller = j.left.stats.sizeInBytes >= j.right.stats.sizeInBytes
         // Count only actual `Exchange` or >2x expansion boundaries so pipelined broadcast joins
         // and co-partitioned shuffle edges are traversed without consuming the depth-1 budget.
         // A co-partitioned shuffle child may still stop here if descending fails and CBO proves
@@ -541,7 +540,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             sidePhysKeys: Seq[Expression],
             isPreferredNoRefAggSide: Boolean): Option[PushResult] = {
           val isCoPart =
-            isBoundary && !isExpanding && policy.isCoPartitionedShuffleChild(side, sidePhysKeys)
+            isBoundary && !isExpanding &&
+              PushPolicy.isCoPartitionedShuffleChild(side, sidePhysKeys)
           val nextDepth = if (isBoundary && !isCoPart) shuffleDepth + 1 else shuffleDepth
           pushSubtree(
             side,
@@ -552,9 +552,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             isPreferredNoRefAggSide = isPreferredNoRefAggSide)
         }
         val resL = Option.when(allowLeft)(
-          descendSide(j.left, lParentKeys, lKeys, physLeftKeys, leftSize >= rightSize)).flatten
+          descendSide(j.left, lParentKeys, lKeys, physLeftKeys,
+            isBoundary && refAggs.isEmpty && leftNoSmaller)).flatten
         val resR = Option.when(allowRight)(
-          descendSide(j.right, rParentKeys, rKeys, physRightKeys, rightSize > leftSize)).flatten
+          descendSide(j.right, rParentKeys, rKeys, physRightKeys,
+            isBoundary && refAggs.isEmpty && !leftNoSmaller)).flatten
         val wrapperAttrs = innerProjOpt.map(_.map(_.asInstanceOf[Attribute]))
         rebuildJoin(j, wrapperAttrs, keyPairs, resL, resR)
       }
@@ -626,14 +628,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         // e.g. `COUNT(*)`) so at most one side is pushed and no cross-side `partial_count(1)`
         // multiplicity column widens the shuffle. Pure `DISTINCT` adds zero buffer columns, and
         // `ratio == 1.0` pushes both sides.
-        val allowNoStatsPush =
+        val allowConservativeNoStatsPush =
           (planAggs.nonEmpty && !hasOtherSideAggs) ||
             (refAggs.isEmpty && isPreferredNoRefAggSide) ||
-            isDistinctOnly ||
-            policy.allowsUnaggregatedNoStatsPush
+            isDistinctOnly
         if (!Aggregate.supportsHashAggregate(bufAttrs, keyPlan.groupingAttrs) ||
-            !policy.shouldPush(
-              plan, keyPlan.cboGroupingExps, isTopShuffleLevel, allowNoStatsPush)) {
+            !PushPolicy.shouldPush(
+              plan, keyPlan.cboGroupingExps, isTopShuffleLevel, allowConservativeNoStatsPush)) {
           return None
         }
         Some(buildPartialAggregate(plan, keyPlan, partialFns, neededAliases))
@@ -686,27 +687,22 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           keyPlan: JoinKeyPlan,
           partialFns: Seq[(AggregateExpression, DeclarativeAggregate)],
           neededAliases: Seq[Alias]): PushResult = {
-        case class PartialEntry(
-            key: Expression,
-            expr: AggregateExpression,
-            buffers: Seq[Attribute])
         val aggEntries = partialFns.map { case (ae, targetFn) =>
-          PartialEntry(
-            ae.canonicalized,
+          (ae.canonicalized,
             ae.copy(aggregateFunction = targetFn, mode = Partial),
             targetFn.aggBufferAttributes.map(_.newInstance()))
         }
         // Locality Theorem of Multiplicity: emit `partial_count(1)` iff any aggregate outside
         // this node needs row multiplicity.
-        val ownedKeys = aggEntries.map(_.key).toSet
+        val ownedKeys = aggEntries.map(_._1).toSet
         val multAggOpt = Option.when(totalMultAggKeys.exists(!ownedKeys.contains(_))) {
           val countOne = Count(Literal(1))
           (AggregateExpression(countOne, Partial, isDistinct = false),
             countOne.aggBufferAttributes.head.newInstance())
         }
-        val ownMultOpt = multAggOpt.map { case (_, attr) => attr }
-        val partialAggs = aggEntries.map(_.expr) ++ multAggOpt.map { case (expr, _) => expr }
-        val allBuffers = aggEntries.flatMap(_.buffers) ++ ownMultOpt
+        val ownMultOpt = multAggOpt.map(_._2)
+        val partialAggs = aggEntries.map(_._2) ++ multAggOpt.map(_._1)
+        val allBuffers = aggEntries.flatMap(_._3) ++ ownMultOpt
         val required = AttributeSet(keyPlan.groupingAttrs ++ partialAggs)
         val childProj = (plan.output.filter(required.contains) ++
           neededAliases.filter(a => required.contains(a.toAttribute)) ++
@@ -716,7 +712,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         PushResult(
           plan = pa,
           keyRewrites = keyPlan.keyRewrites,
-          pushedBuffers = aggEntries.map(e => e.key -> PushedBuffer(e.buffers, ownMultOpt)).toMap,
+          pushedBuffers = aggEntries.map { case (k, _, bufs) =>
+            k -> PushedBuffer(bufs, ownMultOpt)
+          }.toMap,
           mults = ownMultOpt.toSeq)
       }
 
@@ -759,38 +757,17 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   private object SetDeduplication {
 
-    private def allowedSides(
-        join: Join,
-        isBoundary: Boolean,
-        policy: PushPolicy): (Boolean, Boolean) = {
-      val (sideLeft, sideRight) = join.joinType match {
-        case Inner | LeftOuter | RightOuter | FullOuter | Cross => (true, true)
-        case LeftSemi | LeftAnti => (true, false)
-        case _ => (false, false)
-      }
-      if (isBoundary) {
-        (sideLeft, sideRight)
-      } else {
-        getBroadcastHashJoinBuildSide(join, conf) match {
-          case Some(BuildLeft) => (false, sideRight && policy.hasDeeperShuffle(join.right))
-          case Some(BuildRight) => (sideLeft && policy.hasDeeperShuffle(join.left), false)
-          case None => (false, false)
-        }
-      }
-    }
-
     def deduplicateDistinctJoin(
         agg: Aggregate,
         projOpt: Option[Seq[NamedExpression]],
         j: Join,
-        guard: SafetyGuard,
-        policy: PushPolicy): Option[LogicalPlan] = {
+        guard: SafetyGuard): Option[LogicalPlan] = {
       val allDistinct = !agg.aggregateExpressions.exists(_.exists {
         case ae: AggregateExpression => !ae.isDistinct
         case _ => false
       })
       if (allDistinct) {
-        deduplicateJoinChildren(j, shuffleDepth = 0, guard, policy).map { newJoin =>
+        deduplicateJoinChildren(j, shuffleDepth = 0, guard).map { newJoin =>
           agg.copy(child = projOpt.map(Project(_, newJoin)).getOrElse(newJoin))
         }
       } else {
@@ -802,8 +779,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         plan: LogicalPlan,
         shuffleDepth: Int,
         canStopHere: Boolean,
-        guard: SafetyGuard,
-        policy: PushPolicy): Option[LogicalPlan] = {
+        guard: SafetyGuard): Option[LogicalPlan] = {
       if (plan.isStreaming || guard.isProtected(plan) || hasDirectPartialAggregate(plan)) {
         return None
       }
@@ -811,31 +787,31 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         case JoinWithOptionalProject(projOpt, j)
             if projOpt.forall(_.forall(_.deterministic)) &&
               j.condition.forall(_.deterministic) =>
-          deduplicateJoinChildren(j, shuffleDepth, guard, policy).map { newJoin =>
+          deduplicateJoinChildren(j, shuffleDepth, guard).map { newJoin =>
             projOpt.map(Project(_, newJoin)).getOrElse(newJoin)
           }
         case _ => None
       }
       descended.orElse(
         Option.when(canStopHere)(
-          tryDeduplicateNode(plan, isTopLevel = shuffleDepth == 1, policy)).flatten)
+          tryDeduplicateNode(plan, isTopLevel = shuffleDepth == 1)).flatten)
     }
 
     private def deduplicateJoinChildren(
         join: Join,
         shuffleDepth: Int,
-        guard: SafetyGuard,
-        policy: PushPolicy): Option[Join] = {
-      val isBoundary = policy.isShuffleBoundary(join)
-      val (allowLeft, allowRight) = allowedSides(join, isBoundary, policy)
+        guard: SafetyGuard): Option[Join] = {
+      val isBoundary = PushPolicy.isShuffleBoundary(join)
+      val (allowLeft, allowRight) =
+        PushPolicy.allowedSides(join, isBoundary, duplicateAgnostic = true)
       if (!allowLeft && !allowRight) {
         return None
       }
       val nextDepth = if (isBoundary) shuffleDepth + 1 else shuffleDepth
       val newLeft = Option.when(allowLeft)(
-        deduplicate(join.left, nextDepth, canStopHere = isBoundary, guard, policy)).flatten
+        deduplicate(join.left, nextDepth, canStopHere = isBoundary, guard)).flatten
       val newRight = Option.when(allowRight)(
-        deduplicate(join.right, nextDepth, canStopHere = isBoundary, guard, policy)).flatten
+        deduplicate(join.right, nextDepth, canStopHere = isBoundary, guard)).flatten
       guard.safeRebuildJoin(join, newLeft, newRight) { (l, r) =>
         val newJoin = join.copy(left = l.getOrElse(join.left), right = r.getOrElse(join.right))
         (newJoin, newJoin)
@@ -844,18 +820,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
     private def tryDeduplicateNode(
         plan: LogicalPlan,
-        isTopLevel: Boolean,
-        policy: PushPolicy): Option[PartialAggregate] = {
+        isTopLevel: Boolean): Option[PartialAggregate] = {
       val output = plan.output.distinctBy(_.exprId)
       val safeToDeduplicate = output.nonEmpty && output.forall { a =>
         hasExactKeyRepresentation(a.dataType) && RowOrdering.isOrderable(a.dataType)
       }
       Option.when(safeToDeduplicate &&
-          policy.shouldPush(
-            plan,
-            ExpressionSet(output),
-            isTopShuffleLevel = isTopLevel,
-            allowNoStatsPush = isTopLevel)) {
+          PushPolicy.shouldPush(plan, ExpressionSet(output), isTopShuffleLevel = isTopLevel)) {
         PartialAggregate(output, Nil, Nil, plan)
       }
     }
