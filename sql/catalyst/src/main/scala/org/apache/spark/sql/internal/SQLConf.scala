@@ -4141,13 +4141,20 @@ object SQLConf {
   val PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO =
     buildConf("spark.sql.optimizer.partialAggregationOptimization.benefitRatio")
       .internal()
-      .doc("A non-positive value disables pushing map-side partial aggregations before joins; " +
-        "otherwise, a join side is partially aggregated (or deduplicated for distinct-only " +
-        "aggregates and left semi/anti joins) when its CBO-estimated reduction ratio " +
-        "(output rows / input rows) is at most this threshold (1.0 bypasses the CBO ratio " +
-        "check; missing stats default to 1.0). Broadcast hash joins are skipped unless stats " +
-        "show > 2x row expansion (always skipped for broadcast semi/anti joins) or rewriting " +
-        "would demote the broadcast join or break DPP broadcast reuse.")
+      .doc("A non-positive value disables pushing map-side partial aggregations before joins. " +
+        "When CBO is enabled and row-count statistics are available: values in (0, 1.0) push a " +
+        "non-unique/unreduced join side when its estimated reduction ratio (output rows / input " +
+        "rows) is at most this threshold and below the unique-key error band " +
+        "(1 - spark.sql.statistics.ndv.maxError), recursing across shuffle boundaries; 1.0 " +
+        "pushes any non-unique/unreduced side at the first shuffle or >2x expanding boundary " +
+        "and recurses deeper while estimated reduction stays below the unique-key band. When " +
+        "CBO is disabled or row-count statistics are missing: never recurses past the first " +
+        "shuffle boundary; values in (0, 1.0) push the sole aggregate-owning side (or the " +
+        "larger side for column-free aggregates such as COUNT(*)) and duplicate-agnostic " +
+        "deduplications, while 1.0 pushes all splittable sides. Non-expanding broadcast joins " +
+        "are traversed rather than pushed onto directly; co-partitioned shuffle edges are " +
+        "traversed first without consuming the first-shuffle budget; broadcast and DPP reuse " +
+        "are always preserved.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
