@@ -1,0 +1,579 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.execution.window
+
+import org.apache.spark.{SparkConf, TaskContextImpl}
+import org.apache.spark.memory.{MemoryMode, TaskMemoryManager, TestMemoryManager}
+import org.apache.spark.serializer.KryoSerializer
+import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Descending, Rand, RowNumber, SortOrder, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.execution.{LocalTableScanExec, ReplacePartialWindowGroupLimitWithHash, SortExec}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
+import org.apache.spark.sql.functions.{lit, repeat}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
+import org.apache.spark.unsafe.types.UTF8String
+
+class HashWindowGroupLimitSuite
+    extends QueryTest
+    with SharedSparkSession
+    with AdaptiveSparkPlanHelper {
+
+  import testImplicits._
+
+  private def partialLimits(df: DataFrame): Seq[WindowGroupLimitExec] = {
+    collect(df.queryExecution.executedPlan) {
+      case w: WindowGroupLimitExec if w.mode == Partial || w.mode == PartialHash => w
+    }
+  }
+
+  private def checkMatchesSortBaseline(query: String, extraConfs: (String, String)*): DataFrame = {
+    val baseline = withSQLConf(
+      (extraConfs :+ (SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "false")): _*) {
+      sql(query).collect()
+    }
+    withSQLConf(
+      (extraConfs :+ (SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "true")): _*) {
+      val q = sql(query)
+      checkAnswer(q, baseline)
+      q
+    }
+  }
+
+  test("Plan shape: PartialHash mode in EXPLAIN without map-side SortExec for top-1 RowNumber") {
+    withTempView("t") {
+      Seq(
+        (1, 10, "a"), (1, 20, "b"), (2, 5, "c"), (2, 15, "d")
+      ).toDF("k", "ts", "payload").repartition(2).createOrReplaceTempView("t")
+
+      val top1Query =
+        """
+          |SELECT k, ts, payload FROM t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin
+
+      withSQLConf(
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "true") {
+        val df = sql(top1Query)
+        checkAnswer(df, Seq(Row(1, 20, "b"), Row(2, 15, "d")))
+        val partials = partialLimits(df)
+        assert(partials.size == 1,
+          s"Expected 1 partial WindowGroupLimitExec:\n${df.queryExecution}")
+        assert(partials.head.mode == PartialHash)
+        assert(df.queryExecution.executedPlan.toString.contains("PartialHash"),
+          s"Expected PartialHash visible in EXPLAIN:\n${df.queryExecution.executedPlan}")
+        assert(collect(partials.head.child) { case s: SortExec => s }.isEmpty,
+          s"Expected no SortExec below PartialHash:\n${df.queryExecution.executedPlan}")
+      }
+
+      // Disabled via config -> falls back to sort-based Partial.
+      withSQLConf(
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "false") {
+        val df = sql(top1Query)
+        checkAnswer(df, Seq(Row(1, 20, "b"), Row(2, 15, "d")))
+        val partials = partialLimits(df)
+        assert(partials.size == 1)
+        assert(partials.head.mode == Partial)
+        assert(collect(partials.head.child) { case s: SortExec => s }.nonEmpty)
+      }
+
+      // Non-eligible cases: limit > 1, RANK, DENSE_RANK.
+      Seq(
+        "SELECT k, ts FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) <= 2",
+        "SELECT k, ts FROM t QUALIFY RANK() OVER (PARTITION BY k ORDER BY ts DESC) = 1",
+        "SELECT k, ts FROM t QUALIFY DENSE_RANK() OVER (PARTITION BY k ORDER BY ts DESC) = 1"
+      ).foreach { q =>
+        withSQLConf(
+          SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+          SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "true") {
+          val df = sql(q)
+          df.collect()
+          val partials = partialLimits(df)
+          assert(partials.size == 1)
+          assert(partials.head.mode == Partial, s"Expected sort fallback for: $q")
+        }
+      }
+
+      // Nondeterministic orderSpec is not eligible for PartialHash.
+      val kAttr = AttributeReference("k", IntegerType)()
+      val scan = LocalTableScanExec(Seq(kAttr), Nil, None)
+      val plan = WindowGroupLimitExec(
+        Seq(kAttr), Seq(SortOrder(Rand(0), Ascending)), RowNumber(), 1, Partial, scan)
+      withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "true") {
+        val rewritten = ReplacePartialWindowGroupLimitWithHash(plan)
+          .asInstanceOf[WindowGroupLimitExec]
+        assert(rewritten.mode == Partial)
+        assert(rewritten.requiredChildOrdering.head.nonEmpty)
+      }
+
+      // Immutable plan state: once prepared, flipping the config before execution must not alter
+      // the planned mode or create an ordering mismatch.
+      val plannedDf = withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "true") {
+        val df = sql(top1Query)
+        df.queryExecution.executedPlan
+        df
+      }
+      withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "false") {
+        checkAnswer(plannedDf, Seq(Row(1, 20, "b"), Row(2, 15, "d")))
+        val partials = partialLimits(plannedDf)
+        assert(partials.size == 1 && partials.head.mode == PartialHash)
+      }
+    }
+  }
+
+  test("Correctness: NULL keys, ordering directions, empty input, composite keys, running sum") {
+    withTempView("t", "empty_t") {
+      Seq[(Integer, String, Integer, String)](
+        (1, "x", 10, "short"),
+        (1, "x", 30, "a_much_longer_string_payload_for_reallocation"),
+        (1, "x", 20, "mid"),
+        (1, "x", null, "null_ts"),
+        (1, null, 5, "p_null_1"),
+        (1, null, 15, "p_null_2"),
+        (null, "x", 7, "k1_null_1"),
+        (null, "x", 99, "k1_null_2"),
+        (null, null, 1, "both_null_1"),
+        (null, null, 2, "both_null_2"),
+        (2, "y", 50, "only_row")
+      ).toDF("k1", "k2", "ts", "payload").repartition(3).createOrReplaceTempView("t")
+
+      Seq.empty[(Int, Int, String)].toDF("k", "ts", "payload").createOrReplaceTempView("empty_t")
+
+      Seq(
+        """
+          |SELECT k1, ts, payload FROM t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY ts DESC NULLS LAST) = 1
+          |""".stripMargin,
+        """
+          |SELECT k1, k2, ts, payload FROM t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k1, k2 ORDER BY ts DESC NULLS LAST) = 1
+          |""".stripMargin,
+        """
+          |SELECT k1, k2, ts, payload FROM t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k1, k2 ORDER BY ts DESC NULLS FIRST) = 1
+          |""".stripMargin,
+        """
+          |SELECT k1, k2, ts, payload FROM t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k1, k2 ORDER BY ts ASC NULLS FIRST) = 1
+          |""".stripMargin,
+        """
+          |SELECT k1, k2, ts, s FROM (
+          |  SELECT k1, k2, ts,
+          |         ROW_NUMBER() OVER (PARTITION BY k1, k2 ORDER BY ts DESC NULLS LAST) AS rn,
+          |         SUM(ts) OVER (
+          |           PARTITION BY k1, k2 ORDER BY ts DESC NULLS LAST
+          |           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s
+          |  FROM t
+          |) WHERE rn = 1
+          |""".stripMargin,
+        """
+          |SELECT k, ts, payload FROM empty_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin
+      ).foreach { q =>
+        val df = checkMatchesSortBaseline(q, SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
+        assert(partialLimits(df).forall(_.mode == PartialHash))
+      }
+
+      // Also verify usePartitionEvaluator = false path.
+      val dfNoEval = checkMatchesSortBaseline(
+        """
+          |SELECT k1, k2, ts, payload FROM t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k1, k2 ORDER BY ts DESC NULLS LAST) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.USE_PARTITION_EVALUATOR.key -> "false")
+      assert(partialLimits(dfNoEval).head.mode == PartialHash)
+    }
+  }
+
+  test("Correctness: variable-length values growing and shrinking in place") {
+    withTempView("varlen") {
+      val rows = (1 to 200).flatMap { k =>
+        Seq(
+          (k, 1, "s", Array(1), Array[Byte](1)),
+          (k, 2, "x" * 200, Array(1, 2, 3, 4, 5), Array.fill[Byte](128)(2)),
+          (k, 3, "tiny", Array(9), Array[Byte](3)),
+          (k, 4, "y" * 512, (1 to 30).toArray, Array.fill[Byte](300)(4)),
+          (k, 5, "z" * 10, Array(7, 8), Array[Byte](5))
+        )
+      }
+      rows.toDF("k", "ts", "str", "arr", "bin").coalesce(1).createOrReplaceTempView("varlen")
+
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, str, arr, bin FROM varlen
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
+      assert(partialLimits(df).head.mode == PartialHash)
+    }
+  }
+
+  test("Correctness: float/double -0.0 and NaN in PARTITION BY and ORDER BY") {
+    withTempView("floats") {
+      Seq(
+        (-0.0d, 10, "neg_zero"),
+        (0.0d, 20, "pos_zero"),
+        (Double.NaN, 1, "nan_low"),
+        (Double.NaN, 50, "nan_high"),
+        (1.5d, 5, "one_half")
+      ).toDF("k", "ts", "payload").coalesce(1).createOrReplaceTempView("floats")
+
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM floats
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
+      assert(partialLimits(df).head.mode == PartialHash)
+    }
+  }
+
+  test("Correctness: non-binary-stable collated partition keys") {
+    withTempView("collated") {
+      sql(
+        """
+          |CREATE OR REPLACE TEMP VIEW collated AS
+          |SELECT CAST(k AS STRING COLLATE UTF8_LCASE) AS k_ci,
+          |       CAST(k AS STRING COLLATE UTF8_BINARY_RTRIM) AS k_rtrim,
+          |       ts, payload
+          |FROM VALUES
+          |  ('abc', 10, 'lower_10'),
+          |  ('ABC', 30, 'upper_30'),
+          |  ('AbC', 20, 'mixed_20'),
+          |  ('xyz', 5, 'x_5'),
+          |  ('xyz   ', 25, 'x_pad_25') AS v(k, ts, payload)
+          |""".stripMargin)
+
+      Seq(
+        """
+          |SELECT k_ci, ts, payload FROM collated
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k_ci ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        """
+          |SELECT k_rtrim, ts, payload FROM collated
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k_rtrim ORDER BY ts DESC) = 1
+          |""".stripMargin
+      ).foreach { q =>
+        val df = checkMatchesSortBaseline(q, SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
+        assert(partialLimits(df).head.mode == PartialHash)
+      }
+    }
+  }
+
+  test("Streaming flush under small maxBytes and oversized single row") {
+    withTempView("flush_t", "oversized_t") {
+      val rows = (1 to 500).flatMap { k =>
+        (1 to 10).map(ts => (k, ts, s"payload_${k}_${ts}_" + "a" * 32))
+      }
+      rows.toDF("k", "ts", "payload").coalesce(1).createOrReplaceTempView("flush_t")
+
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM flush_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "4k")
+      val partial = partialLimits(df).head
+      assert(partial.mode == PartialHash)
+      assert(partial.metrics("numFlushes").value > 0L,
+        "Expected multiple hash map flushes under 4k maxBytes")
+
+      // Single row larger than maxBytes (128b) must pass through without looping or OOM.
+      Seq(
+        (1, 10, "x" * 2048),
+        (1, 20, "y" * 2048),
+        (2, 5, "z" * 2048)
+      ).toDF("k", "ts", "payload").coalesce(1).createOrReplaceTempView("oversized_t")
+
+      val oversizedDf = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM oversized_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "128b")
+      val oversizedPartial = partialLimits(oversizedDf).head
+      assert(oversizedPartial.mode == PartialHash)
+      assert(oversizedPartial.metrics("numPassthroughRows").value == 3L)
+    }
+  }
+
+  test("Adaptive bypass, multi-flush bypass, and early LIMIT termination") {
+    withTempView("uniq_t", "thrash_t") {
+      // 25,000 unique keys with 2MB cap: first batch crosses 10,000 rows and flushes once,
+      // then switches to pass-through for remaining rows.
+      spark.range(0, 25000, 1, 1)
+        .select($"id".as("k"), ($"id" * 2).as("ts"), $"id".cast("string").as("payload"))
+        .createOrReplaceTempView("uniq_t")
+
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM uniq_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "2m")
+      val partial = partialLimits(df).head
+      assert(partial.mode == PartialHash)
+      assert(partial.metrics("numFlushes").value == 1L,
+        "Expected 1 flush followed by adaptive pass-through for all-unique keys")
+      assert(partial.metrics("numPassthroughRows").value > 0L,
+        "Expected remaining rows to be counted as pass-through rows")
+
+      // Multi-flush bypass: working set exceeds tight maxBytes with weak per-batch compaction
+      // stops thrashing after 2 flushes and switches to pass-through.
+      spark.range(0, 40000, 1, 1)
+        .select(
+          (($"id" * 2654435761L) % 20000L).as("k"),
+          $"id".as("ts"),
+          repeat(lit("a"), 64).as("payload"))
+        .createOrReplaceTempView("thrash_t")
+
+      val thrashDf = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM thrash_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m")
+      val thrashPartial = partialLimits(thrashDf).head
+      assert(thrashPartial.mode == PartialHash)
+      assert(thrashPartial.metrics("numFlushes").value <= 3L,
+        s"Expected multi-flush bypass to stop thrashing, got " +
+          s"${thrashPartial.metrics("numFlushes").value} flushes")
+      assert(thrashPartial.metrics("numPassthroughRows").value > 0L)
+
+      // Early LIMIT termination must cleanly release Tungsten memory via TaskCompletionListener.
+      withSQLConf(
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "true") {
+        val limited = sql(
+          """
+            |SELECT k, ts FROM uniq_t
+            |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+            |LIMIT 1
+            |""".stripMargin)
+        assert(limited.collect().length == 1)
+      }
+    }
+  }
+
+  test("Pre-bucketed table keeps PartialHash; pre-sorted bucketed table removes partial") {
+    withTable("bucketed_t", "bucketed_sorted_t") {
+      val rows = (1 to 200).flatMap { k =>
+        (1 to 20).map(ts => (k, ts, s"p_$ts"))
+      }
+      rows.toDF("k", "ts", "payload")
+        .write
+        .format("parquet")
+        .bucketBy(4, "k")
+        .mode("overwrite")
+        .saveAsTable("bucketed_t")
+
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM bucketed_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
+      val plan = df.queryExecution.executedPlan
+      assert(collect(plan) { case s: ShuffleExchangeLike => s }.isEmpty,
+        s"Expected 0 shuffles for bucketed table:\n$plan")
+      val partials = partialLimits(df)
+      assert(partials.size == 1 && partials.head.mode == PartialHash,
+        s"Expected RemoveRedundantWindowGroupLimits to keep PartialHash:\n$plan")
+      assert(collect(partials.head.child) { case s: SortExec => s }.isEmpty,
+        s"Expected no SortExec below PartialHash:\n$plan")
+
+      // Bucketed AND sorted by (k, ts) with ORDER BY ts ASC: child already satisfies ordering,
+      // so ReplacePartialWindowGroupLimitWithHash keeps Partial, EnsureRequirements adds no sort,
+      // and RemoveRedundantWindowGroupLimits removes the redundant partial node.
+      rows.toDF("k", "ts", "payload")
+        .coalesce(1)
+        .write
+        .format("parquet")
+        .bucketBy(4, "k")
+        .sortBy("k", "ts")
+        .mode("overwrite")
+        .saveAsTable("bucketed_sorted_t")
+
+      val sortedDf = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM bucketed_sorted_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts ASC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.LEGACY_BUCKETED_TABLE_SCAN_OUTPUT_ORDERING.key -> "true")
+      val sortedPlan = sortedDf.queryExecution.executedPlan
+      assert(collect(sortedPlan) { case s: ShuffleExchangeLike => s }.isEmpty,
+        s"Expected 0 shuffles:\n$sortedPlan")
+      assert(collect(sortedPlan) { case s: SortExec => s }.isEmpty,
+        s"Expected 0 SortExec when bucketed scan already satisfies ordering:\n$sortedPlan")
+      assert(partialLimits(sortedDf).isEmpty,
+        s"Expected redundant partial node to be removed:\n$sortedPlan")
+
+      // Inner WindowExec gets its SortExec during EnsureRequirements; after EnsureRequirements,
+      // RemoveRedundantWindowGroupLimits downgrades PartialHash -> Partial and removes both the
+      // redundant partial limit and the upper sort.
+      val stackedDf = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, s FROM (
+          |  SELECT k, ts,
+          |         SUM(ts) OVER (PARTITION BY k ORDER BY ts ASC, payload ASC
+          |           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s
+          |  FROM bucketed_t
+          |) WHERE s > 0
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts ASC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
+      val stackedPlan = stackedDf.queryExecution.executedPlan
+      assert(partialLimits(stackedDf).isEmpty,
+        s"Expected redundant partial node above ordered WindowExec to be removed:\n$stackedPlan")
+      assert(collect(stackedPlan) { case s: SortExec => s }.length == 1,
+        s"Expected only 1 SortExec (for inner WindowExec):\n$stackedPlan")
+    }
+  }
+
+  test("PushDownLocalSort does not push sort below PartialHash WindowGroupLimitExec") {
+    withTempView("t_push") {
+      Seq((1, 10, 100), (1, 20, 50), (2, 5, 200), (2, 15, 10))
+        .toDF("k", "ts", "v").repartition(2).createOrReplaceTempView("t_push")
+
+      val query =
+        """
+          |SELECT k, ts, v FROM (
+          |  SELECT k, ts, v FROM t_push
+          |  QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |)
+          |SORT BY k, ts DESC, v ASC
+          |""".stripMargin
+
+      val df = checkMatchesSortBaseline(
+        query,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.PUSH_DOWN_LOCAL_SORT_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_LOCAL_SORT_THROUGH_CARDINALITY_REDUCER_ENABLED.key -> "true")
+      val partials = partialLimits(df)
+      assert(partials.size == 1 && partials.head.mode == PartialHash)
+      assert(collect(partials.head.child) { case s: SortExec => s }.isEmpty)
+    }
+  }
+
+  test("PushDownShuffleExchangeThroughUnion crosses PartialHash WindowGroupLimitExec") {
+    withTempView("u1", "u2") {
+      Seq((1, 10, "a"), (1, 20, "b"), (2, 5, "c")).toDF("k", "ts", "p")
+        .repartition(4, $"k").createOrReplaceTempView("u1")
+      Seq((1, 15, "d"), (2, 25, "e"), (3, 1, "f")).toDF("k", "ts", "p")
+        .repartition(4, $"k").createOrReplaceTempView("u2")
+
+      val query =
+        """
+          |SELECT k, ts, p FROM (
+          |  SELECT k, ts, p FROM u1
+          |  UNION ALL
+          |  SELECT k, ts, p FROM u2
+          |)
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin
+
+      val df = checkMatchesSortBaseline(
+        query,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_LOOK_THROUGH_OPERATORS_ENABLED.key -> "true")
+      assert(partialLimits(df).forall(_.mode == PartialHash))
+    }
+  }
+
+  test("Off-heap Tungsten arena execution with zero memory leak and Kryo serialization") {
+    // 1. Verify Kryo serialization of HashWindowGroupLimitEvaluatorFactory.
+    val kAttr = AttributeReference("k", LongType)()
+    val tsAttr = AttributeReference("ts", IntegerType)()
+    val pAttr = AttributeReference("p", StringType)()
+    val output = Seq(kAttr, tsAttr, pAttr)
+    val factory = new HashWindowGroupLimitEvaluatorFactory(
+      Seq(kAttr), Seq(SortOrder(tsAttr, Descending)), output, 64L * 1024L,
+      null, null, null, null)
+    val kryo = new KryoSerializer(new SparkConf()).newInstance()
+    val roundTripped = kryo.deserialize[HashWindowGroupLimitEvaluatorFactory](
+      kryo.serialize(factory))
+    assert(roundTripped != null)
+
+    // 2. Verify OFF_HEAP MemoryMode on both SingleLongTop1Map and GenericTop1Map with
+    //    multi-batch flushing, variable-length row growth, NULL keys, and zero memory leak.
+    Seq(Seq(kAttr), Seq(pAttr, kAttr)).foreach { partSpec =>
+      val conf = new SparkConf()
+        .set("spark.memory.offHeap.enabled", "true")
+        .set("spark.memory.offHeap.size", "64m")
+      val memMgr = new TestMemoryManager(conf)
+      memMgr.limit(64L * 1024L * 1024L)
+      val tmm = new TaskMemoryManager(memMgr, 0L)
+      assert(tmm.getTungstenMemoryMode == MemoryMode.OFF_HEAP)
+
+      val tc = new TaskContextImpl(0, 0, 0, 0L, 0, 0, tmm, new java.util.Properties(), null)
+      val proj = UnsafeProjection.create(Array[DataType](LongType, IntegerType, StringType))
+      val inputRows: Seq[UnsafeRow] = (1 to 100).flatMap { k =>
+        Seq(
+          proj(InternalRow(k.toLong, 10, UTF8String.fromString("s"))).copy(),
+          proj(InternalRow(k.toLong, 30, UTF8String.fromString("x" * 200))).copy(),
+          proj(InternalRow(k.toLong, 20, UTF8String.fromString("mid"))).copy())
+      } ++ Seq(
+        proj(InternalRow(null, 5, UTF8String.fromString("n1"))).copy(),
+        proj(InternalRow(null, 15, UTF8String.fromString("n2_" + "z" * 100))).copy())
+
+      val iter = new HashTop1LimitIterator(
+        inputRows.iterator,
+        output,
+        partSpec,
+        Seq(SortOrder(tsAttr, Descending)),
+        tc,
+        maxBytes = 8L * 1024L,
+        numOutputRows = null,
+        numFlushes = null,
+        numPassthroughRows = null,
+        peakMemory = null)
+
+      val emitted = iter.map(_.copy()).toSeq
+      tc.markTaskCompleted(None)
+      assert(tmm.cleanUpAllAllocatedMemory() == 0L, "Expected zero leaked off-heap Tungsten memory")
+
+      // Every non-null key must have emitted its true top-1 row (ts = 30), and NULL key ts = 15.
+      val byKey = emitted.groupBy(r => if (r.isNullAt(0)) None else Some(r.getLong(0)))
+      assert(byKey.size == 101)
+      (1L to 100L).foreach { k =>
+        assert(byKey(Some(k)).exists(_.getInt(1) == 30))
+      }
+      assert(byKey(None).exists(_.getInt(1) == 15))
+    }
+  }
+}

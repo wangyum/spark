@@ -49,7 +49,7 @@ import org.apache.spark.sql.execution.exchange.{
   REBALANCE_PARTITIONS_BY_COL, REPARTITION_BY_COL, REPARTITION_BY_NUM, ReusedExchangeExec,
   ShuffleExchangeExec, ShuffleExchangeLike, ValidateRequirements}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
-import org.apache.spark.sql.execution.window.{Final => FinalWindowGroupLimit, Partial => PartialWindowGroupLimit, WindowGroupLimitExec}
+import org.apache.spark.sql.execution.window.{Final => FinalWindowGroupLimit, Partial => PartialWindowGroupLimit, PartialHash => PartialHashWindowGroupLimit, WindowGroupLimitExec}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{row_number, udf}
 import org.apache.spark.sql.internal.SQLConf
@@ -1188,6 +1188,28 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
           s"the partial window group limit should be crossed:\n$newPlan")
         assert(newPlan.children.head.isInstanceOf[WindowGroupLimitExec],
           s"the limit should be rebuilt above the union:\n$newPlan")
+        assert(ValidateRequirements.validate(newPlan), s"invalid plan:\n$newPlan")
+      }
+
+      // PartialHash window group limit requires no local sort and is crossed cleanly as well.
+      val hashLimit = WindowGroupLimitExec(
+        Seq(a), Seq(SortOrder(v, Ascending)), RowNumber(), 1, PartialHashWindowGroupLimit,
+        limitUnion)
+      val hashLimited = TestPartitioningPlan(
+        children = Seq(ensureShuffle(hash(a, 2), hashLimit)),
+        required = Seq(clustered(a)),
+        output = Seq(a, v))
+      assert(ValidateRequirements.validate(hashLimited), s"invalid fixture:\n$hashLimited")
+      assert(pushDown(hashLimited).fastEquals(hashLimited),
+        "a PartialHash window group limit must not be crossed by default")
+      withLookThrough {
+        val newPlan = pushDown(hashLimited)
+        assert(numShufflesOverUnion(newPlan) === 0,
+          s"the PartialHash window group limit should be crossed:\n$newPlan")
+        assert(newPlan.children.head.isInstanceOf[WindowGroupLimitExec] &&
+          newPlan.children.head.asInstanceOf[WindowGroupLimitExec].mode ==
+            PartialHashWindowGroupLimit,
+          s"the PartialHash limit should be rebuilt above the union:\n$newPlan")
         assert(ValidateRequirements.validate(newPlan), s"invalid plan:\n$newPlan")
       }
     }

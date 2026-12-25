@@ -29,6 +29,8 @@ sealed trait WindowGroupLimitMode
 
 case object Partial extends WindowGroupLimitMode
 
+case object PartialHash extends WindowGroupLimitMode
+
 case object Final extends WindowGroupLimitMode
 
 /**
@@ -39,6 +41,9 @@ case object Final extends WindowGroupLimitMode
  * @param rankLikeFunction The function to compute row rank, should be RowNumber/Rank/DenseRank.
  * @param limit The limit for rank value.
  * @param mode The mode describes [[WindowGroupLimitExec]] before or after shuffle.
+ *             [[Partial]] operates on sorted input before shuffle, [[PartialHash]] uses a
+ *             streaming bounded hash map without requiring child ordering (for `RowNumber` with
+ *             `limit = 1`), and [[Final]] runs on sorted input after shuffle.
  * @param child The child spark plan.
  */
 case class WindowGroupLimitExec(
@@ -52,7 +57,7 @@ case class WindowGroupLimitExec(
   override def output: Seq[Attribute] = child.output
 
   override def requiredChildDistribution: Seq[Distribution] = mode match {
-    case Partial => super.requiredChildDistribution
+    case Partial | PartialHash => super.requiredChildDistribution
     case Final =>
       if (partitionSpec.isEmpty) {
         AllTuples :: Nil
@@ -61,25 +66,51 @@ case class WindowGroupLimitExec(
       }
   }
 
-  override def requiredChildOrdering: Seq[Seq[SortOrder]] =
-    Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
+  override def requiredChildOrdering: Seq[Seq[SortOrder]] = mode match {
+    case PartialHash => Seq(Nil)
+    case Partial | Final => Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
+  }
 
-  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+  override def outputOrdering: Seq[SortOrder] = mode match {
+    case PartialHash => Nil
+    case Partial | Final => child.outputOrdering
+  }
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
 
   override lazy val metrics = Map(
-    "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
+    "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows")) ++
+    (mode match {
+      case PartialHash =>
+        Map(
+          "numFlushes" -> SQLMetrics.createMetric(sparkContext, "number of hash map flushes"),
+          "numPassthroughRows" ->
+            SQLMetrics.createMetric(sparkContext, "number of pass-through rows"),
+          "peakMemory" -> SQLMetrics.createSizeMetric(sparkContext, "peak memory"))
+      case _ => Map.empty
+    })
 
   protected override def doExecute(): RDD[InternalRow] = {
-    val evaluatorFactory =
-      new WindowGroupLimitEvaluatorFactory(
-        partitionSpec,
-        orderSpec,
-        rankLikeFunction,
-        limit,
-        child.output,
-        longMetric("numOutputRows"))
+    val evaluatorFactory = mode match {
+      case PartialHash =>
+        new HashWindowGroupLimitEvaluatorFactory(
+          partitionSpec,
+          orderSpec,
+          child.output,
+          conf.windowGroupLimitHashPartialMaxBytes,
+          longMetric("numOutputRows"),
+          longMetric("numFlushes"),
+          longMetric("numPassthroughRows"),
+          longMetric("peakMemory"))
+      case Partial | Final =>
+        new WindowGroupLimitEvaluatorFactory(
+          partitionSpec,
+          orderSpec,
+          rankLikeFunction,
+          limit,
+          child.output,
+          longMetric("numOutputRows"))
+    }
 
     if (conf.usePartitionEvaluator) {
       child.execute().mapPartitionsWithEvaluator(evaluatorFactory)

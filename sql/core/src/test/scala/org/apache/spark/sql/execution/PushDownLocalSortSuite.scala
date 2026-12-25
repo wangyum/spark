@@ -18,10 +18,11 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, IsNotNull, LessThan, Literal, Rand, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, IsNotNull, LessThan, Literal, Rand, RowNumber, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.UnspecifiedDistribution
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecutionSuite, EnableAdaptiveExecutionSuite}
 import org.apache.spark.sql.execution.exchange.ValidateRequirements
+import org.apache.spark.sql.execution.window.{Partial, PartialHash, WindowGroupLimitExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.IntegerType
@@ -390,6 +391,35 @@ abstract class PushDownLocalSortSuiteBase
       assert(sorts.head.child.isInstanceOf[LocalTableScanExec])
       assert(SortOrder.orderingSatisfies(rewritten.outputOrdering, orderABC))
       assert(ValidateRequirements.validate(rewritten, UnspecifiedDistribution))
+    }
+  }
+
+  test("Plan-level: do not push a local sort across PartialHash WindowGroupLimitExec") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val c = AttributeReference("c", IntegerType)()
+    val scan = LocalTableScanExec(Seq(a, b, c), Nil, None)
+    val orderAB = SortOrder(a, Ascending) :: SortOrder(b, Ascending) :: Nil
+    val orderABC = orderAB :+ SortOrder(c, Ascending)
+
+    val partialSort = WindowGroupLimitExec(
+      Seq(a), Seq(SortOrder(b, Ascending)), RowNumber(), 1, Partial,
+      SortExec(orderAB, global = false, scan))
+    val partialHash = WindowGroupLimitExec(
+      Seq(a), Seq(SortOrder(b, Ascending)), RowNumber(), 1, PartialHash,
+      SortExec(orderAB, global = false, scan))
+
+    withSQLConf(
+        SQLConf.PUSH_DOWN_LOCAL_SORT_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_LOCAL_SORT_THROUGH_CARDINALITY_REDUCER_ENABLED.key -> "true") {
+      val pushedSort = PushDownLocalSort(SortExec(orderABC, global = false, partialSort))
+      assert(pushedSort.collect { case s: SortExec => s }.length == 1)
+      assert(ValidateRequirements.validate(pushedSort, UnspecifiedDistribution))
+
+      val unpushedHash = PushDownLocalSort(SortExec(orderABC, global = false, partialHash))
+      assert(unpushedHash.collect { case s: SortExec => s }.length == 2)
+      assert(unpushedHash.isInstanceOf[SortExec])
+      assert(ValidateRequirements.validate(unpushedHash, UnspecifiedDistribution))
     }
   }
 }

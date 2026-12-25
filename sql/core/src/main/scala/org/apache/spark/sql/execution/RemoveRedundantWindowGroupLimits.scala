@@ -17,12 +17,15 @@
 
 package org.apache.spark.sql.execution
 
+import org.apache.spark.sql.catalyst.expressions.{Ascending, SortOrder}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
-import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec}
+import org.apache.spark.sql.execution.window.{Final, Partial, PartialHash, WindowGroupLimitExec}
 
 /**
- * Remove redundant partial WindowGroupLimitExec node from the spark plan. A partial
+ * Remove redundant partial WindowGroupLimitExec node from the spark plan, and downgrade
+ * [[PartialHash]] to streaming sort-based [[Partial]] when its child already satisfies the
+ * required ordering (mirroring [[ReplaceHashWithSortAgg]]). A partial
  * WindowGroupLimitExec node is redundant when the child left behind by removing it satisfies the
  * final node's required child distribution: the partial node only pre-filters, keeping the rows
  * whose rank within its own partition is within the limit, and a partition of the final node is a
@@ -33,14 +36,27 @@ import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitEx
  */
 object RemoveRedundantWindowGroupLimits extends Rule[SparkPlan] {
 
-  def apply(plan: SparkPlan): SparkPlan = plan transform {
-    case outer @ WindowGroupLimitExec(_, _, _, _, Final, child) =>
-      val newChild = removePartialLimit(child, hasUpperSort = false)
-      if (newChild.outputPartitioning.satisfies(outer.requiredChildDistribution.head)) {
-        outer.withNewChildren(Seq(newChild))
-      } else {
-        outer
-      }
+  def apply(plan: SparkPlan): SparkPlan = {
+    // First downgrade PartialHash to Partial when its child already satisfies the required
+    // ordering, avoiding unnecessary hash map work and exposing the child's ordering upward.
+    val downgraded = plan transformUp {
+      case w @ WindowGroupLimitExec(partSpec, orderSpec, _, _, PartialHash, child)
+          if SortOrder.orderingSatisfies(
+            child.outputOrdering, partSpec.map(SortOrder(_, Ascending)) ++ orderSpec) =>
+        w.copy(mode = Partial)
+      case SortExec(sortOrder, false, w @ WindowGroupLimitExec(_, _, _, _, Partial, _), _)
+          if SortOrder.orderingSatisfies(w.outputOrdering, sortOrder) =>
+        w
+    }
+    downgraded transform {
+      case outer @ WindowGroupLimitExec(_, _, _, _, Final, child) =>
+        val newChild = removePartialLimit(child, hasUpperSort = false)
+        if (newChild.outputPartitioning.satisfies(outer.requiredChildDistribution.head)) {
+          outer.withNewChildren(Seq(newChild))
+        } else {
+          outer
+        }
+    }
   }
 
   /**
@@ -62,7 +78,7 @@ object RemoveRedundantWindowGroupLimits extends Rule[SparkPlan] {
    *                     final node ranks.
    */
   private def removePartialLimit(plan: SparkPlan, hasUpperSort: Boolean): SparkPlan = plan match {
-    case WindowGroupLimitExec(_, _, _, _, Partial, child) =>
+    case WindowGroupLimitExec(_, _, _, _, Partial | PartialHash, child) =>
       if (hasUpperSort) {
         child match {
           case sort: SortExec if !sort.global => sort.child

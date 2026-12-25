@@ -6414,6 +6414,28 @@ object SQLConf {
         "The threshold of window group limit must be -1, 0 or positive integer.")
       .createWithDefault(1000)
 
+  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED =
+    buildConf("spark.sql.execution.windowGroupLimitHashPartial.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("When true, use a streaming hash-based implementation for partial " +
+        "WindowGroupLimitExec with RowNumber and limit = 1 over non-empty partition keys, " +
+        "avoiding a map-side SortExec when the child output is not already ordered.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(true)
+
+  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES =
+    buildConf("spark.sql.execution.windowGroupLimitHashPartial.maxBytes")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("Maximum memory in bytes per task for the hash table used by hash-based partial " +
+        "WindowGroupLimitExec before flushing current top-1 rows downstream.")
+      .version("4.5.0")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ > 0, "The max bytes for hash partial window group limit must be positive.")
+      .createWithDefaultString("64m")
+
   val COLLAPSE_WINDOW_WITH_EMPTY_ORDER_SPEC_IN_CHILD =
     buildConf("spark.sql.optimizer.collapseWindowWithEmptyOrderSpecInChild")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
@@ -12268,6 +12290,12 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def windowExecBufferSpillSizeThreshold: Long = getConf(WINDOW_EXEC_BUFFER_SIZE_SPILL_THRESHOLD)
 
   def windowGroupLimitThreshold: Int = getConf(WINDOW_GROUP_LIMIT_THRESHOLD)
+
+  def windowGroupLimitHashPartialEnabled: Boolean =
+    getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED)
+
+  def windowGroupLimitHashPartialMaxBytes: Long =
+    getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES)
 
   def windowMonotonicDequeEnabled: Boolean = getConf(WINDOW_MONOTONIC_DEQUE_ENABLED)
 

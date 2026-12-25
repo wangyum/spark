@@ -885,6 +885,10 @@ object QueryExecution {
       PlanDynamicPruningFilters(sparkSession),
       PlanSubqueries(sparkSession),
       RemoveRedundantProjects,
+      // Must run before `EnsureRequirements` so `EnsureRequirements` sees `PartialHash`'s empty
+      // `requiredChildOrdering` and omits the map-side `SortExec`, while leaving already-ordered
+      // children in `Partial` mode.
+      ReplacePartialWindowGroupLimitWithHash,
       // Must run before `EnsureRequirements`, which asks a `UnionExec` what it reports: it
       // records the conf that answer depends on, so the following `StampUnionDecisions` freezes the
       // decision under the same value the exchanges were planned against.

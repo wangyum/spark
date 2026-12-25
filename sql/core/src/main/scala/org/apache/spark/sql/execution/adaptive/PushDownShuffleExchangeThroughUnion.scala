@@ -37,7 +37,7 @@ import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, EnsureRequirements, Exchange, PartitioningOrigin, REPARTITION_BY_COL, REPARTITION_BY_NUM, ShuffleExchangeExec, ShuffleExchangeLike, ValidateRequirements}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, ShuffledJoin}
-import org.apache.spark.sql.execution.window.{Partial => PartialWindowGroupLimit, WindowGroupLimitExec}
+import org.apache.spark.sql.execution.window.{Partial => PartialWindowGroupLimit, PartialHash => PartialHashWindowGroupLimit, WindowGroupLimitExec}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -1059,7 +1059,7 @@ case class PushDownShuffleExchangeThroughUnion(
         aggregate.aggregateExpressions.forall(_.mode == PartialAggregate) &&
         aggregate.expressions.forall(_.deterministic)
     case limit: WindowGroupLimitExec =>
-      limit.mode == PartialWindowGroupLimit
+      limit.mode == PartialWindowGroupLimit || limit.mode == PartialHashWindowGroupLimit
     case _ => false
   }
 

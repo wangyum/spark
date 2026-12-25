@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, AttributeSet, SortOrder}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.window.{WindowExecBase, WindowGroupLimitExec}
+import org.apache.spark.sql.execution.window.{PartialHash, WindowExecBase, WindowGroupLimitExec}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -141,7 +141,7 @@ object PushDownLocalSort extends Rule[SparkPlan] {
     // saved sort. Only cross them when explicitly enabled. `FilterExec` additionally needs the
     // determinism guard, for the same reason as the project above.
     case f: FilterExec => throughCardinalityReducer && f.condition.deterministic
-    case _: WindowGroupLimitExec => throughCardinalityReducer
+    case w: WindowGroupLimitExec => throughCardinalityReducer && w.mode != PartialHash
     // Pushing a wider sort under a window refines the input order the window sees within ties of
     // its own `ORDER BY`. For order-sensitive window functions (`first_value`/`last_value`/
     // `collect_list`, `lead`/`lag`, `ROWS`-frame aggregates) that can change the result -- but only
