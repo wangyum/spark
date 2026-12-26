@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{SparkStrategy => Strategy}
-import org.apache.spark.sql.execution.aggregate.{AggUtils, HashAggregateExec, PartialCount}
+import org.apache.spark.sql.execution.aggregate.{AggUtils, HashAggregateExec, PartialAggregate}
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, WriteFiles, WriteFilesExec}
@@ -620,18 +620,20 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    */
   object Aggregation extends Strategy {
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-      case PartialCount(child, count) =>
-        val partialCount = aggregate.Count(Literal(1)).toAggregateExpression()
-          .copy(mode = aggregate.Partial)
+      case PartialAggregate(groupingExpressions, aggFunctions, filters, resultExpressions, child) =>
+        val aggregateExpressions = aggFunctions.zip(filters).map { case (fn, filter) =>
+          aggregate.AggregateExpression(
+            fn, aggregate.Partial, isDistinct = false, filter = filter)
+        }
         Seq(HashAggregateExec(
           requiredChildDistributionExpressions = None,
           isStreaming = false,
           numShufflePartitions = None,
-          groupingExpressions = child.output.distinctBy(_.exprId),
-          aggregateExpressions = Seq(partialCount),
-          aggregateAttributes = partialCount.aggregateFunction.aggBufferAttributes,
+          groupingExpressions = groupingExpressions,
+          aggregateExpressions = aggregateExpressions,
+          aggregateAttributes = resultExpressions.drop(groupingExpressions.length),
           initialInputBufferOffset = 0,
-          resultExpressions = child.output :+ count,
+          resultExpressions = resultExpressions,
           child = planLater(child)))
 
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)

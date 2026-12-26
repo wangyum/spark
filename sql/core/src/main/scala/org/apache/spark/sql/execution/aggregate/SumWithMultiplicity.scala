@@ -80,4 +80,8 @@ private[sql] object SumWithMultiplicity {
     }
     result
   }
+
+  def throwLongOverflow(unused: Boolean, context: QueryContext): Long = {
+    throw ExecutionErrors.arithmeticOverflowError("long overflow", "try_add", context)
+  }
 }

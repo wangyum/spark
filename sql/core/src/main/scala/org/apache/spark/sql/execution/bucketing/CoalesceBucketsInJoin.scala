@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, PartitioningCollection}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
-import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, PartialCount}
+import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, PartialAggregate}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, BroadcastRangeJoinExec, ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 
 /**
@@ -135,7 +135,7 @@ object ExtractJoinWithBuckets {
     plan match {
       case f: FilterExec => findBucketedScan(f.child)
       case p: ProjectExec => findBucketedScan(p.child)
-      case a: BaseAggregateExec if a.logicalLink.exists(_.isInstanceOf[PartialCount]) =>
+      case a: BaseAggregateExec if a.logicalLink.exists(_.isInstanceOf[PartialAggregate]) =>
         findBucketedScan(a.child)
       case j: BroadcastHashJoinExec =>
         findBucketedScan(streamedSide(j.buildSide, j.left, j.right))

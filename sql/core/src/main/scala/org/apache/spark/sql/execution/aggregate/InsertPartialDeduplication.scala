@@ -19,13 +19,14 @@ package org.apache.spark.sql.execution.aggregate
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftAnti, LeftSemi}
+import org.apache.spark.sql.catalyst.plans._
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.EXCHANGE
-import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SortExec, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
-import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec}
-import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SortExec, SparkPlan, UnionExec}
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.joins._
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperator
 
 /**
@@ -33,7 +34,6 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOpera
  * The row schema is unchanged, so a materialized shuffle can still stand in for its logical input.
  */
 object InsertPartialDeduplication extends Rule[SparkPlan] {
-  private val supportedJoinTypes = Set[JoinType](Inner, LeftSemi, LeftAnti)
 
   override def apply(plan: SparkPlan): SparkPlan = {
     if (!conf.pushPartialAggregationThroughJoinEnabled || !conf.useHashAggregation ||
@@ -45,26 +45,37 @@ object InsertPartialDeduplication extends Rule[SparkPlan] {
     val candidates = mutable.HashSet.empty[SparkPlan]
     val protectedShuffles = mutable.HashSet.empty[SparkPlan]
 
+    def protectStage(stage: ShuffleQueryStageExec): Unit = {
+      protectedShuffles += stage.canonicalized
+      protectedShuffles += stage.plan.canonicalized
+      protectedShuffles += stage.shuffle.canonicalized
+    }
+
     def visit(p: SparkPlan, setInput: Boolean, belowJoin: Boolean): Unit = p match {
       case s: ShuffleExchangeExec if s.shuffleOrigin == ENSURE_REQUIREMENTS =>
         val keys = s.child.output.distinctBy(_.exprId)
-        if (setInput && belowJoin && !s.child.isInstanceOf[BaseAggregateExec] &&
+        if (setInput && belowJoin && !alreadyDeduplicated(s.child) &&
             PushPartialAggregationThroughJoin.canGroupIdenticalRows(keys) &&
-            PushPartialAggregationThroughJoin.shouldReduce(s.child.logicalLink, keys)) {
+            PushPartialAggregationThroughJoin.shouldReduce(logicalInputOf(s.child), keys)) {
           candidates += s.canonicalized
         } else {
           protectedShuffles += s.canonicalized
         }
         visit(s.child, setInput, belowJoin)
+      case r: ReusedExchangeExec =>
+        protectedShuffles += r.child.canonicalized
       case stage: ShuffleQueryStageExec =>
-        protectedShuffles += stage.canonicalized
+        protectStage(stage)
+      case r: AQEShuffleReadExec =>
+        visit(r.child, setInput, belowJoin)
       case a: BaseAggregateExec if a.aggregateExpressions.isEmpty &&
           a.groupingExpressions.nonEmpty && a.expressions.forall(_.deterministic) =>
         visit(a.child, setInput = true, belowJoin = false)
       case j: BaseJoinExec if supportsSetInput(j) =>
         visit(j.left, setInput, belowJoin = true)
-        visit(j.right, setInput || j.joinType == LeftSemi || j.joinType == LeftAnti,
-          belowJoin = true)
+        visit(j.right, setInput || isRightSetInput(j.joinType), belowJoin = true)
+      case u: UnionExec =>
+        u.children.foreach(visit(_, setInput, belowJoin))
       case p: ProjectExec if p.projectList.forall(_.deterministic) =>
         visit(p.child, setInput, belowJoin)
       case f: FilterExec if f.condition.deterministic =>
@@ -83,7 +94,8 @@ object InsertPartialDeduplication extends Rule[SparkPlan] {
     plan.subqueriesAll.foreach { subquery =>
       subquery.foreach {
         case s: ShuffleExchangeExec => protectedShuffles += s.canonicalized
-        case stage: ShuffleQueryStageExec => protectedShuffles += stage.canonicalized
+        case r: ReusedExchangeExec => protectedShuffles += r.child.canonicalized
+        case stage: ShuffleQueryStageExec => protectStage(stage)
         case _ =>
       }
     }
@@ -105,9 +117,31 @@ object InsertPartialDeduplication extends Rule[SparkPlan] {
     }
   }
 
+  private def logicalInputOf(plan: SparkPlan): Option[LogicalPlan] = plan match {
+    case r: AQEShuffleReadExec => r.logicalLink.orElse(r.child.logicalLink)
+    case other => other.logicalLink
+  }
+
+  private def alreadyDeduplicated(plan: SparkPlan): Boolean = plan match {
+    case _: BaseAggregateExec => true
+    case ProjectExec(_, _: BaseAggregateExec) => true
+    case _ => false
+  }
+
+  private def isRightSetInput(joinType: JoinType): Boolean = joinType match {
+    case LeftSemi | LeftAnti | _: ExistenceJoin => true
+    case _ => false
+  }
+
   private def supportsSetInput(join: BaseJoinExec): Boolean = join match {
-    case _: SortMergeJoinExec | _: ShuffledHashJoinExec | _: BroadcastHashJoinExec =>
-      supportedJoinTypes.contains(join.joinType) && join.expressions.forall(_.deterministic)
+    case _: SortMergeJoinExec | _: ShuffledHashJoinExec | _: BroadcastHashJoinExec |
+         _: BroadcastNestedLoopJoinExec | _: CartesianProductExec =>
+      val supportedType = join.joinType match {
+        case Inner | LeftOuter | RightOuter | FullOuter | Cross |
+             LeftSemi | LeftAnti | _: ExistenceJoin => true
+        case _ => false
+      }
+      supportedType && join.expressions.forall(_.deterministic)
     case _ => false
   }
 }
