@@ -425,6 +425,48 @@ class PushPartialAggregationThroughJoinSuite
     assert(e.getCondition == "ARITHMETIC_OVERFLOW")
   }
 
+  test("outer shuffle join gets opposite-side PartialCount ahead of inner joins without CBO") {
+    // Models Q24a/Q24b under CBO_OFF ratio=1.0: fact JOIN inner_pk (SMJ) JOIN outer_dup (SMJ).
+    // outer_dup must claim the multiplicity slot rather than being preempted by inner_pk.
+    withTempView("ss", "sr", "ca") {
+      spark.range(0, 200, 1, 2).selectExpr(
+        "id % 200 AS ticket", "id % 4 AS zip", "cast((id % 7) + 1.00 as decimal(7, 2)) AS net_paid")
+        .createOrReplaceTempView("ss")
+      spark.range(0, 200, 1, 2).selectExpr("id % 200 AS sr_ticket")
+        .createOrReplaceTempView("sr")
+      spark.range(0, 400, 1, 2).selectExpr("id % 4 AS ca_zip", "id % 2 AS ca_state")
+        .createOrReplaceTempView("ca")
+
+      val query = """
+        |SELECT ca.ca_state, SUM(ss.net_paid)
+        |FROM ss
+        |JOIN sr ON ss.ticket = sr.sr_ticket
+        |JOIN ca ON ss.zip = ca.ca_zip
+        |GROUP BY ca.ca_state
+        |""".stripMargin
+
+      withSQLConf(
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+        val baseline = withSQLConf(reductionRatio -> "0.0") {
+          val df = sql(query)
+          (df.collect().toSeq, joinOutputRows(df))
+        }
+        withSQLConf(reductionRatio -> "1.0") {
+          val df = sql(query)
+          checkAnswer(df, baseline._1)
+          val counted = partialAggs(df).filter(_.output.exists(_.name == "multiplicity"))
+          assert(counted.size == 1)
+          assert(counted.head.output.exists(_.name == "ca_zip"),
+            s"Expected outer dimension ca to get PartialCount, got:\n${counted.mkString("\n")}")
+          assert(joinOutputRows(df) < baseline._2 / 10)
+        }
+      }
+    }
+  }
+
   test("TPC-DS SF100 CBO plans push partial aggregation and dedup at ratio 0.5") {
     val tableNames = Seq(
       "store_sales", "catalog_sales", "web_sales", "store_returns",
@@ -482,6 +524,13 @@ class PushPartialAggregationThroughJoinSuite
           if (q == "q24a" || q == "q24b") {
             assert(pushed.exists(_.output.exists(_.name == "multiplicity")),
               s"Expected opposite-side PartialCount in $q")
+            withSQLConf(SQLConf.CBO_ENABLED.key -> "false", reductionRatio -> "1.0") {
+              val noCbo = sql(readTpcds(dir, q))
+              val counted = partialAggs(noCbo).filter(_.output.exists(_.name == "multiplicity"))
+              assert(counted.exists(_.output.exists(_.name == "ca_zip")),
+                s"Expected customer_address PartialCount in $q under CBO_OFF 1.0, got:\n" +
+                  counted.mkString("\n"))
+            }
           }
         }
 

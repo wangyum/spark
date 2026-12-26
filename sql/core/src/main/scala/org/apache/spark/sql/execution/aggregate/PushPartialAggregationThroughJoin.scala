@@ -435,20 +435,37 @@ object PushPartialAggregationThroughJoin
       var leftOutcome: Option[PushOutcome] = None
       var rightOutcome: Option[PushOutcome] = None
 
-      if (leftEligibleSame || canDescendLeftCount) {
+      // Prefer opposite-side PartialCount at the outermost inner shuffle/expanding boundary before
+      // descending into the same-side branch, so an inner join side cannot preempt the single
+      // multiplicity slot from an outer fanout-reducing dimension (e.g., Q24a/b without CBO).
+      if (join.joinType == Inner && isBoundary && allowCount) {
+        if (leftEligibleSame && !rightEligibleSame && (!rightIsBuild || isExpanding)) {
+          rightOutcome = tryBuildCount(join.right)
+        } else if (rightEligibleSame && !leftEligibleSame && (!leftIsBuild || isExpanding)) {
+          leftOutcome = tryBuildCount(join.left)
+        }
+      }
+
+      val childAllowCount = allowCount &&
+        leftOutcome.forall(_.multiplicity.isEmpty) &&
+        rightOutcome.forall(_.multiplicity.isEmpty)
+
+      if (leftOutcome.isEmpty && (leftEligibleSame || canDescendLeftCount)) {
         leftOutcome = pushJoinTree(
           join.left, leftNeeded, allowStop = isBoundary,
-          allowSameSide = leftEligibleSame, allowCount = allowCount)
+          allowSameSide = leftEligibleSame, allowCount = childAllowCount)
       }
-      if ((rightEligibleSame && leftOutcome.forall(_.sameSide.isEmpty)) ||
-          (canDescendRightCount && leftOutcome.forall(_.multiplicity.isEmpty))) {
+      if (rightOutcome.isEmpty &&
+          ((rightEligibleSame && leftOutcome.forall(_.sameSide.isEmpty)) ||
+            (canDescendRightCount && leftOutcome.forall(_.multiplicity.isEmpty)))) {
         rightOutcome = pushJoinTree(
           join.right, rightNeeded, allowStop = isBoundary,
           allowSameSide = rightEligibleSame && leftOutcome.forall(_.sameSide.isEmpty),
-          allowCount = allowCount && leftOutcome.forall(_.multiplicity.isEmpty))
+          allowCount = childAllowCount && leftOutcome.forall(_.multiplicity.isEmpty))
       }
 
-      // Opposite-side PartialCount on a non-build side of an inner shuffle/expanding join.
+      // Opposite-side PartialCount on a non-build side of an inner shuffle/expanding join when
+      // neither side already claimed multiplicity above or during descent.
       val hasMultiplicity = leftOutcome.exists(_.multiplicity.isDefined) ||
         rightOutcome.exists(_.multiplicity.isDefined)
       if (join.joinType == Inner && isBoundary && allowCount && !hasMultiplicity) {
