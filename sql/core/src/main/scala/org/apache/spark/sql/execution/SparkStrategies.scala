@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{SparkStrategy => Strategy}
-import org.apache.spark.sql.execution.aggregate.AggUtils
+import org.apache.spark.sql.execution.aggregate.{AggUtils, HashAggregateExec, PartialCount}
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, WriteFiles, WriteFilesExec}
@@ -619,26 +619,20 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    * Used to plan the aggregate operator for expressions based on the AggregateFunction2 interface.
    */
   object Aggregation extends Strategy {
-    private def normalizeGroupingExpressions(
-        groupingExpressions: Seq[NamedExpression]): Seq[NamedExpression] = {
-      // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here because
-      // `groupingExpressions` is not extracted during logical phase.
-      groupingExpressions.map { e =>
-        NormalizeFloatingNumbers.normalize(e) match {
-          case n: NamedExpression => n
-          // Keep the name of the original expression.
-          case other => Alias(other, e.name)(exprId = e.exprId)
-        }
-      }
-    }
-
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-      case pa: PartialAggregate =>
-        AggUtils.planPartialAggregate(
-          normalizeGroupingExpressions(pa.groupingExpressions),
-          pa.aggregateExpressions,
-          pa.bufferAttributes,
-          planLater(pa.child))
+      case PartialCount(child, count) =>
+        val partialCount = aggregate.Count(Literal(1)).toAggregateExpression()
+          .copy(mode = aggregate.Partial)
+        Seq(HashAggregateExec(
+          requiredChildDistributionExpressions = None,
+          isStreaming = false,
+          numShufflePartitions = None,
+          groupingExpressions = child.output.distinctBy(_.exprId),
+          aggregateExpressions = Seq(partialCount),
+          aggregateAttributes = partialCount.aggregateFunction.aggBufferAttributes,
+          initialInputBufferOffset = 0,
+          resultExpressions = child.output :+ count,
+          child = planLater(child)))
 
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
         if !aggExpressions.exists(ae => ae.aggregateFunction.isInstanceOf[PythonUDAF] ||
@@ -661,7 +655,15 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
             "You hit a query analyzer bug. Please report your query to Spark user mailing list.")
         }
 
-        val normalizedGroupingExpressions = normalizeGroupingExpressions(groupingExpressions)
+        // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here because
+        // `groupingExpressions` is not extracted during logical phase.
+        val normalizedGroupingExpressions = groupingExpressions.map { e =>
+          NormalizeFloatingNumbers.normalize(e) match {
+            case n: NamedExpression => n
+            // Keep the name of the original expression.
+            case other => Alias(other, e.name)(exprId = e.exprId)
+          }
+        }
 
         val aggregateOperator =
           if (functionsWithDistinct.isEmpty) {
@@ -715,9 +717,16 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
 
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
           if aggExpressions.forall(_.aggregateFunction.isInstanceOf[PythonAggregate]) =>
-        // Without this, 0.0/-0.0 (and distinct NaN bit patterns) would split one logical group
-        // across output rows.
-        val normalizedGroupingExpressions = normalizeGroupingExpressions(groupingExpressions)
+        // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here because
+        // `groupingExpressions` is not extracted during logical phase. Without this, 0.0/-0.0 (and
+        // distinct NaN bit patterns) would split one logical group across output rows.
+        val normalizedGroupingExpressions = groupingExpressions.map { e =>
+          NormalizeFloatingNumbers.normalize(e) match {
+            case n: NamedExpression => n
+            // Keep the name of the original expression.
+            case other => Alias(other, e.name)(exprId = e.exprId)
+          }
+        }
         Seq(execution.python.PythonIncrementalAggregateExec.plan(
           normalizedGroupingExpressions,
           aggExpressions,

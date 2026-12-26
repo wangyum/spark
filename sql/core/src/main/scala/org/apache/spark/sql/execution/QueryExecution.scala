@@ -907,8 +907,7 @@ object QueryExecution {
       // of adjacent partial and final aggregate into a single `Complete` mode aggregate, which
       // `ReplaceHashWithSortAgg` can then replace with a sort aggregate when the ordering allows.
       CombineAdjacentAggregation,
-      // Insert map-side deduplication below `ENSURE_REQUIREMENTS` shuffles inside duplicate-
-      // agnostic join subtrees before `ReplaceHashWithSortAgg` can upgrade sorted inputs.
+      // Inspect the actual join shuffles before inserting partition-local deduplication.
       InsertPartialDeduplication,
       // `ReplaceHashWithSortAgg` needs to be added after `EnsureRequirements` to guarantee the
       // sort order of each node is checked to be valid.

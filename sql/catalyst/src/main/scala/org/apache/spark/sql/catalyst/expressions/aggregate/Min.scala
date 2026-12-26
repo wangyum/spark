@@ -39,8 +39,7 @@ import org.apache.spark.sql.types._
   """,
   group = "agg_funcs",
   since = "1.0.0")
-case class Min(child: Expression)
-  extends DeclarativeAggregate with UnaryLike[Expression] with SplittableAggregate {
+case class Min(child: Expression) extends DeclarativeAggregate with UnaryLike[Expression] {
 
   override def nullable: Boolean = true
 

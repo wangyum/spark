@@ -4282,17 +4282,11 @@ object SQLConf {
   val PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO =
     buildConf("spark.sql.optimizer.pushPartialAggregationThroughJoin.maxReductionRatio")
       .internal()
-      .doc("Controls map-side partial aggregation pushdown below equi-joins (logical algebraic " +
-        "pushdown) and map-side partial deduplication before shuffle exchanges inside " +
-        "duplicate-agnostic join subtrees (LeftSemi/LeftAnti right sides, DISTINCT, and " +
-        "idempotent aggregates). Values <= 0.0 disable this optimization (default: 0.0). Values " +
-        "in (0.0, 1.0] enable it and set the maximum estimated per-partition group reduction " +
-        "ratio (estimated per-partition output groups / input rows) required for CBO to push; " +
-        "values strictly below 1.0 also require the estimated ratio to stay below the unique-key " +
-        "error band (1 - spark.sql.statistics.ndv.maxError) and the UnsafeRow byte-width " +
-        "break-even. Enabling 'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled' " +
-        "alongside this setting is strongly recommended (especially when CBO is off or column " +
-        "statistics are unavailable) so non-reducing partitions pass rows through at runtime.")
+      .doc("Controls partition-local aggregation below joins. Values <= 0.0 disable it. " +
+        "Values in (0.0, 1.0) require the estimated global group count divided by the " +
+        "input row count to be at most the given ratio. A value of 1.0 permits candidates " +
+        "without column statistics. The actual reduction depends on the distribution of keys " +
+        "across input partitions.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
