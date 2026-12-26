@@ -55,8 +55,8 @@ object InsertPartialDeduplication extends Rule[SparkPlan] {
       case s: ShuffleExchangeExec if s.shuffleOrigin == ENSURE_REQUIREMENTS =>
         val keys = s.child.output.distinctBy(_.exprId)
         if (setInput && belowJoin && !alreadyDeduplicated(s.child) &&
-            PushPartialAggregationThroughJoin.canGroupIdenticalRows(keys) &&
-            PushPartialAggregationThroughJoin.shouldReduce(logicalInputOf(s.child), keys)) {
+            PartialAggregationEstimator.canGroupIdenticalRows(keys) &&
+            PartialAggregationEstimator.shouldReduce(logicalInputOf(s.child), keys, conf)) {
           candidates += s.canonicalized
         } else {
           protectedShuffles += s.canonicalized
