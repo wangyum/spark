@@ -1742,7 +1742,6 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
     }.sum
 
   private def pushedPartialAggConfs(wholeStage: Boolean): Seq[(String, String)] = Seq(
-    SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "true",
     SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key -> "1.0",
     SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
     SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> s"$wholeStage",
@@ -1768,7 +1767,7 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
         val reference = withSQLConf(
           SQLConf.ANSI_ENABLED.key -> s"$ansi",
           SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
-          SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "false") {
+          SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key -> "0.0") {
           spark.sql(query).collect().toSeq
         }
         withSQLConf(
@@ -1809,7 +1808,7 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
       val semiQ = "SELECT l.id FROM semi_hc_l l LEFT SEMI JOIN semi_hc_r r ON l.id = r.id"
       val semiRef = withSQLConf(
         SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
-        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "false") {
+        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key -> "0.0") {
         spark.sql(semiQ).collect().toSeq
       }
       Seq(true, false).foreach { wholeStage =>
@@ -1842,7 +1841,7 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
       val lcRef = withSQLConf(
         SQLConf.ANSI_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
-        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "false") {
+        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key -> "0.0") {
         spark.sql(lcQuery).collect().toSeq
       }
       withSQLConf(

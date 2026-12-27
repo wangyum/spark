@@ -70,19 +70,14 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       ansi: Boolean = true,
       broadcastThreshold: Long = -1L,
       extra: Seq[(String, String)] = Nil)(f: => T): T = {
-    val pushConfs = if (ratio > 0.0) {
-      Seq(
-        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "true",
-        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key -> s"$ratio")
-    } else {
-      Seq(SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "false")
-    }
     withSQLConf(
       (Seq(
         SQLConf.CBO_ENABLED.key -> "true",
         SQLConf.PLAN_CHANGE_VALIDATION_NULLABILITY.key -> "true",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-        SQLConf.ANSI_ENABLED.key -> s"$ansi") ++ pushConfs ++ extra): _*)(f)
+        SQLConf.ANSI_ENABLED.key -> s"$ansi",
+        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key ->
+          s"$ratio") ++ extra): _*)(f)
   }
 
   private def saveAnalyzedTable(df: DataFrame, name: String): Unit = {
@@ -532,7 +527,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         }
         val pushedShuffles = postJoinShuffles(dfFpKey)
         val baseShuffles = withSQLConf(
-          SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "false") {
+          SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key -> "0.0") {
           postJoinShuffles(sql(fpGroupKeyQ))
         }
         assert(pushedShuffles === baseShuffles)
@@ -2223,7 +2218,6 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     val tableNames = Seq(
       "store_sales", "catalog_sales", "web_sales", "store_returns",
       "customer", "customer_address", "customer_demographics", "date_dim", "item", "store")
-    val enabledKey = SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key
     val ratioKey = SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key
 
     def isPureCountOne(pa: PartialAggregate): Boolean =
@@ -2254,7 +2248,6 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         SQLConf.CBO_ENABLED.key -> "true",
         SQLConf.JOIN_REORDER_ENABLED.key -> "false",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> (10L * 1024 * 1024).toString,
-        enabledKey -> "true",
         ratioKey -> "0.5") {
         // Logical pushdown queries (same-side and opposite-side).
         val aggQueries = Seq(

@@ -4293,33 +4293,24 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
-  val PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED =
-    buildConf("spark.sql.optimizer.pushPartialAggregationThroughJoin.enabled")
-      .internal()
-      .doc("When true, pushes map-side partial aggregations and duplicate-agnostic partial " +
-        "deduplications below shuffle or expanding joins while preserving broadcast and DPP " +
-        "reuse. Disabled by default.")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .booleanConf
-      .createWithDefault(false)
-
   val PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO =
     buildConf("spark.sql.optimizer.pushPartialAggregationThroughJoin.maxReductionRatio")
       .internal()
-      .doc("Maximum estimated group reduction ratio (estimated output groups / input rows, in " +
-        "(0.0, 1.0]) required for CBO to push a map-side partial aggregation below a join when " +
-        s"'${PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key}' is true. Values in (0.0, 1.0) " +
-        "require CBO column statistics (except small asymmetric opposite-side multiplicity " +
-        "counting when adaptive partial aggregation is enabled) and stay below the unique-key " +
-        "error band (1 - spark.sql.statistics.ndv.maxError). A value of 1.0 permits candidates " +
-        "without column statistics while still rejecting inputs proven unique by statistics.")
+      .doc("Controls map-side partial aggregation and pre-shuffle deduplication below joins. " +
+        "Values <= 0.0 disable it (default). Values in (0.0, 1.0) require CBO column statistics " +
+        "proving the estimated group reduction ratio (estimated output groups / input rows) is " +
+        "at most the given ratio and below the unique-key error band " +
+        "(1 - spark.sql.statistics.ndv.maxError); without column statistics, opposite-side " +
+        "multiplicity counting is still permitted on small leaf inputs of asymmetric inner " +
+        "shuffle joins when adaptive partial aggregation is enabled. A value of 1.0 permits " +
+        "candidates without column statistics while still rejecting inputs proven unique by " +
+        "statistics.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
-      .checkValue(v => v.isFinite && v > 0.0 && v <= 1.0,
-        "The max reduction ratio must be finite and in (0.0, 1.0].")
-      .createWithDefault(0.5)
+      .checkValue(v => v.isFinite && v <= 1.0,
+        "The max reduction ratio must be finite and at most 1.0 (<= 0.0 disables).")
+      .createWithDefault(0.0)
 
   val REMOVE_REDUNDANT_PROJECTS_ENABLED = buildConf("spark.sql.execution.removeRedundantProjects")
     .internal()
@@ -12398,11 +12389,11 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def starSchemaFTRatio: Double = getConf(STARSCHEMA_FACT_TABLE_RATIO)
 
-  def pushPartialAggregationThroughJoinEnabled: Boolean =
-    getConf(PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED)
-
   def pushPartialAggregationThroughJoinMaxReductionRatio: Double =
     getConf(PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO)
+
+  def pushPartialAggregationThroughJoinEnabled: Boolean =
+    pushPartialAggregationThroughJoinMaxReductionRatio > 0.0
 
   def supportQuotedRegexColumnName: Boolean = getConf(SUPPORT_QUOTED_REGEX_COLUMN_NAME)
 

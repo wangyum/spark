@@ -39,19 +39,14 @@ class PushPartialAggregationThroughJoinSuite
       ansi: Boolean = true,
       broadcastThreshold: Long = -1L,
       extra: Seq[(String, String)] = Nil)(f: => Unit): Unit = {
-    val pushConfs = if (ratio > 0.0) {
-      Seq(
-        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "true",
-        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key -> s"$ratio")
-    } else {
-      Seq(SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key -> "false")
-    }
     withSQLConf(
       (Seq(
         SQLConf.CBO_ENABLED.key -> "true",
         SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
-        SQLConf.ANSI_ENABLED.key -> s"$ansi") ++ pushConfs ++ extra): _*)(f)
+        SQLConf.ANSI_ENABLED.key -> s"$ansi",
+        SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key ->
+          s"$ratio") ++ extra): _*)(f)
   }
 
   private def applyPushRules(plan: LogicalPlan): LogicalPlan =
@@ -729,14 +724,21 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO validates range (0.0, 1.0]") {
-    Seq(Double.NegativeInfinity, Double.PositiveInfinity, Double.NaN, -1.0, 0.0, 1.1).foreach {
-      bad =>
-        intercept[IllegalArgumentException] {
-          withSQLConf(
-            SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key ->
-              bad.toString) {}
-        }
+  test("PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO validates finite <= 1.0") {
+    Seq(Double.NegativeInfinity, Double.PositiveInfinity, Double.NaN, 1.1).foreach { bad =>
+      intercept[IllegalArgumentException] {
+        withSQLConf(
+          SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key ->
+            bad.toString) {}
+      }
+    }
+    Seq(-1.0, 0.0).foreach { disabled =>
+      withPushConf(ratio = disabled) {
+        assert(!SQLConf.get.pushPartialAggregationThroughJoinEnabled)
+        val q = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
+          .groupBy($"y")(sum($"c").as("s")).analyze
+        assert(partialAggs(Optimize.execute(q)).isEmpty)
+      }
     }
   }
 

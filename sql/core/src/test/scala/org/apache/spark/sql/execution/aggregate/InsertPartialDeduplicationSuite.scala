@@ -29,14 +29,13 @@ import org.apache.spark.sql.test.SharedSparkSession
 
 class InsertPartialDeduplicationSuite
     extends QueryTest with SharedSparkSession with AdaptiveSparkPlanHelper {
-  private val enabledConf = SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key
   private val reductionRatio = SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key
 
   private def withPushDisabled[T](f: => T): T =
-    withSQLConf(enabledConf -> "false")(f)
+    withSQLConf(reductionRatio -> "0.0")(f)
 
   private def withPushRatio[T](ratio: String)(f: => T): T =
-    withSQLConf(enabledConf -> "true", reductionRatio -> ratio)(f)
+    withSQLConf(reductionRatio -> ratio)(f)
 
   private def withJoinConf(aqe: Boolean)(f: => Unit): Unit = {
     withSQLConf(
@@ -284,7 +283,6 @@ class InsertPartialDeduplicationSuite
       withJoinConf(aqe = false) {
         val expected = withPushDisabled { sql(query).collect().toSeq }
         withSQLConf(
-          enabledConf -> "true",
           reductionRatio -> "1.0",
           SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
           val df = sql(query)
