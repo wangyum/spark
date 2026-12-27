@@ -53,7 +53,15 @@ private[aggregate] object PartialAggregationEstimator {
         join.children.flatMap(_.stats.rowCount).maxOption.exists(maxCnt => joinCnt > maxCnt * 2)
       }
 
-  def shouldReduce(input: Option[LogicalPlan], keys: Seq[Attribute], conf: SQLConf): Boolean = {
+  private val SMALL_COUNT_BROADCAST_MULTIPLIER = 8L
+  private val SMALL_COUNT_MIN_ASYMMETRY_FACTOR = 100L
+  private val DEFAULT_SMALL_COUNT_BASE_BYTES = 10L * 1024 * 1024
+
+  def shouldReduce(
+      input: Option[LogicalPlan],
+      keys: Seq[Attribute],
+      conf: SQLConf,
+      allowNoStatsFallback: Boolean = false): Boolean = {
     val ratio = conf.pushPartialAggregationThroughJoinMaxReductionRatio
     val matchingInput = input.filter(p => AttributeSet(keys).subsetOf(p.outputSet))
     if (isAlreadyUnique(matchingInput, keys)) {
@@ -64,8 +72,40 @@ private[aggregate] object PartialAggregationEstimator {
       val uniqueBand = 1.0 - conf.ndvMaxError
       estimatedRatio.forall(_ < uniqueBand)
     } else {
-      estimatedRatio.exists(_ <= ratio)
+      estimatedRatio.map(_ <= ratio).getOrElse(allowNoStatsFallback)
     }
+  }
+
+  /**
+   * Without column statistics (e.g. CBO disabled), allow opposite-side `PartialCount` only on a
+   * small leaf scan joining against a much larger shuffle partner when runtime pass-through
+   * (`adaptivePartialAggregation`) is enabled. A non-reducing side adds negligible work and passes
+   * through at runtime, whereas a duplicating dimension (such as TPC-DS Q24a/Q24b
+   * `customer_address`) avoids large join fanout and can shrink below the broadcast threshold.
+   */
+  def canSpeculateSmallCount(
+      side: LogicalPlan,
+      otherSide: LogicalPlan,
+      isShuffleJoin: Boolean,
+      conf: SQLConf): Boolean = {
+    if (!isShuffleJoin || !conf.adaptivePartialAggregationEnabled || !isSimpleScanSubtree(side)) {
+      return false
+    }
+    val baseThreshold =
+      if (conf.autoBroadcastJoinThreshold > 0) conf.autoBroadcastJoinThreshold
+      else DEFAULT_SMALL_COUNT_BASE_BYTES
+    val maxSideBytes = BigInt(baseThreshold) * SMALL_COUNT_BROADCAST_MULTIPLIER
+    val sideBytes = side.stats.sizeInBytes
+    val otherBytes = otherSide.stats.sizeInBytes
+    sideBytes > 0 && sideBytes <= maxSideBytes &&
+      otherBytes >= sideBytes * SMALL_COUNT_MIN_ASYMMETRY_FACTOR
+  }
+
+  private def isSimpleScanSubtree(plan: LogicalPlan): Boolean = plan match {
+    case _: LeafNode => true
+    case Project(_, child) => isSimpleScanSubtree(child)
+    case Filter(_, child) => isSimpleScanSubtree(child)
+    case _ => false
   }
 
   private def isAlreadyUnique(input: Option[LogicalPlan], keys: Seq[Attribute]): Boolean = {

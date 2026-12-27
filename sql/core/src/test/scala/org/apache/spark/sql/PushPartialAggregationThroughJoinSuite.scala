@@ -524,12 +524,47 @@ class PushPartialAggregationThroughJoinSuite
           if (q == "q24a" || q == "q24b") {
             assert(pushed.exists(_.output.exists(_.name == "multiplicity")),
               s"Expected opposite-side PartialCount in $q")
-            withSQLConf(SQLConf.CBO_ENABLED.key -> "false", reductionRatio -> "1.0") {
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+              reductionRatio -> "0.5") {
+              val noCboHalf = sql(readTpcds(dir, q))
+              val pas = partialAggs(noCboHalf)
+              assert(pas.nonEmpty && pas.forall(_.output.exists(_.name == "multiplicity")),
+                s"Expected only opposite-side PartialCount in $q under CBO_OFF 0.5, got:\n" +
+                  pas.mkString("\n"))
+              assert(pas.exists(_.output.exists(_.name == "ca_zip")),
+                s"Expected customer_address PartialCount in $q under CBO_OFF 0.5, got:\n" +
+                  pas.mkString("\n"))
+            }
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
+              reductionRatio -> "0.5") {
+              assert(partialAggs(sql(readTpcds(dir, q))).isEmpty,
+                s"Did not expect PartialAggregate in $q under CBO_OFF 0.5 without adaptive agg")
+            }
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              reductionRatio -> "1.0") {
               val noCbo = sql(readTpcds(dir, q))
               val counted = partialAggs(noCbo).filter(_.output.exists(_.name == "multiplicity"))
               assert(counted.exists(_.output.exists(_.name == "ca_zip")),
                 s"Expected customer_address PartialCount in $q under CBO_OFF 1.0, got:\n" +
                   counted.mkString("\n"))
+            }
+          }
+          if (q == "q4" || q == "q11" || q == "q74") {
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+              reductionRatio -> "0.5") {
+              assert(partialAggs(sql(readTpcds(dir, q))).isEmpty,
+                s"Did not expect speculative PartialAggregate in $q under CBO_OFF 0.5")
             }
           }
         }
@@ -550,6 +585,67 @@ class PushPartialAggregationThroughJoinSuite
     } finally {
       tableNames.foreach { name =>
         spark.sessionState.catalog.dropTable(TableIdentifier(name), true, true)
+      }
+    }
+  }
+
+  test("small asymmetric inner shuffle join gets PartialCount under CBO_OFF ratio 0.5") {
+    withTempView("big_fact", "small_dim", "small_fact") {
+      // big_fact is >100x larger than small_dim under SizeInBytesOnly stats; small_fact is 1x.
+      spark.range(0, 20000, 1, 2).selectExpr(
+        "id % 8 AS zip",
+        "cast((id % 7) + 1.00 as decimal(7, 2)) AS net_paid")
+        .createOrReplaceTempView("big_fact")
+      spark.range(0, 100, 1, 2).selectExpr("id % 8 AS ca_zip", "id % 2 AS ca_state")
+        .createOrReplaceTempView("small_dim")
+      spark.range(0, 100, 1, 2).selectExpr(
+        "id % 8 AS zip",
+        "cast((id % 7) + 1.00 as decimal(7, 2)) AS net_paid")
+        .createOrReplaceTempView("small_fact")
+
+      val asymQuery =
+        """SELECT d.ca_state, SUM(f.net_paid)
+          |FROM big_fact f
+          |JOIN small_dim d ON f.zip = d.ca_zip
+          |GROUP BY d.ca_state
+          |""".stripMargin
+      val symQuery =
+        """SELECT d.ca_state, SUM(f.net_paid)
+          |FROM small_fact f
+          |JOIN small_dim d ON f.zip = d.ca_zip
+          |GROUP BY d.ca_state
+          |""".stripMargin
+
+      withSQLConf(
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.PLAN_STATS_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+        val baseline = withSQLConf(reductionRatio -> "0.0") {
+          val df = sql(asymQuery)
+          (df.collect().toSeq, joinOutputRows(df))
+        }
+        // Enabled with adaptivePartialAggregation -> pushes PartialCount on small_dim only.
+        withSQLConf(
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+          reductionRatio -> "0.5") {
+          val df = sql(asymQuery)
+          checkAnswer(df, baseline._1)
+          val pas = partialAggs(df)
+          assert(pas.size == 1 && pas.head.output.exists(_.name == "multiplicity"))
+          assert(pas.head.output.exists(_.name == "ca_zip"))
+          assert(joinOutputRows(df) < baseline._2 / 5)
+
+          // Symmetric join (otherSide < 100x side) does not trigger the heuristic.
+          assert(partialAggs(sql(symQuery)).isEmpty)
+        }
+        // Disabled without adaptivePartialAggregation.
+        withSQLConf(
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
+          reductionRatio -> "0.5") {
+          assert(partialAggs(sql(asymQuery)).isEmpty)
+        }
       }
     }
   }

@@ -4284,9 +4284,11 @@ object SQLConf {
       .internal()
       .doc("Controls partition-local aggregation below joins. Values <= 0.0 disable it. " +
         "Values in (0.0, 1.0) require the estimated global group count divided by the " +
-        "input row count to be at most the given ratio. A value of 1.0 permits candidates " +
-        "without column statistics. The actual reduction depends on the distribution of keys " +
-        "across input partitions.")
+        "input row count to be at most the given ratio; without column statistics, " +
+        "opposite-side multiplicity counting is still permitted on small leaf inputs of " +
+        "asymmetric inner shuffle joins when adaptive partial aggregation is enabled. " +
+        "A value of 1.0 permits candidates without column statistics. The actual reduction " +
+        "depends on the distribution of keys across input partitions.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf

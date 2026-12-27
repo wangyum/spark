@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUti
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePatternBits}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
-import org.apache.spark.sql.execution.aggregate.PartialAggregationEstimator.{canGroupIdenticalRows, isExpandingJoin, shouldReduce}
+import org.apache.spark.sql.execution.aggregate.PartialAggregationEstimator.{canGroupIdenticalRows, canSpeculateSmallCount, isExpandingJoin, shouldReduce}
 import org.apache.spark.sql.types._
 
 /**
@@ -325,7 +325,7 @@ object PushPartialAggregationThroughJoin
           // boundary first so an inner join cannot preempt multiplicity from an outer fanout side.
           val rightCount = Option.when(
             join.joinType == Inner && isBoundary && allowCount && (!rightIsBuild || isExpanding))(
-            tryBuildCount(join.right)).flatten
+            tryBuildCount(join.right, join.left, buildSide.isEmpty)).flatten
           val leftRes = pushJoinTree(
             join.left, leftNeeded, allowStop = isBoundary,
             allowSameSide = true, allowCount = allowCount && rightCount.isEmpty)
@@ -335,7 +335,7 @@ object PushPartialAggregationThroughJoin
           // Single same-side branch (right), symmetric to the left case above.
           val leftCount = Option.when(
             join.joinType == Inner && isBoundary && allowCount && (!leftIsBuild || isExpanding))(
-            tryBuildCount(join.left)).flatten
+            tryBuildCount(join.left, join.right, buildSide.isEmpty)).flatten
           val rightRes = pushJoinTree(
             join.right, rightNeeded, allowStop = isBoundary,
             allowSameSide = true, allowCount = allowCount && leftCount.isEmpty)
@@ -348,7 +348,7 @@ object PushPartialAggregationThroughJoin
             allowSameSide = true, allowCount = allowCount)
           if (leftRes.exists(_.sameSide.isDefined)) {
             val rightCount = Option.when(allowCount && leftRes.forall(_.multiplicity.isEmpty))(
-              tryBuildCount(join.right)).flatten
+              tryBuildCount(join.right, join.left, buildSide.isEmpty)).flatten
             (leftRes, rightCount)
           } else {
             val rightRes = pushJoinTree(
@@ -357,7 +357,7 @@ object PushPartialAggregationThroughJoin
               allowCount = allowCount && leftRes.forall(_.multiplicity.isEmpty))
             val leftCount = Option.when(
               leftRes.isEmpty && allowCount && rightRes.forall(_.multiplicity.isEmpty))(
-              tryBuildCount(join.left)).flatten
+              tryBuildCount(join.left, join.right, buildSide.isEmpty)).flatten
             (leftRes.orElse(leftCount), rightRes)
           }
 
@@ -365,7 +365,8 @@ object PushPartialAggregationThroughJoin
           // No same-side candidate below this join: either count one side at a boundary or
           // continue down a non-expanding BHJ probe side looking for a deeper count candidate.
           if (join.joinType == Inner && isBoundary && allowCount) {
-            tryCountOneSide(join, !leftIsBuild || isExpanding, !rightIsBuild || isExpanding)
+            tryCountOneSide(
+              join, !leftIsBuild || isExpanding, !rightIsBuild || isExpanding, buildSide.isEmpty)
           } else if (!isBoundary && allowCount) {
             val leftRes = Option.when(canDescendLeft)(
               pushJoinTree(join.left, leftNeeded, allowStop = false,
@@ -387,18 +388,19 @@ object PushPartialAggregationThroughJoin
     private def tryCountOneSide(
         join: Join,
         canCountLeft: Boolean,
-        canCountRight: Boolean): (Option[PushOutcome], Option[PushOutcome]) = {
+        canCountRight: Boolean,
+        isShuffleJoin: Boolean): (Option[PushOutcome], Option[PushOutcome]) = {
       val preferLeft = canCountLeft &&
         (!canCountRight || join.left.stats.sizeInBytes <= join.right.stats.sizeInBytes)
       if (preferLeft) {
-        val leftRes = tryBuildCount(join.left)
+        val leftRes = tryBuildCount(join.left, join.right, isShuffleJoin)
         val rightRes = Option.when(leftRes.isEmpty && canCountRight)(
-          tryBuildCount(join.right)).flatten
+          tryBuildCount(join.right, join.left, isShuffleJoin)).flatten
         (leftRes, rightRes)
       } else if (canCountRight) {
-        val rightRes = tryBuildCount(join.right)
+        val rightRes = tryBuildCount(join.right, join.left, isShuffleJoin)
         val leftRes = Option.when(rightRes.isEmpty && canCountLeft)(
-          tryBuildCount(join.left)).flatten
+          tryBuildCount(join.left, join.right, isShuffleJoin)).flatten
         (leftRes, rightRes)
       } else {
         (None, None)
@@ -491,13 +493,18 @@ object PushPartialAggregationThroughJoin
         sameSide = Some(SameSidePush(bufferMap.toMap, orderedAttrs))))
     }
 
-    private def tryBuildCount(side: LogicalPlan): Option[PushOutcome] = {
+    private def tryBuildCount(
+        side: LogicalPlan,
+        otherSide: LogicalPlan,
+        isShuffleJoin: Boolean): Option[PushOutcome] = {
       if (!canPushCount || isProtected(side) || side.isInstanceOf[PartialAggregate] ||
           side.isInstanceOf[Aggregate] || sumInputs.intersect(side.outputSet).nonEmpty) {
         return None
       }
       val keys = side.output.distinctBy(_.exprId)
-      if (!canGroupIdenticalRows(keys) || !shouldReduce(Some(side), keys, conf)) {
+      val allowSmallNoStats = canSpeculateSmallCount(side, otherSide, isShuffleJoin, conf)
+      if (!canGroupIdenticalRows(keys) ||
+          !shouldReduce(Some(side), keys, conf, allowNoStatsFallback = allowSmallNoStats)) {
         return None
       }
       val countAttr = AttributeReference("multiplicity", LongType, nullable = false)()
