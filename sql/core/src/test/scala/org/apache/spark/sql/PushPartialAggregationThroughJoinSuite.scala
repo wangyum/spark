@@ -18,29 +18,47 @@
 package org.apache.spark.sql
 
 import org.apache.spark.SparkArithmeticException
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain,
-  DynamicPruningExpression, EqualNullSafe, KnownFloatingPointNormalized, RaiseError}
-import org.apache.spark.sql.catalyst.expressions.aggregate.MergeBuffer
+  DynamicPruningExpression, EqualNullSafe, KnownFloatingPointNormalized, Literal, RaiseError}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, MergeBuffer}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, PartialAggregate}
+import org.apache.spark.sql.catalyst.util.resourceToString
 import org.apache.spark.sql.execution.{FileSourceScanExec, FormattedMode, InSubqueryExec,
-  ReusedSubqueryExec, SparkPlan, SubqueryBroadcastExec, SubqueryExec}
+  ReusedSubqueryExec, SparkPlan, SubqueryBroadcastExec, SubqueryExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper,
   BroadcastQueryStageExec, QueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec,
   ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ENSURE_REQUIREMENTS,
-  ReusedExchangeExec, ShuffleExchangeLike}
+  ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
 class PushPartialAggregationThroughJoinSuite extends QueryTest
   with SharedSparkSession
-  with AdaptiveSparkPlanHelper {
+  with AdaptiveSparkPlanHelper
+  with TPCDSSchema {
   import testImplicits._
 
   private def countPartialAggregates(plan: LogicalPlan): Int =
     plan.collect { case p: PartialAggregate => p }.size
+
+  private def countPreShuffleDedupAggs(plan: SparkPlan): Int = {
+    def unwrapCodegen(p: SparkPlan): SparkPlan = p match {
+      case w: WholeStageCodegenExec => unwrapCodegen(w.child)
+      case other => other
+    }
+    collect(plan) {
+      case s: ShuffleExchangeExec => unwrapCodegen(s.child)
+    }.collect {
+      case a: HashAggregateExec
+          if a.aggregateExpressions.isEmpty &&
+            a.requiredChildDistributionExpressions.isEmpty &&
+            a.logicalLink.isEmpty => a
+    }.size
+  }
 
   private def countMergeAggregates(plan: LogicalPlan): Int =
     plan.collect {
@@ -315,42 +333,38 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       withPushConf() {
         // Runtime-empty pruned Parquet right side must NOT fabricate rows via 0-key
         // PartialAggregate (Parquet prevents `ConvertToLocalRelation` + `PropagateEmptyRelation`
-        // from folding `WHERE i_item_sk = 999` away before PartialAggregate rules run).
+        // from folding `WHERE i_item_sk = 999` away before physical dedup runs).
         val crossDf = sql("SELECT DISTINCT store_sales.ss_item_sk FROM store_sales CROSS JOIN " +
           "(SELECT * FROM item WHERE i_item_sk = 999)")
-        val crossJoin = crossDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
-        assert(crossJoin.exists(j =>
-          j.left.isInstanceOf[PartialAggregate] && !j.right.isInstanceOf[PartialAggregate]))
         checkAnswer(crossDf, Nil)
+        // Only the left side has non-empty output keys and gets pre-shuffle dedup (if shuffled);
+        // right side has empty output and is never deduplicated.
+        assert(collect(crossDf.queryExecution.executedPlan) {
+          case agg: HashAggregateExec
+              if agg.aggregateExpressions.isEmpty && agg.groupingExpressions.isEmpty => agg
+        }.isEmpty)
 
         val semiDf = sql("SELECT store_sales.ss_item_sk FROM store_sales LEFT SEMI JOIN " +
           "(SELECT * FROM item WHERE i_item_sk = 999) ON true")
-        assert(semiDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
-          .exists(j => !j.right.isInstanceOf[PartialAggregate]))
         checkAnswer(semiDf, Nil)
+        assert(countPreShuffleDedupAggs(semiDf.queryExecution.executedPlan) === 0)
 
         val antiDf = sql("SELECT DISTINCT store_sales.ss_item_sk FROM store_sales LEFT ANTI JOIN " +
           "(SELECT * FROM item WHERE i_item_sk = 999) ON true")
-        assert(antiDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
-          .exists(j => !j.right.isInstanceOf[PartialAggregate]))
         checkAnswer(antiDf, Row(1) :: Row(2) :: Row(3) :: Nil)
+        assert(countPreShuffleDedupAggs(antiDf.queryExecution.executedPlan) === 0)
 
-        // Non-binary collation and float -0.0 must not be wrapped by partial dedup: use
-        // COUNT(DISTINCT ...) so both queries enter `tryPushDistinct` -> `tryPartialDeduplicate`
-        // rather than `tryPushAggThroughJoin`, and assert the exact right side DOES deduplicate.
+        // Non-binary collation and float -0.0 must not be wrapped by physical pre-shuffle dedup,
+        // while the exact Int right side (`t_col2`) DOES receive pre-shuffle dedup.
         val collationDf = sql("SELECT COUNT(DISTINCT ascii(t_col1.s)) FROM t_col1 JOIN t_col2 " +
           "ON t_col1.k = t_col2.k")
-        assert(collationDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
-          .exists(j =>
-            !j.left.isInstanceOf[PartialAggregate] && j.right.isInstanceOf[PartialAggregate]))
         checkAnswer(collationDf, Row(2L) :: Nil)
+        assert(countPreShuffleDedupAggs(collationDf.queryExecution.executedPlan) === 1)
 
         val floatDf = sql("SELECT COUNT(DISTINCT CAST(t_col1.d AS STRING)) " +
           "FROM t_col1 JOIN t_col2 ON t_col1.k = t_col2.k")
-        assert(floatDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
-          .exists(j =>
-            !j.left.isInstanceOf[PartialAggregate] && j.right.isInstanceOf[PartialAggregate]))
         checkAnswer(floatDf, Row(2L) :: Nil)
+        assert(countPreShuffleDedupAggs(floatDf.queryExecution.executedPlan) === 1)
       }
     }
   }
@@ -900,15 +914,14 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         val naaExtra = Seq(SQLConf.NULL_AWARE_ANTI_JOIN_BROADCAST_THRESHOLD.key -> "0")
         withPushConf(ratio = 1.0, extra = naaExtra) {
           val semiDf = sql("SELECT l.k1, l.v FROM ni_l l LEFT SEMI JOIN ni_r_null r ON l.k1 = r.k1")
-          assert(countPartialAggregates(semiDf.queryExecution.optimizedPlan) === 1)
           checkAnswer(semiDf, Seq(Row(1, 100), Row(2, 200)))
+          assert(countPreShuffleDedupAggs(semiDf.queryExecution.executedPlan) === 1)
 
           val antiDf = sql("SELECT l.k1, l.v FROM ni_l l LEFT ANTI JOIN ni_r_null r ON l.k1 = r.k1")
-          assert(countPartialAggregates(antiDf.queryExecution.optimizedPlan) === 1)
           checkAnswer(antiDf, Seq(Row(3, 300), Row(4, 500), Row(null, 400)))
+          assert(countPreShuffleDedupAggs(antiDf.queryExecution.executedPlan) === 1)
         }
         Seq("ni_r_null", "ni_r_empty", "ni_r_nonnull").foreach { rightTbl =>
-          val expectedPas = if (rightTbl == "ni_r_empty") 0 else 1
           Seq(
             s"SELECT k1, v FROM ni_l WHERE k1 NOT IN (SELECT k1 FROM $rightTbl)",
             s"SELECT k1, k2, v FROM ni_l WHERE (k1, k2) NOT IN (SELECT k1, k2 FROM $rightTbl)"
@@ -916,8 +929,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
             val base = runBaseline(q, extra = naaExtra)
             withPushConf(ratio = 1.0, extra = naaExtra) {
               val df = sql(q)
-              assert(countPartialAggregates(df.queryExecution.optimizedPlan) === expectedPas,
-                s"unexpected PartialAggregate count for NOT IN right side ($rightTbl)")
+              // Non-equi NOT IN plans as BroadcastNestedLoopJoin (no ENSURE_REQUIREMENTS shuffle).
+              assert(countPreShuffleDedupAggs(df.queryExecution.executedPlan) === 0)
               checkAnswer(df, base)
             }
           }
@@ -1250,14 +1263,15 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(df, nestedBase)
       }
 
-      // 2. All-DISTINCT COUNT(DISTINCT) deduplicates eligible join children and matches baseline.
+      // 2. All-DISTINCT COUNT(DISTINCT) deduplicates eligible join children physically via
+      //    InsertPartialDeduplication and matches baseline.
       val distinctQ =
         "SELECT d.g, COUNT(DISTINCT f.h) FROM ex_f f JOIN ex_d d ON f.k = d.k GROUP BY d.g"
       val distinctBase = runBaseline(distinctQ)
       withPushConf() {
         val dfDist = sql(distinctQ)
-        assert(countPartialAggregates(dfDist.queryExecution.optimizedPlan) === 2)
         checkAnswer(dfDist, distinctBase)
+        assert(countPreShuffleDedupAggs(dfDist.queryExecution.executedPlan) === 2)
       }
     }
   }
@@ -1335,14 +1349,15 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       ).toDF("k", "b", "d").repartition(2), "flt_r")
 
       Seq(
-        "SELECT DISTINCT l.a, r.b FROM flt_l l FULL OUTER JOIN flt_r r ON l.k = r.k",
-        "SELECT DISTINCT l.a, r.b FROM flt_l l CROSS JOIN flt_r r"
-      ).foreach { q =>
+        (2, "SELECT DISTINCT l.a, r.b FROM flt_l l FULL OUTER JOIN flt_r r ON l.k = r.k"),
+        (0, "SELECT DISTINCT l.a, r.b FROM flt_l l CROSS JOIN flt_r r")
+      ).foreach { case (expectedDedups, q) =>
         val base = runBaseline(q)
         withPushConf(ratio = 1.0) {
           val df = sql(q)
-          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
           checkAnswer(df, base)
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
+          assert(countPreShuffleDedupAggs(df.queryExecution.executedPlan) === expectedDedups)
         }
       }
 
@@ -1670,36 +1685,36 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
       val queries = Seq(
         // LeftOuter: matched, unmatched NULL-padded, NULL join keys, COALESCE on null-supplied side
-        (1,
+        (1, 0,
           """
             |SELECT r.rg, SUM(l.v), SUM(r.w), SUM(COALESCE(r.w, 10L)), COUNT(*), COUNT(r.w)
             |FROM po_l l LEFT OUTER JOIN po_r r ON l.k = r.k
             |GROUP BY r.rg
           """.stripMargin),
         // RightOuter: symmetric preserved right side pushdown
-        (1,
+        (1, 0,
           """
             |SELECT l.g, SUM(r.w), SUM(l.v), SUM(COALESCE(l.v, 5L)), COUNT(*), COUNT(l.v)
             |FROM po_l l RIGHT OUTER JOIN po_r r ON l.k = r.k
             |GROUP BY l.g
           """.stripMargin),
-        // LeftSemi: left pushed with SUM/COUNT + right deduplicated simultaneously
-        (2,
+        // LeftSemi: left pushed logically with SUM/COUNT + right deduplicated physically
+        (1, 1,
           """
             |SELECT l.g, SUM(l.v), COUNT(*)
             |FROM po_l l LEFT SEMI JOIN po_r r ON l.k = r.k
             |GROUP BY l.g
           """.stripMargin),
-        // LeftAnti: left pushed with SUM/COUNT (including NULL keys) + right deduplicated
-        (2,
+        // LeftAnti: left pushed logically with SUM/COUNT (including NULL keys) + right deduped
+        (1, 1,
           """
             |SELECT l.g, SUM(l.v), COUNT(*)
             |FROM po_l l LEFT ANTI JOIN po_r r ON l.k = r.k
             |GROUP BY l.g
           """.stripMargin),
-        // Q95-style LeftSemi whose right subtree is an inner join: left pushed with SUM + both
-        // inner leaves deduplicated in one single pass
-        (3,
+        // Q95-style LeftSemi whose right subtree is an inner join: left pushed with SUM + inner
+        // right-side join shuffles (2 leaf exchanges) deduplicated physically
+        (1, 2,
           """
             |SELECT l.g, SUM(l.v), COUNT(*)
             |FROM po_l l LEFT SEMI JOIN (
@@ -1710,7 +1725,7 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       )
 
       Seq(true, false).foreach { ansi =>
-        queries.foreach { case (expectedPas, q) =>
+        queries.foreach { case (expectedPas, expectedDedups, q) =>
           val base = runBaseline(q, ansi = ansi)
           withPushConf(ratio = 1.0, ansi = ansi) {
             val df = sql(q)
@@ -1718,6 +1733,9 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               s"expected $expectedPas PartialAggregates (ansi=$ansi) for:\n$q\n" +
                 s"plan:\n${df.queryExecution.optimizedPlan}")
             checkAnswer(df, base)
+            assert(countPreShuffleDedupAggs(df.queryExecution.executedPlan) === expectedDedups,
+              s"expected $expectedDedups physical dedup aggs (ansi=$ansi) for:\n$q\n" +
+                s"plan:\n${df.queryExecution.executedPlan}")
           }
         }
       }
@@ -1774,71 +1792,28 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         countStarQ, distinctQ, nestedJoinQ, topBhjOverSmjQ, topSmjOverBhjQ, semiNestedQ, dualAggQ)
       val baselines = allQueries.map(runBaseline(_))
 
-      // 1. `ratio = 0.5`: pushes 1 top-level shuffle on the sole aggregate-owning side (never
-      //    unaggregated dims, column-free COUNT(*)-only joins, dual-sided agg joins needing
-      //    cross-side `mult`, or into nested joins) and 1 level on Set deduplication.
+      // 1. `ratio = 0.5` without stats: never blind-pushes equal-size tables (avoiding regressions
+      //    when column stats are unavailable); physical dedup also respects the ratio gate.
       withPushConf(ratio = 0.5) {
-        factAggQueries.zip(baselines).foreach { case (q, base) =>
+        allQueries.zip(baselines).foreach { case (q, base) =>
           val df = sql(q)
-          val j = df.queryExecution.optimizedPlan.collectFirst { case join: Join => join }.get
-          assert(j.left.isInstanceOf[PartialAggregate] && !j.right.isInstanceOf[PartialAggregate],
-            s"expected single-sided left push at ratio 0.5 for $q:\n" +
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0,
+            s"expected no blind PartialAggregate without stats at ratio 0.5 for $q:\n" +
               df.queryExecution.optimizedPlan)
           checkAnswer(df, base)
+          assert(countPreShuffleDedupAggs(df.queryExecution.executedPlan) === 0)
         }
-        assert(countPartialAggregates(sql(countStarQ).queryExecution.optimizedPlan) === 0)
-        assert(countPartialAggregates(sql(dualAggQ).queryExecution.optimizedPlan) === 0)
-
-        val dfDist = sql(distinctQ)
-        val jDist = dfDist.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        assert(jDist.left.isInstanceOf[PartialAggregate] &&
-          jDist.right.isInstanceOf[PartialAggregate])
-        checkAnswer(dfDist, baselines(3))
-
-        val dfNested05 = sql(nestedJoinQ)
-        val top05 = dfNested05.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        assert(top05.left.isInstanceOf[PartialAggregate] &&
-          !top05.right.isInstanceOf[PartialAggregate] &&
-          countPartialAggregates(top05.left.asInstanceOf[PartialAggregate].child) === 0)
-        checkAnswer(dfNested05, baselines(4))
-
-        // Top-level non-expanding BHJ over inner SMJ (Q24a-without-stats shape): descends through
-        // pipelined BHJ to push the aggregate-owning SMJ child only at ratio 0.5.
-        val dfTopBhj05 = sql(topBhjOverSmjQ)
-        val topBhj05 =
-          dfTopBhj05.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        val innerSmj05 = topBhj05.left.collectFirst { case j: Join => j }.get
-        assert(!topBhj05.left.isInstanceOf[PartialAggregate] &&
-          !topBhj05.right.isInstanceOf[PartialAggregate] &&
-          innerSmj05.left.isInstanceOf[PartialAggregate] &&
-          !innerSmj05.right.isInstanceOf[PartialAggregate])
-        checkAnswer(dfTopBhj05, baselines(5))
-
-        // Top-level SMJ above non-expanding BHJ pushes directly above the BHJ (below top SMJ).
-        val dfTopSmj05 = sql(topSmjOverBhjQ)
-        val topSmj05 =
-          dfTopSmj05.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        assert(topSmj05.left.isInstanceOf[PartialAggregate] &&
-          !topSmj05.right.isInstanceOf[PartialAggregate] &&
-          countPartialAggregates(topSmj05.left.asInstanceOf[PartialAggregate].child) === 0)
-        checkAnswer(dfTopSmj05, baselines(6))
-
-        val dfSemi05 = sql(semiNestedQ)
-        val semi05 = dfSemi05.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        assert(!semi05.left.isInstanceOf[PartialAggregate] &&
-          semi05.right.isInstanceOf[PartialAggregate] &&
-          countPartialAggregates(semi05.right.asInstanceOf[PartialAggregate].child) === 0)
-        checkAnswer(dfSemi05, baselines(7))
       }
 
-      // 2. `ratio = 1.0`: pushes 1 shuffle level on BOTH sides (including non-aggregate
-      //    multiplicity sides and COUNT(*)-only) without recursing into nested shuffle joins.
+      // 2. `ratio = 1.0` without stats: pushes both sides at top shuffle level; in nested shuffle
+      //    joins, same-side agg owner recurses while opposite-side PartialCount stops at depth 1;
+      //    physical InsertPartialDeduplication handles LeftOuter DISTINCT and LeftSemi right sides.
       withPushConf(ratio = 1.0) {
         (factAggQueries :+ countStarQ).zip(baselines).foreach { case (q, base) =>
           val df = sql(q)
           val j = df.queryExecution.optimizedPlan.collectFirst { case join: Join => join }.get
           assert(j.left.isInstanceOf[PartialAggregate] && j.right.isInstanceOf[PartialAggregate],
-            s"expected both sides pushed one level at ratio 1.0 for $q:\n" +
+            s"expected both sides pushed at ratio 1.0 for $q:\n" +
               df.queryExecution.optimizedPlan)
           checkAnswer(df, base)
         }
@@ -1848,11 +1823,18 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           jDual10.right.isInstanceOf[PartialAggregate])
         checkAnswer(dfDual10, baselines(8))
 
+        val dfDist10 = sql(distinctQ)
+        checkAnswer(dfDist10, baselines(3))
+        assert(countPreShuffleDedupAggs(dfDist10.queryExecution.executedPlan) === 2)
+
         val dfNested10 = sql(nestedJoinQ)
         val top10 = dfNested10.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        assert(top10.left.isInstanceOf[PartialAggregate] &&
-          top10.right.isInstanceOf[PartialAggregate] &&
-          countPartialAggregates(top10.left.asInstanceOf[PartialAggregate].child) === 0)
+        val inner10 = top10.left.collectFirst { case j: Join => j }.get
+        assert(top10.right.isInstanceOf[PartialAggregate] &&
+          inner10.left.isInstanceOf[PartialAggregate] &&
+          !inner10.right.isInstanceOf[PartialAggregate],
+          s"expected depth-2 same-side & depth-1 opposite-side mult only:\n" +
+            dfNested10.queryExecution.optimizedPlan)
         checkAnswer(dfNested10, baselines(4))
 
         // Top-level non-expanding BHJ over inner SMJ pushes BOTH SMJ children at ratio 1.0.
@@ -1875,11 +1857,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(dfTopSmj10, baselines(6))
 
         val dfSemi10 = sql(semiNestedQ)
-        val semi10 = dfSemi10.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-        assert(!semi10.left.isInstanceOf[PartialAggregate] &&
-          semi10.right.isInstanceOf[PartialAggregate] &&
-          countPartialAggregates(semi10.right.asInstanceOf[PartialAggregate].child) === 0)
         checkAnswer(dfSemi10, baselines(7))
+        assert(countPreShuffleDedupAggs(dfSemi10.queryExecution.executedPlan) >= 1)
       }
     }
   }
@@ -1953,16 +1932,16 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       val baseCD = runBaseline(qCountDistinct)
       val baseLO = runBaseline(qLeftOuterDistinct)
 
-      withPushConf(ratio = 0.5) {
+      withPushConf(ratio = 1.0) {
         Seq((qCountDistinct, baseCD), (qLeftOuterDistinct, baseLO)).foreach { case (q, base) =>
           val df = sql(q)
-          val topBhj = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-          val innerSmj = topBhj.left.collectFirst { case j: Join => j }.get
-          assert(!topBhj.left.isInstanceOf[PartialAggregate] &&
-            !topBhj.right.isInstanceOf[PartialAggregate])
-          assert(innerSmj.left.isInstanceOf[PartialAggregate] &&
-            innerSmj.right.isInstanceOf[PartialAggregate])
           checkAnswer(df, base)
+          // Physical InsertPartialDeduplication traverses the top-level BHJ and inserts pre-shuffle
+          // dedup HashAggregateExecs beneath the inner SMJ's ShuffleExchanges.
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
+          assert(countPreShuffleDedupAggs(df.queryExecution.executedPlan) === 2,
+            s"expected 2 pre-shuffle dedup aggs under inner SMJ:\n" +
+              s"${df.queryExecution.executedPlan}")
         }
       }
     }
@@ -2076,6 +2055,292 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         }.isEmpty)
         checkAnswer(dfCol, baseCol)
       }
+    }
+  }
+
+  test("FILTER (WHERE ...) splitting end-to-end across inner, outer, and non-exact filter cols") {
+    withTable("flt_agg_l", "flt_agg_r") {
+      val leftRows = Seq(
+        (Some(1), "g1", 10L, 1, -0.0D), (Some(1), "g1", 20L, 0, 0.0D),
+        (Some(1), "g2", 30L, 1, -0.0D), (Some(2), "g1", 40L, 1, 1.0D),
+        (Some(2), "g1", 50L, 0, 1.0D), (Some(3), "g3", 60L, 1, 2.0D),
+        (None: Option[Int], "g4", 70L, 1, 3.0D))
+      saveAnalyzedTable((leftRows ++ leftRows ++ leftRows).toDF("k", "g", "v", "flag", "d")
+        .repartition(2), "flt_agg_l")
+      val rightRows = Seq(
+        (Some(1), "r1", 100L, 1, -0.0D), (Some(1), "r1", 200L, 0, 0.0D),
+        (Some(1), "r2", 300L, 1, -0.0D), (Some(2), "r1", 400L, 1, 1.0D),
+        (Some(4), "r3", 500L, 0, 2.0D), (None: Option[Int], "r4", 600L, 1, 3.0D))
+      saveAnalyzedTable((rightRows ++ rightRows ++ rightRows).toDF("k", "rg", "w", "rflag", "rd")
+        .repartition(2), "flt_agg_r")
+
+      val queries = Seq(
+        // Same-side FILTER + opposite-side FILTER + COUNT(*) FILTER (WHERE ...)
+        (2,
+          """
+            |SELECT l.g,
+            |       SUM(l.v) FILTER (WHERE l.flag = 1),
+            |       AVG(l.v) FILTER (WHERE l.flag = 1),
+            |       SUM(l.v) FILTER (WHERE r.rflag = 1),
+            |       COUNT(*) FILTER (WHERE r.rflag = 1),
+            |       COUNT(l.v) FILTER (WHERE r.rflag = 0)
+            |FROM flt_agg_l l JOIN flt_agg_r r ON l.k = r.k
+            |GROUP BY l.g
+          """.stripMargin),
+        // LeftOuter with FILTER on null-supplying right side (r.rg IS NULL matches unmatched rows)
+        (1,
+          """
+            |SELECT l.g,
+            |       SUM(l.v) FILTER (WHERE r.rg IS NULL),
+            |       SUM(l.v) FILTER (WHERE l.flag = 1),
+            |       COUNT(*) FILTER (WHERE r.rg IS NULL),
+            |       COUNT(*) FILTER (WHERE r.rflag = 1)
+            |FROM flt_agg_l l LEFT OUTER JOIN flt_agg_r r ON l.k = r.k
+            |GROUP BY l.g
+          """.stripMargin),
+        // Opposite-side FILTER on Double `-0.0` vs `0.0`: left pushes, right stays ungrouped so
+        // CAST(r.rd AS STRING) = '-0.0' sees exact -0.0/0.0 bits.
+        (1,
+          """
+            |SELECT l.g, SUM(l.v) FILTER (WHERE CAST(r.rd AS STRING) = '-0.0')
+            |FROM flt_agg_l l JOIN flt_agg_r r ON l.k = r.k
+            |GROUP BY l.g
+          """.stripMargin),
+        // Cross-side FILTER cannot split across the join -> stays unpushed.
+        (0,
+          """
+            |SELECT l.g, SUM(l.v) FILTER (WHERE l.flag = 1 AND r.rflag = 1)
+            |FROM flt_agg_l l JOIN flt_agg_r r ON l.k = r.k
+            |GROUP BY l.g
+          """.stripMargin)
+      )
+
+      for (ansi <- Seq(true, false); wholeStage <- Seq(true, false)) {
+        queries.foreach { case (expectedPas, q) =>
+          val base = runBaseline(q, ansi = ansi)
+          withPushConf(ratio = 1.0, ansi = ansi,
+              extra = Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> s"$wholeStage")) {
+            val df = sql(q)
+            assert(countPartialAggregates(df.queryExecution.optimizedPlan) === expectedPas,
+              s"expected $expectedPas PartialAggregates (ansi=$ansi, wscg=$wholeStage) for:\n$q\n" +
+                s"plan:\n${df.queryExecution.optimizedPlan}")
+            checkAnswer(df, base)
+          }
+        }
+      }
+    }
+  }
+
+  test("CBO_OFF ratio = 0.5 small asymmetric PartialCount pushes only when adaptive agg is on") {
+    withTable("asym_big", "asym_small") {
+      // Save Parquet tables WITHOUT `ANALYZE TABLE` (CBO disabled, sizeInBytes from file sizes):
+      // `asym_big` is > 100x larger than `asym_small`, and `asym_small` <= 8 * broadcastThreshold.
+      spark.range(0, 200000, 1, 4)
+        .selectExpr("CAST(id % 100 AS INT) AS k", "CAST(id AS BIGINT) AS v",
+          "REPEAT('x', 80) AS pad")
+        .write.format("parquet").mode("overwrite").saveAsTable("asym_big")
+      spark.range(0, 200, 1, 2)
+        .selectExpr("CAST(id % 20 AS INT) AS k", "CAST(id % 5 AS INT) AS g")
+        .write.format("parquet").mode("overwrite").saveAsTable("asym_small")
+
+      val q =
+        """
+          |SELECT s.g, SUM(b.v)
+          |FROM asym_big b JOIN asym_small s ON b.k = s.k
+          |GROUP BY s.g
+        """.stripMargin
+      val base = runBaseline(q)
+
+      val smallBytes = spark.table("asym_small").queryExecution.optimizedPlan.stats.sizeInBytes
+      val bigBytes = spark.table("asym_big").queryExecution.optimizedPlan.stats.sizeInBytes
+      assert(bigBytes >= smallBytes * 100,
+        s"expected >=100x size asymmetry: big=$bigBytes, small=$smallBytes")
+      // Set broadcastThreshold just below `smallBytes` so the join is an SMJ while
+      // `smallBytes <= 8 * broadcastThreshold`.
+      val threshold = (smallBytes.toLong / 2).max(1L)
+
+      withPushConf(ratio = 0.5, broadcastThreshold = threshold, extra = Seq(
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true")) {
+        val df = sql(q)
+        val j = df.queryExecution.optimizedPlan.collectFirst { case join: Join => join }.get
+        assert(!j.left.isInstanceOf[PartialAggregate] && j.right.isInstanceOf[PartialAggregate],
+          s"expected small asymmetric PartialCount on right under CBO_OFF 0.5:\n" +
+            df.queryExecution.optimizedPlan)
+        checkAnswer(df, base)
+      }
+
+      // Turning off adaptivePartialAggregation disables no-stats speculative PartialCount.
+      withPushConf(ratio = 0.5, broadcastThreshold = threshold, extra = Seq(
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false")) {
+        val df = sql(q)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
+        checkAnswer(df, base)
+      }
+    }
+  }
+
+  test("CoalesceBucketsInJoin looks through pushed PartialAggregate to avoid join shuffle") {
+    withTable("cb_t4", "cb_t8") {
+      spark.range(0, 200, 1, 4)
+        .selectExpr("CAST(id % 10 AS INT) AS k", "CAST(id AS BIGINT) AS v")
+        .write.format("parquet").bucketBy(4, "k").sortBy("k").mode("overwrite")
+        .saveAsTable("cb_t4")
+      spark.range(0, 200, 1, 4)
+        .selectExpr("CAST(id % 10 AS INT) AS k", "CAST(id % 3 AS INT) AS g")
+        .write.format("parquet").bucketBy(8, "k").sortBy("k").mode("overwrite")
+        .saveAsTable("cb_t8")
+      sql("ANALYZE TABLE cb_t4 COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE cb_t8 COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val q =
+        """
+          |SELECT b.g, SUM(a.v)
+          |FROM cb_t4 a JOIN cb_t8 b ON a.k = b.k
+          |GROUP BY b.g
+        """.stripMargin
+      val base = runBaseline(q)
+
+      withPushConf(ratio = 0.5, extra = Seq(
+        SQLConf.COALESCE_BUCKETS_IN_JOIN_ENABLED.key -> "true",
+        SQLConf.COALESCE_BUCKETS_IN_JOIN_MAX_BUCKET_RATIO.key -> "4")) {
+        val df = sql(q)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+        checkAnswer(df, base)
+        val coalescedScans = collect(df.queryExecution.executedPlan) {
+          case s: FileSourceScanExec if s.optionalNumCoalescedBuckets.contains(4) => s
+        }
+        assert(coalescedScans.size === 1,
+          s"expected CoalesceBucketsInJoin to coalesce 8-bucket scan to 4 through " +
+            s"PartialAggregate:\n${df.queryExecution.executedPlan}")
+      }
+    }
+  }
+
+  test("TPC-DS SF100 CBO and CBO_OFF plans push partial aggregation and physical dedup") {
+    val dbName = "tpcds_sf100_push_agg_db"
+    val tableNames = Seq(
+      "store_sales", "catalog_sales", "web_sales", "store_returns",
+      "customer", "customer_address", "customer_demographics", "date_dim", "item", "store")
+    val enabledKey = SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key
+    val ratioKey = SQLConf.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_MAX_REDUCTION_RATIO.key
+
+    def isPureCountOne(pa: PartialAggregate): Boolean =
+      pa.aggregateExpressions.size == 1 && (pa.aggregateExpressions.head.aggregateFunction match {
+        case Count(Seq(Literal(1, _))) => true
+        case _ => false
+      })
+
+    def collectPartialAggs(df: DataFrame): Seq[PartialAggregate] =
+      df.queryExecution.optimizedPlan.collectWithSubqueries { case p: PartialAggregate => p }
+
+    def readTpcds(dir: String, q: String): String =
+      resourceToString(s"$dir/$q.sql", classLoader = Thread.currentThread().getContextClassLoader)
+
+    sql(s"CREATE DATABASE IF NOT EXISTS $dbName")
+    try {
+      sql(s"USE $dbName")
+      tableNames.foreach { name =>
+        val partCols = tablePartitionColumns.getOrElse(name, Nil)
+        val partClause =
+          if (partCols.nonEmpty) s"PARTITIONED BY (${partCols.mkString(", ")})" else ""
+        sql(s"CREATE TABLE `$name` (${tableColumns(name)}) USING parquet $partClause")
+        spark.sessionState.catalog.alterTableStats(
+          TableIdentifier(name, Some(dbName)), Some(TPCDSTableStats.sf100TableStats(name)))
+      }
+
+      withSQLConf(
+        SQLConf.CBO_ENABLED.key -> "true",
+        SQLConf.JOIN_REORDER_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> (10L * 1024 * 1024).toString,
+        enabledKey -> "true",
+        ratioKey -> "0.5") {
+        // Logical pushdown queries (same-side and opposite-side).
+        val aggQueries = Seq(
+          ("tpcds", "q4"), ("tpcds", "q11"), ("tpcds", "q23a"), ("tpcds", "q23b"),
+          ("tpcds", "q24a"), ("tpcds", "q24b"), ("tpcds", "q31"), ("tpcds", "q54"),
+          ("tpcds", "q74"))
+        aggQueries.foreach { case (dir, q) =>
+          val df = sql(readTpcds(dir, q))
+          val pushed = collectPartialAggs(df)
+          assert(pushed.nonEmpty,
+            s"Expected PartialAggregate in $q at ratio=0.5:\n" +
+              df.queryExecution.optimizedPlan.treeString(verbose = false, addSuffix = true))
+          if (q == "q54") {
+            assert(pushed.exists(pa => pa.aggregateExpressions.nonEmpty && !isPureCountOne(pa)),
+              s"Expected Q54 same-side PartialAggregate, got:\n${pushed.mkString("\n")}")
+            withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+              val q54Smj = sql(readTpcds(dir, q))
+              val pushedSmj = collectPartialAggs(q54Smj)
+              assert(pushedSmj.exists(_.output.exists(_.name == "ss_customer_sk")),
+                s"Expected Q54 depth-2 push onto store_sales, got:\n${pushedSmj.mkString("\n")}")
+            }
+          }
+          if (q == "q24a" || q == "q24b") {
+            assert(pushed.exists(isPureCountOne),
+              s"Expected opposite-side PartialCount in $q")
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+              ratioKey -> "0.5") {
+              val noCboHalf = sql(readTpcds(dir, q))
+              val pas = collectPartialAggs(noCboHalf)
+              assert(pas.nonEmpty && pas.forall(isPureCountOne),
+                s"Expected only opposite-side PartialCount in $q under CBO_OFF 0.5, got:\n" +
+                  pas.mkString("\n"))
+              assert(pas.exists(_.output.exists(_.name == "ca_zip")),
+                s"Expected customer_address PartialCount in $q under CBO_OFF 0.5, got:\n" +
+                  pas.mkString("\n"))
+            }
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false",
+              ratioKey -> "0.5") {
+              assert(collectPartialAggs(sql(readTpcds(dir, q))).isEmpty,
+                s"Did not expect PartialAggregate in $q under CBO_OFF 0.5 without adaptive agg")
+            }
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              ratioKey -> "1.0") {
+              val noCbo = sql(readTpcds(dir, q))
+              val counted = collectPartialAggs(noCbo).filter(isPureCountOne)
+              assert(counted.exists(_.output.exists(_.name == "ca_zip")),
+                s"Expected customer_address PartialCount in $q under CBO_OFF 1.0, got:\n" +
+                  counted.mkString("\n"))
+            }
+          }
+          if (q == "q4" || q == "q11" || q == "q74") {
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+              ratioKey -> "0.5") {
+              assert(collectPartialAggs(sql(readTpcds(dir, q))).isEmpty,
+                s"Did not expect speculative PartialAggregate in $q under CBO_OFF 0.5")
+            }
+          }
+        }
+
+        // Physical pre-shuffle deduplication queries (LeftSemi, LeftAnti, ExistenceJoin, Union,
+        // INTERSECT).
+        val dedupQueries = Seq(
+          ("tpcds", "q10"), ("tpcds-v2.7.0", "q10a"),
+          ("tpcds-v2.7.0", "q14"), ("tpcds", "q14a"), ("tpcds", "q14b"),
+          ("tpcds", "q35"), ("tpcds-v2.7.0", "q35a"),
+          ("tpcds", "q69"))
+        dedupQueries.foreach { case (dir, q) =>
+          val df = sql(readTpcds(dir, q))
+          assert(countPreShuffleDedupAggs(df.queryExecution.executedPlan) > 0,
+            s"Expected pre-shuffle dedup in $q at ratio=0.5")
+        }
+      }
+    } finally {
+      sql("USE default")
+      sql(s"DROP DATABASE IF EXISTS $dbName CASCADE")
     }
   }
 }

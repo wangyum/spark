@@ -17,14 +17,15 @@
 
 package org.apache.spark.sql.catalyst.statsEstimation
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, EqualTo, In, IsNotNull, LessThanOrEqual, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, EqualTo, In, IsNotNull, LessThanOrEqual, Literal, Remainder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Partial}
 import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, Inner, LeftOuter, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{AggregateEstimation, SizeInBytesOnlyStatsPlanVisitor}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, LongType}
+import org.apache.spark.sql.types.{CharType, IntegerType, LongType, StringType}
 
 
 class AggregateEstimationSuite extends StatsEstimationTestBase with PlanTest {
@@ -320,6 +321,93 @@ class AggregateEstimationSuite extends StatsEstimationTestBase with PlanTest {
       val unionLoop = UnionLoop(1L, bigT, smallR, Seq(k.exprId, v.exprId))
       assert(AggregateEstimation.hasCartesianFallbackRowCount(unionLoop))
       assert(AggregateEstimation.estimateGroupReductionRatio(unionLoop, Seq(k)).isEmpty)
+    }
+  }
+
+  test("AggregateEstimation Yao scaling, equivalent join keys, PartialAggregate, and injective") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val c = AttributeReference("c", IntegerType)()
+    val x = AttributeReference("x", IntegerType)()
+    val y = AttributeReference("y", IntegerType)()
+    val s = AttributeReference("s", StringType)()
+
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      // 1. Yao occupancy formula on unconstrained column `b` after selective filter on `a`:
+      //    N0 = 10000, d0 = 500, sampleRows = 100 (1% filter on a):
+      //    expected distinct values = -500 * expm1((10000/500) * log1p(-100/10000)) ~ 91.0.
+      val t = StatsTestPlan(
+        outputList = Seq(a, b, c),
+        rowCount = 10000,
+        attributeStats = AttributeMap(Seq(
+          a -> ColumnStat(distinctCount = Some(100), min = Some(1), max = Some(100),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)),
+          b -> ColumnStat(distinctCount = Some(500), min = Some(1), max = Some(500),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)),
+          c -> ColumnStat(distinctCount = Some(10000), min = Some(1), max = Some(10000),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)))))
+      val filtered = Filter(EqualTo(a, Literal(1)), t)
+      val yaoRatio = AggregateEstimation.estimateGroupReductionRatio(filtered, Seq(b)).get
+      val expectedYao = (-500.0 * math.expm1(20.0 * math.log1p(-100.0 / 10000.0))) / 100.0
+      assert(math.abs(yaoRatio - expectedYao) < 1e-6,
+        s"expected Yao ratio $expectedYao, got $yaoRatio")
+      // Yao produces a strictly tighter ratio than uncapped origin NDV (min(1, 500/100) = 1.0).
+      assert(yaoRatio < 0.95 && yaoRatio > 0.85)
+
+      // 2. Inner equi-join key equivalence: grouping by `(a, y)` vs `(x, y)` on `l JOIN r ON a = x`
+      //    produces identical reduction ratios because `a` marks `x` as already counted on `r`.
+      val lTab = StatsTestPlan(
+        outputList = Seq(a, b),
+        rowCount = 10000,
+        attributeStats = AttributeMap(Seq(
+          a -> ColumnStat(distinctCount = Some(100), min = Some(1), max = Some(100),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)),
+          b -> ColumnStat(distinctCount = Some(50), min = Some(1), max = Some(50),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)))))
+      val rTab = StatsTestPlan(
+        outputList = Seq(x, y),
+        rowCount = 10000,
+        attributeStats = AttributeMap(Seq(
+          x -> ColumnStat(distinctCount = Some(100), min = Some(1), max = Some(100),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)),
+          y -> ColumnStat(distinctCount = Some(40), min = Some(1), max = Some(40),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)))))
+      val eqJoin = Join(lTab, rTab, Inner, Some(EqualTo(a, x)), JoinHint.NONE)
+      val ratioAY = AggregateEstimation.estimateGroupReductionRatio(eqJoin, Seq(a, y))
+      val ratioXY = AggregateEstimation.estimateGroupReductionRatio(eqJoin, Seq(x, y))
+      assert(ratioAY.isDefined && ratioAY === ratioXY,
+        s"expected symmetric join-key ratio: (a, y)=$ratioAY vs (x, y)=$ratioXY")
+
+      // 3. PartialAggregate traversal recovers origin NDV from child.
+      val pa = PartialAggregate(Seq(a, b), Nil, Nil, lTab)
+      assert(AggregateEstimation.estimateGroupReductionRatio(pa, Seq(a)) === Some(100.0 / 10000.0))
+
+      // 4. estimateInjectiveReductionRatio distinguishes injective wrappers from transforms.
+      val sTab = StatsTestPlan(
+        outputList = Seq(c, s),
+        rowCount = 1000,
+        attributeStats = AttributeMap(Seq(
+          c -> ColumnStat(distinctCount = Some(1000), min = Some(1), max = Some(1000),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)),
+          s -> ColumnStat(distinctCount = Some(1000), min = Some(1), max = Some(1000),
+            nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)))))
+      val modAlias = Alias(Remainder(c, Literal(5)), "c_mod")()
+      val padAlias = Alias(
+        CharVarcharUtils.addPaddingForScan(
+          s, CharType(4), CharVarcharReadMode.Padding, firstClassTypes = false),
+        "s_pad")()
+      val proj = Project(Seq(c, modAlias, padAlias), sTab)
+      // Upper bound for `c % 5` is 1.0, but injective lower bound is None (non-injective).
+      assert(AggregateEstimation.estimateGroupReductionRatio(proj, Seq(modAlias.toAttribute)) ===
+        Some(1.0))
+      assert(AggregateEstimation.estimateInjectiveReductionRatio(
+        proj, Seq(modAlias.toAttribute)).isEmpty)
+      // CHAR readSidePadding is injective, preserving the 1.0 uniqueness proof.
+      assert(AggregateEstimation.estimateInjectiveReductionRatio(
+        proj, Seq(padAlias.toAttribute)) === Some(1.0))
+      // Bare unique column alongside non-injective transform still proves 1.0 uniqueness.
+      assert(AggregateEstimation.estimateInjectiveReductionRatio(
+        proj, Seq(c, modAlias.toAttribute)) === Some(1.0))
     }
   }
 

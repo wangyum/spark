@@ -37,9 +37,9 @@ import org.apache.spark.sql.types.{Decimal, DecimalType, DoubleType}
  * `DISTINCT`), using the Locality Theorem of Multiplicity and [[MergeBuffer]] for post-join
  * merging.
  *
- * Duplicate-agnostic set deduplication (`LeftSemi`/`LeftAnti` right subtrees, outer/cross/non-equi
- * `DISTINCT`, and all-DISTINCT aggregates) is handled by the sibling rule
- * [[PushPartialDeduplicationThroughJoin]].
+ * Duplicate-agnostic set deduplication (`LeftSemi`/`LeftAnti`/`ExistenceJoin` right subtrees,
+ * outer/cross/non-equi `DISTINCT`, and all-DISTINCT aggregates) is handled physically before
+ * shuffle exchanges by `InsertPartialDeduplication`.
  */
 object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   with AliasHelper
@@ -72,7 +72,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       j: Join): Boolean = {
     !agg.isStreaming &&
       !hasDirectPartialAggregate(j) &&
-      hasDeeperShuffle(j, conf, duplicateAgnostic = false) &&
+      hasDeeperShuffle(j, conf) &&
       agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
       j.condition.forall(_.deterministic) &&
       agg.groupingExpressions.forall(_.deterministic) &&
@@ -80,7 +80,19 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       projOpt.forall(_.forall(_.deterministic))
   }
 
-  private case class PushedBuffer(attrs: Seq[Attribute], ownMult: Option[Attribute])
+  private case class PushedBuffer(
+      attrs: Seq[Attribute],
+      ownMult: Option[Attribute],
+      keepOuterFilter: Boolean)
+
+  private case class AggDemand(
+      ae: AggregateExpression,
+      fnRefs: AttributeSet,
+      filterRefs: AttributeSet) {
+    def isOwnedBy(out: AttributeSet): Boolean =
+      (fnRefs.nonEmpty && fnRefs.subsetOf(out)) ||
+        (fnRefs.isEmpty && filterRefs.nonEmpty && filterRefs.subsetOf(out))
+  }
 
   private case class PushResult(
       plan: LogicalPlan,
@@ -110,9 +122,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val distinctAggs = agg.aggregateExpressions
       .flatMap(_.collect { case ae: AggregateExpression => ae })
       .distinctBy(_.canonicalized)
-    // Pure DISTINCT join trees containing outer/cross joins defer to
-    // `PushPartialDeduplicationThroughJoin` so both sides can be deduplicated without pulling
-    // post-join aliases (such as `COALESCE` over a null-supplying side) below an outer join.
+    // Pure DISTINCT join trees containing outer/cross joins defer to physical
+    // `InsertPartialDeduplication` so both sides can be deduplicated at shuffle boundaries
+    // without pulling post-join aliases (such as `COALESCE` over a null-supplying side) below an
+    // outer join.
     def hasOuterOrCross(p: LogicalPlan): Boolean = p match {
       case j: Join =>
         j.joinType match {
@@ -181,8 +194,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       agg.groupingExpressions.map(_.asInstanceOf[Attribute]).distinctBy(_.exprId)
     private val refGroups: Seq[(Attribute, AttributeSet)] =
       groupAttrs.map(g => g -> replaceAlias(g, aliasNodes).references).filter(_._2.nonEmpty)
-    private val refAggs: Seq[(AggregateExpression, AttributeSet)] =
-      distinctAggs.map(ae => ae -> replaceAlias(ae, aliasNodes).references).filter(_._2.nonEmpty)
+    private val aggDemands: Seq[AggDemand] = distinctAggs.map { ae =>
+      val fnRefs = replaceAlias(ae.aggregateFunction, aliasNodes).references
+      val filterRefs = ae.filter.map(f => replaceAlias(f, aliasNodes).references)
+        .getOrElse(AttributeSet.empty)
+      AggDemand(ae, fnRefs, filterRefs)
+    }
 
     private def canSplitAt(j: Join, parentKeys: Seq[Expression]): Boolean = {
       val jOut = j.outputSet
@@ -191,7 +208,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       def fitsOneSide(refs: AttributeSet): Boolean = refs.subsetOf(lOut) || refs.subsetOf(rOut)
       parentKeys.forall(k => fitsOneSide(k.references)) &&
         refGroups.forall { case (_, refs) => !refs.subsetOf(jOut) || fitsOneSide(refs) } &&
-        refAggs.forall { case (_, refs) => !refs.subsetOf(jOut) || fitsOneSide(refs) }
+        aggDemands.forall { d =>
+          (d.fnRefs.isEmpty || !d.fnRefs.subsetOf(jOut) || fitsOneSide(d.fnRefs)) &&
+            (d.filterRefs.isEmpty || !d.filterRefs.subsetOf(jOut) || fitsOneSide(d.filterRefs))
+        }
     }
 
     def run(): Option[LogicalPlan] =
@@ -201,15 +221,18 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
     private def pushSubtree(
         plan: LogicalPlan,
+        otherSide: LogicalPlan,
         parentKeys: Seq[Expression],
         shuffleDepth: Int,
-        canStopHere: Boolean): Option[PushResult] = {
+        canStopHere: Boolean,
+        isShuffleJoin: Boolean): Option[PushResult] = {
       if (guard.isProtected(plan)) {
         None
       } else {
         pushIntoJoin(plan, parentKeys, shuffleDepth)
           .orElse(Option.when(canStopHere)(
-            tryPushNode(plan, parentKeys, isTopShuffleLevel = shuffleDepth == 1)).flatten)
+            tryPushNode(plan, otherSide, parentKeys,
+              isTopShuffleLevel = shuffleDepth == 1, isShuffleJoin)).flatten)
       }
     }
 
@@ -227,9 +250,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       if (!canSplitAt(j, parentKeys)) {
         return None
       }
-      val isBoundary = isShuffleBoundary(j, conf)
-      val (allowLeft, allowRight) =
-        allowedSides(j, isBoundary, conf, duplicateAgnostic = false)
+      val isShuffleJoin = getQualifiedBroadcastBuildSide(j, conf).isEmpty
+      val isBoundary = isShuffleJoin || isExpandingJoin(j)
+      val (allowLeft, allowRight) = allowedSides(j, isBoundary, conf)
       if (!allowLeft && !allowRight) {
         return None
       }
@@ -237,9 +260,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         parentKeys.partition(_.references.subsetOf(j.left.outputSet))
       val nextDepth = if (isBoundary) shuffleDepth + 1 else shuffleDepth
       val resL = Option.when(allowLeft)(
-        pushSubtree(j.left, lParentKeys ++ keyPairs.map(_.left), nextDepth, isBoundary)).flatten
+        pushSubtree(j.left, j.right, lParentKeys ++ keyPairs.map(_.left),
+          nextDepth, isBoundary, isShuffleJoin)).flatten
       val resR = Option.when(allowRight)(
-        pushSubtree(j.right, rParentKeys ++ keyPairs.map(_.right), nextDepth, isBoundary)).flatten
+        pushSubtree(j.right, j.left, rParentKeys ++ keyPairs.map(_.right),
+          nextDepth, isBoundary, isShuffleJoin)).flatten
       val wrapperAttrs = innerProjOpt.map(_.map(_.asInstanceOf[Attribute]))
       rebuildJoin(j, wrapperAttrs, keyPairs, resL, resR)
     }
@@ -285,34 +310,75 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
     private def tryPushNode(
         plan: LogicalPlan,
+        otherSide: LogicalPlan,
         joinKeys: Seq[Expression],
-        isTopShuffleLevel: Boolean): Option[PushResult] = {
+        isTopShuffleLevel: Boolean,
+        isShuffleJoin: Boolean): Option[PushResult] = {
       val out = plan.outputSet
-      val planGroup = refGroups.collect { case (g, refs) if refs.subsetOf(out) => g }
-      val planAggs = refAggs.collect { case (ae, refs) if refs.subsetOf(out) => ae }
-      val hasOtherSideAggs = refAggs.exists { case (_, refs) => !refs.subsetOf(out) }
-      val neededSet = AttributeSet(planGroup ++ planAggs)
+      val ownedDemands = aggDemands.filter(_.isOwnedBy(out))
+      // Every owned aggregate's filter must either lie completely on this side or be disjoint
+      // from it (evaluated post-join).
+      if (!ownedDemands.forall(d =>
+          d.filterRefs.isEmpty || d.filterRefs.subsetOf(out) ||
+            d.filterRefs.intersect(out).isEmpty)) {
+        return None
+      }
+      // Attributes referenced by filters evaluated post-join on other-side aggregates must stay
+      // in this node's grouping keys so the outer Aggregate can still evaluate those filters.
+      // Reject non-exact key types (e.g. Float/Double `-0.0` vs `0.0` or non-binary collations)
+      // because pre-grouping would normalize values before the post-join FILTER observes them.
+      val outerFilterAttrs = aggDemands.collect {
+        case d if !d.isOwnedBy(out) && d.filterRefs.nonEmpty && d.filterRefs.subsetOf(out) =>
+          d.ae.filter.get.references.toSeq
+      }.flatten.distinctBy(_.exprId)
+      if (!outerFilterAttrs.forall(a => hasExactKeyRepresentation(a.dataType))) {
+        return None
+      }
+      val baseGroup = refGroups.collect { case (g, refs) if refs.subsetOf(out) => g }
+      val planGroup = (baseGroup ++ outerFilterAttrs).distinctBy(_.exprId)
+      val planAggSpecs = ownedDemands.map { d =>
+        val filterOnSide = d.filterRefs.nonEmpty && d.filterRefs.subsetOf(out)
+        val pushedFilter = if (filterOnSide) d.ae.filter else None
+        val keepOuterFilter = d.ae.filter.isDefined && !filterOnSide
+        (d.ae, pushedFilter, keepOuterFilter)
+      }
+      val neededSet = AttributeSet(
+        planGroup ++ planAggSpecs.flatMap { case (ae, pushedFilter, _) =>
+          ae.aggregateFunction.references.toSeq ++ pushedFilter.toSeq.flatMap(_.references)
+        })
       val neededAliases = topProjList.collect {
         case a: Alias if neededSet.contains(a.toAttribute) => a
       }
       if (!joinKeys.forall(canPushUnconditionally) ||
           !neededAliases.forall(a => canPushUnconditionally(a.child)) ||
-          !planAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
+          !planAggSpecs.forall { case (ae, pushedFilter, _) =>
+            ae.aggregateFunction.children.forall(canPushUnconditionally) &&
+              pushedFilter.forall(f => canPushUnconditionally(replaceAlias(f, aliasNodes)))
+          }) {
         return None
       }
       val keyPlan = resolveJoinKeys(joinKeys, planGroup, neededAliases)
-      val partialFns = planAggs.map { ae =>
-        ae -> ae.aggregateFunction.asInstanceOf[SplittableAggregate].partialAggregateFunction
+      val partialFns = planAggSpecs.map { case (ae, pushedFilter, keepOuterFilter) =>
+        (ae, ae.aggregateFunction.asInstanceOf[SplittableAggregate].partialAggregateFunction,
+          pushedFilter, keepOuterFilter)
       }
-      val bufAttrs = partialFns.flatMap { case (_, fn) => fn.aggBufferAttributes }
-      // Without CBO stats, only push when no cross-side `partial_count(1)` multiplicity column is
-      // added (or when `maxReductionRatio == 1.0` explicitly opts out of ratio filtering).
-      val allowNoStatsPush =
-        (planAggs.nonEmpty && !hasOtherSideAggs) ||
-          totalMultAggKeys.isEmpty ||
-          conf.pushPartialAggregationThroughJoinMaxReductionRatio == 1.0
+      val bufAttrs = partialFns.flatMap { case (_, fn, _, _) => fn.aggBufferAttributes }
+      val ownedKeys = ownedDemands.map(_.ae.canonicalized).toSet
+      val hasOtherSideMult = totalMultAggKeys.exists(!ownedKeys.contains(_))
+      val isPureOppositeCount = planAggSpecs.isEmpty && hasOtherSideMult
+      // Without CBO stats:
+      //  - At ratio == 1.0: allow same-side/DISTINCT at any shuffle depth, and opposite-side
+      //    `PartialCount` only at the top shuffle boundary (preventing inner PK tables from
+      //    wasting CPU on unreduced multiplicity counts).
+      //  - At ratio < 1.0: reject no-stats pushes except small asymmetric leaf `PartialCount`
+      //    when adaptive partial aggregation is enabled (e.g. TPC-DS Q24a/Q24b).
+      val allowNoStatsAtOne = !isPureOppositeCount || isTopShuffleLevel
+      val allowNoStatsFallback =
+        isPureOppositeCount && canSpeculateSmallCount(plan, otherSide, isShuffleJoin, conf)
       if (!Aggregate.supportsHashAggregate(bufAttrs, keyPlan.groupingAttrs) ||
-          !shouldPush(plan, keyPlan.cboGroupingExps, isTopShuffleLevel, allowNoStatsPush, conf)) {
+          !shouldPush(plan, keyPlan.cboGroupingExps, conf,
+            allowNoStatsAtOne = allowNoStatsAtOne,
+            allowNoStatsFallback = allowNoStatsFallback)) {
         return None
       }
       Some(buildPartialAggregate(plan, keyPlan, partialFns, neededAliases))
@@ -363,12 +429,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     private def buildPartialAggregate(
         plan: LogicalPlan,
         keyPlan: JoinKeyPlan,
-        partialFns: Seq[(AggregateExpression, DeclarativeAggregate)],
+        partialFns: Seq[(AggregateExpression, DeclarativeAggregate, Option[Expression], Boolean)],
         neededAliases: Seq[Alias]): PushResult = {
-      val aggEntries = partialFns.map { case (ae, targetFn) =>
+      val aggEntries = partialFns.map { case (ae, targetFn, pushedFilter, keepOuterFilter) =>
         (ae.canonicalized,
-          ae.copy(aggregateFunction = targetFn, mode = Partial),
-          targetFn.aggBufferAttributes.map(_.newInstance()))
+          ae.copy(aggregateFunction = targetFn, mode = Partial, filter = pushedFilter),
+          targetFn.aggBufferAttributes.map(_.newInstance()),
+          keepOuterFilter)
       }
       // Locality Theorem of Multiplicity: emit `partial_count(1)` iff any aggregate outside
       // this node needs row multiplicity.
@@ -390,8 +457,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       PushResult(
         plan = pa,
         keyRewrites = keyPlan.keyRewrites,
-        pushedBuffers = aggEntries.map { case (k, _, bufs) =>
-          k -> PushedBuffer(bufs, ownMultOpt)
+        pushedBuffers = aggEntries.map { case (k, _, bufs, keepOuterFilter) =>
+          k -> PushedBuffer(bufs, ownMultOpt, keepOuterFilter)
         }.toMap,
         mults = ownMultOpt.toSeq)
     }
@@ -411,8 +478,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             val otherMults =
               res.mults.filterNot(m => pushed.flatMap(_.ownMult).exists(_.exprId == m.exprId))
             val mergedFn = fn.mergeScaled(pushed.map(_.attrs), otherMults)
+            val outFilter = pushed match {
+              case Some(pb) if !pb.keepOuterFilter => None
+              case _ => ae.filter
+            }
             val rewritten = CurrentOrigin.withOrigin(ae.origin) {
-              ae.copy(aggregateFunction = mergedFn, mode = Complete)
+              ae.copy(aggregateFunction = mergedFn, mode = Complete, filter = outFilter)
             }
             rewritten.copyTagsFrom(ae)
             rewritten

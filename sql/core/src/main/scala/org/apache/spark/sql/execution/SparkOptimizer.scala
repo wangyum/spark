@@ -155,8 +155,7 @@ class SparkOptimizer(
         EliminateLimits),
       Batch("User Provided Optimizers", fixedPoint, experimentalMethods.extraOptimizations: _*),
       Batch("Partial Aggregation Optimization", Once,
-        PushPartialAggregationThroughJoin,
-        PushPartialDeduplicationThroughJoin),
+        PushPartialAggregationThroughJoin),
       Batch("Replace CTE with Repartition", Once, ReplaceCTERefWithRepartition),
       Batch("Replace Repartition with CTE Reuse", Once, ReplaceRepartitionWithCTEReuse),
       // Must run last: it inspects the final plan shape to mark scans that can run in a single

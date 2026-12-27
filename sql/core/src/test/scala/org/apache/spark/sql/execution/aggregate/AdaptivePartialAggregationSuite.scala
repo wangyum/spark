@@ -1797,13 +1797,14 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
       }
     }
 
-    // Group-only pushed PartialAggregate (LEFT SEMI right-side dedup, empty aggregateExpressions)
-    // also inherits adaptive pass-through under both codegen and interpreted execution.
+    // Physical pre-shuffle deduplication (LEFT SEMI right-side dedup inserted by
+    // InsertPartialDeduplication, empty aggregateExpressions) also inherits adaptive pass-through
+    // under both codegen and interpreted execution.
     withTempView("semi_hc_l", "semi_hc_r") {
       spark.range(0, 200, 1, 2).selectExpr("id").createOrReplaceTempView("semi_hc_l")
       // Use a distinct non-Range-distinctKeys right side (`id % 1000` on 201 rows -> 201 unique
-      // keys, different canonical plan from `semi_hc_l`) so PushPartialDeduplicationThroughJoin
-      // pushes a group-only PartialAggregate that adaptive pass-through then bypasses.
+      // keys, different canonical plan from `semi_hc_l`) so InsertPartialDeduplication inserts a
+      // pre-shuffle group-only HashAggregateExec that adaptive pass-through then bypasses.
       spark.range(0, 201, 1, 2).selectExpr("id % 1000 as id").createOrReplaceTempView("semi_hc_r")
       val semiQ = "SELECT l.id FROM semi_hc_l l LEFT SEMI JOIN semi_hc_r r ON l.id = r.id"
       val semiRef = withSQLConf(
@@ -1819,11 +1820,13 @@ class AdaptivePartialAggregationSuite extends QueryTest with SharedSparkSession
             pushedPartialAggConfs(wholeStage)): _*) {
           val df = spark.sql(semiQ)
           df.collect()
-          val pushedAggs = collect(df.queryExecution.executedPlan) {
-            case agg: HashAggregateExec if isPushedPartialPhase(agg) => agg
+          val dedupAggs = collect(df.queryExecution.executedPlan) {
+            case agg: HashAggregateExec
+                if agg.aggregateExpressions.isEmpty &&
+                  agg.requiredChildDistributionExpressions.isEmpty => agg
           }
-          assert(pushedAggs.size === 1 && pushedAggs.head.aggregateExpressions.isEmpty)
-          assert(passThroughRows(pushedAggs.head) > 0)
+          assert(dedupAggs.size === 1)
+          assert(passThroughRows(dedupAggs.head) > 0)
           checkAnswer(df, semiRef)
         }
       }

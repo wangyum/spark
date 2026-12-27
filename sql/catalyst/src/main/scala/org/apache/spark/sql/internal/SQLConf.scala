@@ -4309,9 +4309,11 @@ object SQLConf {
       .internal()
       .doc("Maximum estimated group reduction ratio (estimated output groups / input rows, in " +
         "(0.0, 1.0]) required for CBO to push a map-side partial aggregation below a join when " +
-        s"'${PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key}' is true. Values below 1.0 also " +
-        "require the estimated ratio to stay below the unique-key error band " +
-        "(1 - spark.sql.statistics.ndv.maxError).")
+        s"'${PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN_ENABLED.key}' is true. Values in (0.0, 1.0) " +
+        "require CBO column statistics (except small asymmetric opposite-side multiplicity " +
+        "counting when adaptive partial aggregation is enabled) and stay below the unique-key " +
+        "error band (1 - spark.sql.statistics.ndv.maxError). A value of 1.0 permits candidates " +
+        "without column statistics while still rejecting inputs proven unique by statistics.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf

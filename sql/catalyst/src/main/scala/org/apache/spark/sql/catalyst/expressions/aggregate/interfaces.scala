@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
-import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE_EXPRESSION, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE_EXPRESSION, PLAN_EXPRESSION, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types._
@@ -509,8 +509,9 @@ private[sql] object SplittableAggregate {
     NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)
 
   def unapply(ae: AggregateExpression): Option[SplittableAggregate] = ae match {
-    case AggregateExpression(fn: SplittableAggregate, Complete, false, None, _)
-        if fn.isSplittable =>
+    case AggregateExpression(fn: SplittableAggregate, Complete, false, filterOpt, _)
+        if fn.isSplittable &&
+          filterOpt.forall(f => f.deterministic && !f.containsPattern(PLAN_EXPRESSION)) =>
       Some(fn)
     case _ => None
   }

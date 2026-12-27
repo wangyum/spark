@@ -31,10 +31,10 @@ import org.apache.spark.sql.types.{DataType, UserDefinedType}
 
 /**
  * Shared safety, shuffle-boundary, and profitability guardrails used by both
- * [[PushPartialAggregationThroughJoin]] (algebraic multiset pushdown) and
- * [[PushPartialDeduplicationThroughJoin]] (duplicate-agnostic set deduplication).
+ * [[PushPartialAggregationThroughJoin]] (logical algebraic multiset pushdown) and physical
+ * pre-shuffle deduplication (`InsertPartialDeduplication`).
  */
-private[optimizer] object JoinPushdownGuard extends PredicateHelper with JoinSelectionHelper {
+private[sql] object JoinPushdownGuard extends PredicateHelper with JoinSelectionHelper {
 
   object JoinWithOptionalProject {
     def unapply(plan: LogicalPlan): Option[(Option[Seq[NamedExpression]], Join)] = plan match {
@@ -73,19 +73,14 @@ private[optimizer] object JoinPushdownGuard extends PredicateHelper with JoinSel
   def isShuffleBoundary(join: Join, conf: SQLConf): Boolean =
     getQualifiedBroadcastBuildSide(join, conf).isEmpty || isExpandingJoin(join)
 
-  def hasDeeperShuffle(
-      plan: LogicalPlan,
-      conf: SQLConf,
-      duplicateAgnostic: Boolean): Boolean = plan match {
+  def hasDeeperShuffle(plan: LogicalPlan, conf: SQLConf): Boolean = plan match {
     case j: Join if isShuffleBoundary(j, conf) => true
     case j: Join =>
-      val (probeLeft, probeRight) = splittableProbeSides(j, conf, duplicateAgnostic)
-      (probeLeft && hasDeeperShuffle(j.left, conf, duplicateAgnostic)) ||
-        (probeRight && hasDeeperShuffle(j.right, conf, duplicateAgnostic))
-    case Project(projList, child)
-        if (duplicateAgnostic && projList.forall(_.deterministic)) ||
-          projList.forall(_.isInstanceOf[Attribute]) =>
-      hasDeeperShuffle(child, conf, duplicateAgnostic)
+      val (probeLeft, probeRight) = splittableProbeSides(j, conf)
+      (probeLeft && hasDeeperShuffle(j.left, conf)) ||
+        (probeRight && hasDeeperShuffle(j.right, conf))
+    case Project(projList, child) if projList.forall(_.isInstanceOf[Attribute]) =>
+      hasDeeperShuffle(child, conf)
     case _ => false
   }
 
@@ -97,31 +92,26 @@ private[optimizer] object JoinPushdownGuard extends PredicateHelper with JoinSel
   def allowedSides(
       join: Join,
       isBoundary: Boolean,
-      conf: SQLConf,
-      duplicateAgnostic: Boolean): (Boolean, Boolean) = {
+      conf: SQLConf): (Boolean, Boolean) = {
     if (isBoundary) {
-      splittableSides(join.joinType, duplicateAgnostic)
+      splittableSides(join.joinType)
     } else {
-      val (probeLeft, probeRight) = splittableProbeSides(join, conf, duplicateAgnostic)
-      (probeLeft && hasDeeperShuffle(join.left, conf, duplicateAgnostic),
-        probeRight && hasDeeperShuffle(join.right, conf, duplicateAgnostic))
+      val (probeLeft, probeRight) = splittableProbeSides(join, conf)
+      (probeLeft && hasDeeperShuffle(join.left, conf),
+        probeRight && hasDeeperShuffle(join.right, conf))
     }
   }
 
-  private def splittableSides(jt: JoinType, duplicateAgnostic: Boolean): (Boolean, Boolean) =
+  private def splittableSides(jt: JoinType): (Boolean, Boolean) =
     jt match {
       case Inner => (true, true)
-      case LeftOuter | RightOuter | FullOuter | Cross if duplicateAgnostic => (true, true)
       case LeftOuter | LeftSemi | LeftAnti => (true, false)
       case RightOuter => (false, true)
       case _ => (false, false)
     }
 
-  private def splittableProbeSides(
-      j: Join,
-      conf: SQLConf,
-      duplicateAgnostic: Boolean): (Boolean, Boolean) = {
-    val (sideLeft, sideRight) = splittableSides(j.joinType, duplicateAgnostic)
+  private def splittableProbeSides(j: Join, conf: SQLConf): (Boolean, Boolean) = {
+    val (sideLeft, sideRight) = splittableSides(j.joinType)
     getQualifiedBroadcastBuildSide(j, conf) match {
       case Some(BuildLeft) => (false, sideRight)
       case Some(BuildRight) => (sideLeft, false)
@@ -129,53 +119,103 @@ private[optimizer] object JoinPushdownGuard extends PredicateHelper with JoinSel
     }
   }
 
+  private val SMALL_COUNT_BROADCAST_MULTIPLIER = 8L
+  private val SMALL_COUNT_MIN_ASYMMETRY_FACTOR = 100L
+  private val DEFAULT_SMALL_COUNT_BASE_BYTES = 10L * 1024 * 1024
+
   /**
    * Profitability gate aligned with Spark's [[AggregateEstimation]] cardinality model:
    *  - Never pushes an already-reduced or unique input.
    *  - With CBO row-count and column stats: pushes iff the estimated upper-bound group reduction
-   *    ratio is at most `maxReductionRatio` (and below the unique-key error band
-   *    `1 - ndvMaxError` whenever `maxReductionRatio < 1.0`).
-   *  - Without CBO or when stats are missing/unestimable: pushes at most one shuffle boundary
-   *    (`isTopShuffleLevel && allowNoStatsPush`).
+   *    ratio is at most `maxReductionRatio` and below the unique-key error band
+   *    `1 - ndvMaxError`.
+   *  - Without CBO or when stats are missing/unestimable:
+   *    - `maxReductionRatio == 1.0`: allows pushing when `allowNoStatsAtOne` is true (acting as a
+   *      no-stats push hint while still blocking unique inputs whenever stats are present).
+   *    - `maxReductionRatio < 1.0`: rejects unless `allowNoStatsFallback` is true (used only for
+   *      small asymmetric opposite-side `PartialCount` when adaptive partial aggregation is on).
    */
   def shouldPush(
       plan: LogicalPlan,
       groupingExps: ExpressionSet,
-      isTopShuffleLevel: Boolean,
-      allowNoStatsPush: Boolean,
-      conf: SQLConf): Boolean = {
-    if (isAlreadyReduced(plan, groupingExps)) {
+      conf: SQLConf,
+      allowNoStatsAtOne: Boolean = true,
+      allowNoStatsFallback: Boolean = false): Boolean = {
+    if (isAlreadyReduced(plan, groupingExps, conf)) {
       return false
     }
     val maxRatio = conf.pushPartialAggregationThroughJoinMaxReductionRatio
+    val uniqueBand = 1.0 - conf.ndvMaxError
     if (!conf.cboEnabled || plan.stats.rowCount.isEmpty) {
-      isTopShuffleLevel && allowNoStatsPush
-    } else {
-      val uniqueBand = 1.0 - conf.ndvMaxError
+      if (maxRatio == 1.0) allowNoStatsAtOne else allowNoStatsFallback
+    } else if (maxRatio == 1.0) {
       AggregateEstimation.estimateGroupReductionRatio(plan, groupingExps.toSeq) match {
-        case Some(ratio) =>
-          if (maxRatio == 1.0) isTopShuffleLevel || ratio < uniqueBand
-          else ratio <= maxRatio && ratio < uniqueBand
-        case None =>
-          if (!AggregateEstimation.hasCartesianFallbackRowCount(plan) &&
-              plan.stats.attributeStats.isEmpty) {
-            // Table has rowCount only (no column-level stats): match the no-CBO 1-level policy.
-            isTopShuffleLevel && allowNoStatsPush
-          } else {
-            // Partial column stats or a Cartesian-fallback join cannot prove reduction under CBO;
-            // only push at depth 1 when `maxReductionRatio == 1.0` opts out of ratio filtering.
-            isTopShuffleLevel && maxRatio == 1.0
-          }
+        case Some(r) if r < uniqueBand => true
+        case _ =>
+          val provenUnique = AggregateEstimation
+            .estimateInjectiveReductionRatio(plan, groupingExps.toSeq)
+            .exists(_ >= uniqueBand)
+          !provenUnique && allowNoStatsAtOne
       }
+    } else {
+      AggregateEstimation.estimateGroupReductionRatio(plan, groupingExps.toSeq)
+        .map(r => r <= maxRatio && r < uniqueBand)
+        .getOrElse {
+          allowNoStatsFallback && !AggregateEstimation
+            .estimateInjectiveReductionRatio(plan, groupingExps.toSeq)
+            .exists(_ >= uniqueBand)
+        }
     }
   }
 
-  private def isAlreadyReduced(plan: LogicalPlan, groupingExps: ExpressionSet): Boolean =
+  /**
+   * Without column statistics (e.g. CBO disabled), allow opposite-side `PartialCount` only on a
+   * small leaf scan joining against a much larger shuffle partner when runtime pass-through
+   * (`adaptivePartialAggregation`) is enabled. A non-reducing side adds negligible work and passes
+   * through at runtime, whereas a duplicating dimension (such as TPC-DS Q24a/Q24b
+   * `customer_address`) avoids large join fanout and can shrink below the broadcast threshold.
+   */
+  def canSpeculateSmallCount(
+      side: LogicalPlan,
+      otherSide: LogicalPlan,
+      isShuffleJoin: Boolean,
+      conf: SQLConf): Boolean = {
+    if (!isShuffleJoin || !conf.adaptivePartialAggregationEnabled || !isSimpleScanSubtree(side)) {
+      return false
+    }
+    val baseThreshold =
+      if (conf.autoBroadcastJoinThreshold > 0) conf.autoBroadcastJoinThreshold
+      else DEFAULT_SMALL_COUNT_BASE_BYTES
+    val maxSideBytes = BigInt(baseThreshold) * SMALL_COUNT_BROADCAST_MULTIPLIER
+    val sideBytes = side.stats.sizeInBytes
+    val otherBytes = otherSide.stats.sizeInBytes
+    sideBytes > 0 && sideBytes <= maxSideBytes &&
+      otherBytes >= sideBytes * SMALL_COUNT_MIN_ASYMMETRY_FACTOR
+  }
+
+  private def isSimpleScanSubtree(plan: LogicalPlan): Boolean = plan match {
+    case _: LeafNode => true
+    case Project(_, child) => isSimpleScanSubtree(child)
+    case Filter(_, child) => isSimpleScanSubtree(child)
+    case _ => false
+  }
+
+  private def isAlreadyReduced(
+      plan: LogicalPlan,
+      groupingExps: ExpressionSet,
+      conf: SQLConf): Boolean =
     plan match {
       case _: Aggregate | _: PartialAggregate | Project(_, _: PartialAggregate) => true
       case _ =>
-        plan.stats.rowCount.exists(_ <= 1) ||
-          plan.distinctKeys.exists(_.subsetOf(DistinctKeyVisitor.joinKeySet(groupingExps.toSeq)))
+        plan.maxRows.exists(_ <= 1L) ||
+          plan.distinctKeys.exists(_.subsetOf(DistinctKeyVisitor.joinKeySet(groupingExps.toSeq))) ||
+          plan.stats.rowCount.exists { rows =>
+            rows <= 1L || (conf.cboEnabled && groupingExps.exists {
+              case a: Attribute =>
+                plan.stats.attributeStats.get(a).flatMap(_.distinctCount).exists(_ >= rows)
+              case _ => false
+            })
+          }
     }
 
   /**

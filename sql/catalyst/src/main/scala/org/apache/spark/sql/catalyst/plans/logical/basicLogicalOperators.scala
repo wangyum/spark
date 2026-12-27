@@ -1591,7 +1591,8 @@ case class PartialAggregate(
     "PartialAggregate requires non-empty groupingExpressions; " +
       "empty grouping would emit a row per empty partition.")
   require(aggregateExpressions.forall(ae =>
-    ae.mode == Partial && !ae.isDistinct && ae.filter.isEmpty))
+    ae.mode == Partial && !ae.isDistinct &&
+      ae.filter.forall(f => f.deterministic && !f.containsPattern(PLAN_EXPRESSION))))
   require(
     bufferAttributes.iterator.corresponds(
       aggregateExpressions.iterator.flatMap(_.aggregateFunction.aggBufferAttributes))(
