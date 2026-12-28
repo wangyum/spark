@@ -23,8 +23,10 @@ import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Descending, Rand, RowNumber, SortOrder, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.execution.{LocalTableScanExec, ReplacePartialWindowGroupLimitWithHash, SortExec}
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.{
+  LocalTableScanExec, ReplaceSortWithHashWindowGroupLimit, SortExec}
+import org.apache.spark.sql.execution.adaptive.{
+  AdaptiveSparkPlanHelper, DisableAdaptiveExecutionSuite, EnableAdaptiveExecutionSuite}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
 import org.apache.spark.sql.functions.{lit, repeat}
 import org.apache.spark.sql.internal.SQLConf
@@ -32,7 +34,7 @@ import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
-class HashWindowGroupLimitSuite
+abstract class HashWindowGroupLimitSuiteBase
     extends QueryTest
     with SharedSparkSession
     with AdaptiveSparkPlanHelper {
@@ -120,7 +122,7 @@ class HashWindowGroupLimitSuite
       val plan = WindowGroupLimitExec(
         Seq(kAttr), Seq(SortOrder(Rand(0), Ascending)), RowNumber(), 1, Partial, scan)
       withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> "true") {
-        val rewritten = ReplacePartialWindowGroupLimitWithHash(plan)
+        val rewritten = ReplaceSortWithHashWindowGroupLimit(plan)
           .asInstanceOf[WindowGroupLimitExec]
         assert(rewritten.mode == Partial)
         assert(rewritten.requiredChildOrdering.head.nonEmpty)
@@ -207,6 +209,37 @@ class HashWindowGroupLimitSuite
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
         SQLConf.USE_PARTITION_EVALUATOR.key -> "false")
       assert(partialLimits(dfNoEval).head.mode == PartialHash)
+    }
+  }
+
+  test("Correctness: ByteType and ShortType single-long-key partition columns") {
+    withTempView("byte_short_t") {
+      // Values fit both TINYINT and SMALLINT ranges so the CAST itself never overflows under
+      // either ANSI setting, and only exercises SingleLongTop1Map's KEY_BYTE/KEY_SHORT dispatch
+      // (otherwise untested, since every other single-long-key test here uses an Integer/Long
+      // column), not an unrelated cast-overflow error.
+      Seq((1, 10, "a"), (1, 20, "b"), (2, 5, "c"), (2, 15, "d"), (-5, 1, "e"), (-5, 2, "f"))
+        .toDF("k", "ts", "payload").repartition(2).createOrReplaceTempView("byte_short_t")
+
+      Seq("BYTE", "SHORT").foreach { castType =>
+        val query =
+          s"""
+             |SELECT kb, ts, payload FROM (
+             |  SELECT CAST(k AS $castType) AS kb, ts, payload FROM byte_short_t
+             |)
+             |QUALIFY ROW_NUMBER() OVER (PARTITION BY kb ORDER BY ts DESC) = 1
+             |""".stripMargin
+        Seq(true, false).foreach { ansiEnabled =>
+          val df = checkMatchesSortBaseline(
+            query,
+            SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+            SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString)
+          val partials = partialLimits(df)
+          assert(partials.size == 1 && partials.head.mode == PartialHash,
+            s"Expected PartialHash for CAST(k AS $castType) partition key " +
+              s"(ANSI = $ansiEnabled):\n${df.queryExecution}")
+        }
+      }
     }
   }
 
@@ -413,7 +446,7 @@ class HashWindowGroupLimitSuite
         s"Expected no SortExec below PartialHash:\n$plan")
 
       // Bucketed AND sorted by (k, ts) with ORDER BY ts ASC: child already satisfies ordering,
-      // so ReplacePartialWindowGroupLimitWithHash keeps Partial, EnsureRequirements adds no sort,
+      // so ReplaceSortWithHashWindowGroupLimit keeps Partial, EnsureRequirements adds no sort,
       // and RemoveRedundantWindowGroupLimits removes the redundant partial node.
       rows.toDF("k", "ts", "payload")
         .coalesce(1)
@@ -523,7 +556,7 @@ class HashWindowGroupLimitSuite
     val output = Seq(kAttr, tsAttr, pAttr)
     val factory = new HashWindowGroupLimitEvaluatorFactory(
       Seq(kAttr), Seq(SortOrder(tsAttr, Descending)), output, 64L * 1024L,
-      null, null, null, null)
+      10000L, 1.05, 2.0, null, null, null, null)
     val kryo = new KryoSerializer(new SparkConf()).newInstance()
     val roundTripped = kryo.deserialize[HashWindowGroupLimitEvaluatorFactory](
       kryo.serialize(factory))
@@ -542,14 +575,24 @@ class HashWindowGroupLimitSuite
 
       val tc = new TaskContextImpl(0, 0, 0, 0L, 0, 0, tmm, new java.util.Properties(), null)
       val proj = UnsafeProjection.create(Array[DataType](LongType, IntegerType, StringType))
-      val inputRows: Seq[UnsafeRow] = (1 to 100).flatMap { k =>
+      val baseRows: Seq[(Any, Int, String)] = (1 to 100).flatMap { k =>
         Seq(
-          proj(InternalRow(k.toLong, 10, UTF8String.fromString("s"))).copy(),
-          proj(InternalRow(k.toLong, 30, UTF8String.fromString("x" * 200))).copy(),
-          proj(InternalRow(k.toLong, 20, UTF8String.fromString("mid"))).copy())
+          (k.toLong, 10, "s"),
+          (k.toLong, 30, "x" * 200),
+          (k.toLong, 20, "mid"))
       } ++ Seq(
-        proj(InternalRow(null, 5, UTF8String.fromString("n1"))).copy(),
-        proj(InternalRow(null, 15, UTF8String.fromString("n2_" + "z" * 100))).copy())
+        (null, 5, "n1"),
+        (null, 15, "n2_" + "z" * 100))
+      // One pair of rows sharing the exact same (p, k) = ("dup", 50) tuple, differing only in
+      // `ts`: positively exercises that GenericTop1Map merges rows within the same full
+      // partition-key tuple while keeping rows that share only `k` (a different `p`) separate.
+      // Both ts values stay below k = 50's existing winning ts = 30, so they do not affect the
+      // k-only (SingleLongTop1Map) grouping checked below.
+      val dupRows: Seq[(Any, Int, String)] = Seq((50L, 12, "dup"), (50L, 28, "dup"))
+      val fixtureRows = baseRows ++ dupRows
+      val inputRows: Seq[UnsafeRow] = fixtureRows.map { case (k, ts, p) =>
+        proj(InternalRow(k, ts, UTF8String.fromString(p))).copy()
+      }
 
       val iter = new HashTop1LimitIterator(
         inputRows.iterator,
@@ -558,6 +601,9 @@ class HashWindowGroupLimitSuite
         Seq(SortOrder(tsAttr, Descending)),
         tc,
         maxBytes = 8L * 1024L,
+        minRows = 10000L,
+        minCompaction = 1.05,
+        minCompactionToSpill = 2.0,
         numOutputRows = null,
         numFlushes = null,
         numPassthroughRows = null,
@@ -566,6 +612,27 @@ class HashWindowGroupLimitSuite
       val emitted = iter.map(_.copy()).toSeq
       tc.markTaskCompleted(None)
       assert(tmm.cleanUpAllAllocatedMemory() == 0L, "Expected zero leaked off-heap Tungsten memory")
+
+      if (partSpec.length == 2) {
+        // Every (p, k) tuple here is unique except the one deliberate ("dup", 50) pair, so
+        // exactly one row must have been merged away. A key-building bug that keyed only on `k`
+        // (ignoring `p`) would instead collapse every row sharing a `k` and drop far more than
+        // this single row, which `byKey.size`/`exists` below cannot tell apart from correct
+        // behavior since they also group by `k` alone.
+        assert(emitted.length == fixtureRows.length - 1,
+          s"Expected exactly 1 merged row (the (dup, 50) duplicate pair), got " +
+            s"${fixtureRows.length - emitted.length} merged:\n$emitted")
+        val dupWinner = emitted.filter(_.getUTF8String(2).toString == "dup")
+        assert(dupWinner.length == 1 && dupWinner.head.getInt(1) == 28,
+          s"Expected the (dup, 50) duplicate pair to merge to its higher-ts row (ts = 28):\n" +
+            s"$dupWinner")
+        // k = 50 also carries baseRows' 3 original (distinct-p) rows, so it keeps 4 rows total:
+        // those 3 plus the single merged ("dup", 50) winner.
+        val k50Rows = emitted.filter(r => !r.isNullAt(0) && r.getLong(0) == 50L)
+        assert(k50Rows.length == 4,
+          s"Expected k = 50 to keep 4 separate rows (3 original p's plus the merged dup pair), " +
+            s"got ${k50Rows.length}:\n$k50Rows")
+      }
 
       // Every non-null key must have emitted its true top-1 row (ts = 30), and NULL key ts = 15.
       val byKey = emitted.groupBy(r => if (r.isNullAt(0)) None else Some(r.getLong(0)))
@@ -577,3 +644,9 @@ class HashWindowGroupLimitSuite
     }
   }
 }
+
+class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase
+  with DisableAdaptiveExecutionSuite
+
+class HashWindowGroupLimitSuiteAE extends HashWindowGroupLimitSuiteBase
+  with EnableAdaptiveExecutionSuite

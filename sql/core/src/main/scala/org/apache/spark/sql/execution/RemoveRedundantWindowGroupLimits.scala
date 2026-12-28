@@ -39,6 +39,15 @@ object RemoveRedundantWindowGroupLimits extends Rule[SparkPlan] {
   def apply(plan: SparkPlan): SparkPlan = {
     // First downgrade PartialHash to Partial when its child already satisfies the required
     // ordering, avoiding unnecessary hash map work and exposing the child's ordering upward.
+    // A local sort left dangling directly above a node this downgrades from PartialHash to
+    // Partial (exposing the child's ordering) must be stripped here, within this same rule
+    // invocation, rather than left for the later `RemoveRedundantSorts` rule to clean up: the
+    // `transform` pass just below decides whether the Partial node itself is redundant via
+    // `removePartialLimit`'s `hasUpperSort` logic, which conservatively keeps a Partial node in
+    // place whenever a dangling sort still sits directly above it and that sort's own child is not
+    // itself a local sort (see `removePartialLimit`'s doc). Leaving the dangling sort in place for
+    // `RemoveRedundantSorts` to remove later does not help: by the time that rule runs, this one
+    // has already made its (needlessly conservative) redundancy decision.
     val downgraded = plan transformUp {
       case w @ WindowGroupLimitExec(partSpec, orderSpec, _, _, PartialHash, child)
           if SortOrder.orderingSatisfies(

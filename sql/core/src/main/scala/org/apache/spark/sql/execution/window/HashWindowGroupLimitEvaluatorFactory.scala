@@ -40,6 +40,9 @@ private[window] class HashWindowGroupLimitEvaluatorFactory(
     orderSpec: Seq[SortOrder],
     childOutput: Seq[Attribute],
     maxBytes: Long,
+    minRows: Long,
+    minCompaction: Double,
+    minCompactionToSpill: Double,
     numOutputRows: SQLMetric,
     numFlushes: SQLMetric,
     numPassthroughRows: SQLMetric,
@@ -53,13 +56,20 @@ private[window] class HashWindowGroupLimitEvaluatorFactory(
           inputs: Iterator[InternalRow]*): Iterator[InternalRow] = {
         val tc = TaskContext.get()
         assert(tc != null, "TaskContext must be set when executing HashTop1LimitIterator")
+        // Bound how much memory this non-cooperating consumer (see `TungstenTop1Arena.spill`)
+        // can hold onto: never more than this task's own fair share of a single Tungsten page,
+        // regardless of how high `maxBytes` is configured.
+        val effectiveMaxBytes = math.min(maxBytes, tc.taskMemoryManager().pageSizeBytes())
         new HashTop1LimitIterator(
           inputs.head,
           childOutput,
           partitionSpec,
           orderSpec,
           tc,
-          maxBytes,
+          effectiveMaxBytes,
+          minRows,
+          minCompaction,
+          minCompactionToSpill,
           numOutputRows,
           numFlushes,
           numPassthroughRows,
@@ -99,6 +109,29 @@ private[window] final class TungstenTop1Arena(
   private var pageEnd: Long = 0L
   private var peakBytes: Long = 0L
 
+  /**
+   * Always returns `0L`: this arena holds exactly one best-row-per-key candidate for every
+   * partition key seen so far, with no secondary representation to fall back to, so there is no
+   * way to honor a request to release memory without losing data.
+   *
+   * A third-party spill request (`trigger ne this`) would have to flush and free pages
+   * synchronously from inside the caller's own `acquireExecutionMemory` call stack, with no
+   * iterator output channel available there to emit the freed candidate rows first; freeing them
+   * anyway (e.g. via `freeAll()`) would silently drop the only surviving row for some partition
+   * keys. A self-triggered request (`trigger eq this`, the path `TaskMemoryManager
+   * .acquireExecutionMemory` takes when this consumer is itself the one requesting more memory)
+   * would reenter `insertOrUpdate` mid-call while it still holds a reference to the just-freed
+   * `indexArray`/data pages, risking use-after-free. A real implementation of this method would
+   * have to solve both before it can safely free anything, which is exactly the problem this
+   * arena's never-spills-to-disk design (see [[HashTop1LimitIterator]]) avoids by construction.
+   *
+   * As a result this operator never participates in `TaskMemoryManager`'s cross-consumer
+   * memory-pressure protocol the way, e.g., `HashAggregateExec`'s spillable aggregation map does:
+   * under memory pressure it can force sibling consumers in the same task to spill more of their
+   * own data than they otherwise would. `maxBytes` is clamped against the task's own
+   * `pageSizeBytes()` (see `HashWindowGroupLimitEvaluatorFactory.createEvaluator`) to bound how
+   * much memory this non-cooperating consumer can hold onto.
+   */
   override def spill(size: Long, trigger: MemoryConsumer): Long = 0L
 
   def tryAllocateLongArray(numLongs: Int): LongArray = {
@@ -257,6 +290,140 @@ private[window] sealed trait Top1HashMap {
   def freeAll(): Unit
 }
 
+/** Closed set of physical widths a single-long-key partition column can be stored as. */
+private[window] sealed trait LongKeyKind
+private[window] case object KeyByte extends LongKeyKind
+private[window] case object KeyShort extends LongKeyKind
+private[window] case object KeyInt extends LongKeyKind
+private[window] case object KeyLong extends LongKeyKind
+
+/**
+ * Shared open-addressing scaffolding (capacity growth, linear-probe flush iteration, and page
+ * release) for [[SingleLongTop1Map]] and [[GenericTop1Map]]. Every slot is `slotStride` longs
+ * wide, with the first long always the value address, doubling as the occupied/empty marker.
+ *
+ * Subclasses differ only in slot width and in how a slot is rehashed into a grown index
+ * (`rehashSlot`): [[SingleLongTop1Map]] rehashes by re-mixing the integral key stored inline in
+ * the slot, while [[GenericTop1Map]] rehashes from the hash precomputed at insert time and stored
+ * alongside the key/value addresses. The insert/lookup hot path (`insertOrUpdate`) is
+ * deliberately left unshared, since the single-long-key path inlines its key directly in the
+ * index slot while the generic path stores a separate key record in the arena.
+ */
+private[window] abstract class OpenAddressingTop1Map(
+    arena: TungstenTop1Arena,
+    initialCapacity: Int,
+    slotStride: Int,
+    maxCapacity: Int)
+  extends Top1HashMap {
+
+  protected var indexArray: LongArray = _
+  protected var capacity: Int = 0
+  protected var mask: Int = 0
+  protected var growThreshold: Int = 0
+  protected var entries: Int = 0
+  private var flushSlot: Int = 0
+
+  override def numEntries: Int = entries
+
+  /**
+   * Rewrites the occupied slot at `oldBaseIdx` of `oldArr` into its rehashed position in `newArr`
+   * (sized for `newMask`), copying every field `insertOrUpdate` writes for that slot.
+   */
+  protected def rehashSlot(
+      oldArr: LongArray, oldBaseIdx: Int, newArr: LongArray, newMask: Int): Unit
+
+  /**
+   * Hook for a subclass's own out-of-band flush state (only [[SingleLongTop1Map]]'s null-key fast
+   * path has one); checked before iterating the index array.
+   */
+  protected def nextSpecialFlushedRow(target: UnsafeRow): Boolean = false
+
+  /** Hook to reset a subclass's own out-of-band flush cursor alongside `flushSlot`. */
+  protected def resetSpecialFlush(): Unit = ()
+
+  /** Hook to free a subclass's own out-of-band state alongside the index array and data pages. */
+  protected def freeSpecial(): Unit = ()
+
+  protected def initIndex(): Boolean = {
+    val arr = arena.tryAllocateLongArray(initialCapacity * slotStride)
+    if (arr == null) {
+      return false
+    }
+    indexArray = arr
+    capacity = initialCapacity
+    mask = initialCapacity - 1
+    growThreshold = initialCapacity >>> 1
+    true
+  }
+
+  protected def growIndex(): Boolean = {
+    if (capacity >= maxCapacity) {
+      return false
+    }
+    val newCap = capacity << 1
+    val newArr = arena.tryAllocateLongArray(newCap * slotStride)
+    if (newArr == null) {
+      return false
+    }
+    val oldArr = indexArray
+    val oldCap = capacity
+    val newMask = newCap - 1
+    var i = 0
+    while (i < oldCap) {
+      val oldIdx = i * slotStride
+      if (oldArr.get(oldIdx) != 0L) {
+        rehashSlot(oldArr, oldIdx, newArr, newMask)
+      }
+      i += 1
+    }
+    arena.releaseLongArray(oldArr)
+    indexArray = newArr
+    capacity = newCap
+    mask = newMask
+    growThreshold = newCap >>> 1
+    true
+  }
+
+  override def resetFlush(): Unit = {
+    flushSlot = 0
+    resetSpecialFlush()
+  }
+
+  override def nextFlushedRow(target: UnsafeRow): Boolean = {
+    if (nextSpecialFlushedRow(target)) {
+      return true
+    }
+    val arr = indexArray
+    if (arr == null) {
+      return false
+    }
+    var s = flushSlot
+    val cap = capacity
+    while (s < cap) {
+      val valAddr = arr.get(s * slotStride)
+      if (valAddr != 0L) {
+        flushSlot = s + 1
+        arena.pointToValue(valAddr, target)
+        return true
+      }
+      s += 1
+    }
+    flushSlot = cap
+    false
+  }
+
+  override def freeAll(): Unit = {
+    arena.releaseLongArray(indexArray)
+    indexArray = null
+    arena.freeDataPages()
+    capacity = 0
+    mask = 0
+    growThreshold = 0
+    entries = 0
+    freeSpecial()
+  }
+}
+
 /**
  * Specialized Tungsten map for a single integral / date / timestamp partition key attribute.
  * Stores `(valAddr: Long, key: Long)` directly in a [[LongArray]] (2 longs/slot) with a dedicated
@@ -265,26 +432,18 @@ private[window] sealed trait Top1HashMap {
 private[window] final class SingleLongTop1Map(
     arena: TungstenTop1Arena,
     keyOrdinal: Int,
-    keyKind: Int,
+    keyKind: LongKeyKind,
     ordering: Ordering[InternalRow],
     numOutputFields: Int,
     initialCapacity: Int)
-  extends Top1HashMap {
+  extends OpenAddressingTop1Map(
+    arena, initialCapacity, slotStride = 2, HashTop1LimitIterator.MAX_SINGLE_LONG_CAPACITY) {
 
   import HashTop1LimitIterator._
 
-  private var indexArray: LongArray = _
-  private var capacity: Int = 0
-  private var mask: Int = 0
-  private var growThreshold: Int = 0
-  private var entries: Int = 0
   private var nullKeyValAddr: Long = 0L
-
   private var flushEmittedNull: Boolean = false
-  private var flushSlot: Int = 0
   private val compareRow = new UnsafeRow(numOutputFields)
-
-  override def numEntries: Int = entries
 
   override def insertOrUpdate(row: UnsafeRow): Boolean = {
     if (indexArray == null && !initIndex()) {
@@ -357,137 +516,69 @@ private[window] final class SingleLongTop1Map(
     true
   }
 
-  override def resetFlush(): Unit = {
-    flushEmittedNull = false
-    flushSlot = 0
+  override protected def rehashSlot(
+      oldArr: LongArray, oldBaseIdx: Int, newArr: LongArray, newMask: Int): Unit = {
+    val valAddr = oldArr.get(oldBaseIdx)
+    val k = oldArr.get(oldBaseIdx + 1)
+    var slot = mix64(k) & newMask
+    while (newArr.get(slot << 1) != 0L) {
+      slot = (slot + 1) & newMask
+    }
+    val newIdx = slot << 1
+    newArr.set(newIdx, valAddr)
+    newArr.set(newIdx + 1, k)
   }
 
-  override def nextFlushedRow(target: UnsafeRow): Boolean = {
+  override protected def nextSpecialFlushedRow(target: UnsafeRow): Boolean = {
     if (!flushEmittedNull && nullKeyValAddr != 0L) {
       flushEmittedNull = true
       arena.pointToValue(nullKeyValAddr, target)
-      return true
+      true
+    } else {
+      false
     }
-    val arr = indexArray
-    if (arr == null) {
-      return false
-    }
-    var s = flushSlot
-    val cap = capacity
-    while (s < cap) {
-      val valAddr = arr.get(s << 1)
-      if (valAddr != 0L) {
-        flushSlot = s + 1
-        arena.pointToValue(valAddr, target)
-        return true
-      }
-      s += 1
-    }
-    flushSlot = cap
-    false
   }
 
-  override def freeAll(): Unit = {
-    arena.releaseLongArray(indexArray)
-    indexArray = null
-    arena.freeDataPages()
-    capacity = 0
-    mask = 0
-    growThreshold = 0
-    entries = 0
+  override protected def resetSpecialFlush(): Unit = {
+    flushEmittedNull = false
+  }
+
+  override protected def freeSpecial(): Unit = {
     nullKeyValAddr = 0L
   }
 
   private def readLongKey(row: UnsafeRow): Long = keyKind match {
-    case KEY_LONG => row.getLong(keyOrdinal)
-    case KEY_INT => row.getInt(keyOrdinal).toLong
-    case KEY_SHORT => row.getShort(keyOrdinal).toLong
-    case _ => row.getByte(keyOrdinal).toLong
-  }
-
-  private def initIndex(): Boolean = {
-    val arr = arena.tryAllocateLongArray(initialCapacity << 1)
-    if (arr == null) {
-      return false
-    }
-    indexArray = arr
-    capacity = initialCapacity
-    mask = initialCapacity - 1
-    growThreshold = initialCapacity >>> 1
-    true
-  }
-
-  private def growIndex(): Boolean = {
-    if (capacity >= MAX_SINGLE_LONG_CAPACITY) {
-      return false
-    }
-    val newCap = capacity << 1
-    val newArr = arena.tryAllocateLongArray(newCap << 1)
-    if (newArr == null) {
-      return false
-    }
-    val oldArr = indexArray
-    val oldCap = capacity
-    val newMask = newCap - 1
-    var i = 0
-    while (i < oldCap) {
-      val oldIdx = i << 1
-      val valAddr = oldArr.get(oldIdx)
-      if (valAddr != 0L) {
-        val k = oldArr.get(oldIdx + 1)
-        var slot = mix64(k) & newMask
-        while (newArr.get(slot << 1) != 0L) {
-          slot = (slot + 1) & newMask
-        }
-        val newIdx = slot << 1
-        newArr.set(newIdx, valAddr)
-        newArr.set(newIdx + 1, k)
-      }
-      i += 1
-    }
-    arena.releaseLongArray(oldArr)
-    indexArray = newArr
-    capacity = newCap
-    mask = newMask
-    growThreshold = newCap >>> 1
-    true
+    case KeyLong => row.getLong(keyOrdinal)
+    case KeyInt => row.getInt(keyOrdinal).toLong
+    case KeyShort => row.getShort(keyOrdinal).toLong
+    case KeyByte => row.getByte(keyOrdinal).toLong
   }
 }
 
 /**
- * Generic Tungsten map for multi-column, variable-length, floating-point, or collated partition
- * keys. Stores `(valAddr: Long, keyAddr: Long, hash: Long)` in a [[LongArray]] (3 longs/slot).
+ * Generic Tungsten map for multi-column, variable-length, or floating-point binary-stable
+ * partition keys. Stores `(valAddr: Long, keyAddr: Long, hash: Long)` in a [[LongArray]] (3
+ * longs/slot). [[SemanticGenericTop1Map]] extends this for collated (non-binary-stable) keys,
+ * overriding only hashing/equality so the common binary-stable path never pays a per-row branch.
  */
-private[window] final class GenericTop1Map(
+private[window] class GenericTop1Map(
     arena: TungstenTop1Arena,
     partitionSpec: Seq[Expression],
     output: Seq[Attribute],
     ordering: Ordering[InternalRow],
     initialCapacity: Int)
-  extends Top1HashMap {
+  extends OpenAddressingTop1Map(
+    arena, initialCapacity, slotStride = 3, HashTop1LimitIterator.MAX_GENERIC_CAPACITY) {
 
   import HashTop1LimitIterator._
 
   private val keyProj = UnsafeProjection.create(partitionSpec, output)
-  private val keyOps: UnsafeRowKeyOperations = {
-    val partitionSchema = StructType(partitionSpec.zipWithIndex.map {
-      case (e, i) => StructField(s"k$i", e.dataType, e.nullable)
-    })
-    if (UnsafeRowUtils.isBinaryStable(partitionSchema)) null
-    else new UnsafeRowKeyOperations(partitionSchema)
-  }
-
-  private var indexArray: LongArray = _
-  private var capacity: Int = 0
-  private var mask: Int = 0
-  private var growThreshold: Int = 0
-  private var entries: Int = 0
-  private var flushSlot: Int = 0
-
   private val existingKeyRow = new UnsafeRow(partitionSpec.length)
   private val compareRow = new UnsafeRow(output.length)
 
-  override def numEntries: Int = entries
+  protected def computeHash(key: UnsafeRow): Int = key.hashCode()
+
+  protected def keysEqual(existing: UnsafeRow, key: UnsafeRow): Boolean = existing.equals(key)
 
   override def insertOrUpdate(row: UnsafeRow): Boolean = {
     if (indexArray == null && !initIndex()) {
@@ -495,7 +586,7 @@ private[window] final class GenericTop1Map(
     }
 
     val key = keyProj(row)
-    val hash = if (keyOps == null) key.hashCode() else keyOps.hash(key)
+    val hash = computeHash(key)
     val hashLong = hash.toLong
     var slot = mix32(hash) & mask
     var arr = indexArray
@@ -530,12 +621,7 @@ private[window] final class GenericTop1Map(
         return true
       } else if (arr.get(baseIdx + 2) == hashLong) {
         arena.pointToKey(arr.get(baseIdx + 1), existingKeyRow)
-        val eq = if (keyOps == null) {
-          existingKeyRow.equals(key)
-        } else {
-          existingKeyRow.equals(key) || keyOps.areEqual(existingKeyRow, key)
-        }
-        if (eq) {
+        if (keysEqual(existingKeyRow, key)) {
           arena.pointToValue(valAddr, compareRow)
           if (ordering.compare(row, compareRow) < 0) {
             val updated = arena.updateValue(valAddr, row)
@@ -554,99 +640,53 @@ private[window] final class GenericTop1Map(
     true
   }
 
-  override def resetFlush(): Unit = {
-    flushSlot = 0
+  override protected def rehashSlot(
+      oldArr: LongArray, oldBaseIdx: Int, newArr: LongArray, newMask: Int): Unit = {
+    val valAddr = oldArr.get(oldBaseIdx)
+    val keyAddr = oldArr.get(oldBaseIdx + 1)
+    val hashLong = oldArr.get(oldBaseIdx + 2)
+    var slot = mix32(hashLong.toInt) & newMask
+    while (newArr.get(slot * 3) != 0L) {
+      slot = (slot + 1) & newMask
+    }
+    val newIdx = slot * 3
+    newArr.set(newIdx, valAddr)
+    newArr.set(newIdx + 1, keyAddr)
+    newArr.set(newIdx + 2, hashLong)
   }
+}
 
-  override def nextFlushedRow(target: UnsafeRow): Boolean = {
-    val arr = indexArray
-    if (arr == null) {
-      return false
-    }
-    var s = flushSlot
-    val cap = capacity
-    while (s < cap) {
-      val valAddr = arr.get(s * 3)
-      if (valAddr != 0L) {
-        flushSlot = s + 1
-        arena.pointToValue(valAddr, target)
-        return true
-      }
-      s += 1
-    }
-    flushSlot = cap
-    false
-  }
+/**
+ * Collation-aware variant of [[GenericTop1Map]] for non-binary-stable partition keys, chosen at
+ * construction time (see `HashTop1LimitIterator.createMap`) so the common binary-stable path in
+ * [[GenericTop1Map]] never carries a per-row null-check branch for this case.
+ */
+private[window] final class SemanticGenericTop1Map(
+    arena: TungstenTop1Arena,
+    partitionSpec: Seq[Expression],
+    output: Seq[Attribute],
+    ordering: Ordering[InternalRow],
+    initialCapacity: Int,
+    keyOps: UnsafeRowKeyOperations)
+  extends GenericTop1Map(arena, partitionSpec, output, ordering, initialCapacity) {
 
-  override def freeAll(): Unit = {
-    arena.releaseLongArray(indexArray)
-    indexArray = null
-    arena.freeDataPages()
-    capacity = 0
-    mask = 0
-    growThreshold = 0
-    entries = 0
-  }
+  override protected def computeHash(key: UnsafeRow): Int = keyOps.hash(key)
 
-  private def initIndex(): Boolean = {
-    val arr = arena.tryAllocateLongArray(initialCapacity * 3)
-    if (arr == null) {
-      return false
-    }
-    indexArray = arr
-    capacity = initialCapacity
-    mask = initialCapacity - 1
-    growThreshold = initialCapacity >>> 1
-    true
-  }
-
-  private def growIndex(): Boolean = {
-    if (capacity >= MAX_GENERIC_CAPACITY) {
-      return false
-    }
-    val newCap = capacity << 1
-    val newArr = arena.tryAllocateLongArray(newCap * 3)
-    if (newArr == null) {
-      return false
-    }
-    val oldArr = indexArray
-    val oldCap = capacity
-    val newMask = newCap - 1
-    var i = 0
-    while (i < oldCap) {
-      val oldIdx = i * 3
-      val valAddr = oldArr.get(oldIdx)
-      if (valAddr != 0L) {
-        val keyAddr = oldArr.get(oldIdx + 1)
-        val hashLong = oldArr.get(oldIdx + 2)
-        var slot = mix32(hashLong.toInt) & newMask
-        while (newArr.get(slot * 3) != 0L) {
-          slot = (slot + 1) & newMask
-        }
-        val newIdx = slot * 3
-        newArr.set(newIdx, valAddr)
-        newArr.set(newIdx + 1, keyAddr)
-        newArr.set(newIdx + 2, hashLong)
-      }
-      i += 1
-    }
-    arena.releaseLongArray(oldArr)
-    indexArray = newArr
-    capacity = newCap
-    mask = newMask
-    growThreshold = newCap >>> 1
-    true
-  }
+  override protected def keysEqual(existing: UnsafeRow, key: UnsafeRow): Boolean =
+    existing.equals(key) || keyOps.areEqual(existing, key)
 }
 
 /**
  * Streaming Tungsten hash-based partial top-1 iterator for `RowNumber` with `limit = 1`.
  *
  * Never spills to disk: when the bounded Tungsten arena fills or execution memory is exhausted,
- * current best rows are flushed downstream, all pages are freed, and the next batch begins. If
- * compaction (`rows / kept`, matching [[org.apache.spark.sql.internal.SQLConf
- * .ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION]]) is too low, it flushes once and switches to
- * zero-copy pass-through for the remainder of the partition.
+ * current best rows are flushed downstream, all pages are freed, and the next batch begins.
+ * Compaction (`rows / kept`) is evaluated the same way as, and using the same convention as,
+ * `SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION` / `_MIN_COMPACTION_TO_SPILL`: periodically
+ * every `minRows` rows against `minCompaction`, and whenever the hash map is about to flush
+ * (analogous to the aggregation map's spill) against the higher `minCompactionToSpill`. Once
+ * either check finds the ratio too low, the current map is flushed one last time and the
+ * iterator switches to zero-copy pass-through for the remainder of the partition.
  */
 private[window] final class HashTop1LimitIterator(
     input: Iterator[InternalRow],
@@ -655,6 +695,9 @@ private[window] final class HashTop1LimitIterator(
     orderSpec: Seq[SortOrder],
     taskContext: TaskContext,
     maxBytes: Long,
+    minRows: Long,
+    minCompaction: Double,
+    minCompactionToSpill: Double,
     numOutputRows: SQLMetric,
     numFlushes: SQLMetric,
     numPassthroughRows: SQLMetric,
@@ -671,8 +714,7 @@ private[window] final class HashTop1LimitIterator(
 
   private var totalInputRows: Long = 0L
   private var totalFlushedRows: Long = 0L
-  private var flushCount: Int = 0
-  private var nextPeriodicCheckRow: Long = PERIODIC_BYPASS_CHECK_ROWS
+  private var nextPeriodicCheckRow: Long = minRows
 
   private var bypass: Boolean = false
   private var flushing: Boolean = false
@@ -763,12 +805,8 @@ private[window] final class HashTop1LimitIterator(
         } else {
           pendingRow = row.copy()
           totalFlushedRows += entries
-          flushCount += 1
           val compaction = totalInputRows.toDouble / totalFlushedRows.toDouble
-          if (totalInputRows >= ADAPTIVE_BYPASS_MIN_ROWS &&
-              (compaction < FIRST_FLUSH_MIN_COMPACTION ||
-                (flushCount >= MULTI_FLUSH_BYPASS_MIN_FLUSHES &&
-                  compaction < MULTI_FLUSH_MIN_COMPACTION))) {
+          if (totalInputRows >= minRows && compaction < minCompactionToSpill) {
             bypass = true
           }
           if (numFlushes != null) {
@@ -780,9 +818,9 @@ private[window] final class HashTop1LimitIterator(
         }
       }
       if (input.hasNext && totalInputRows >= nextPeriodicCheckRow) {
-        nextPeriodicCheckRow += PERIODIC_BYPASS_CHECK_ROWS
+        nextPeriodicCheckRow += minRows
         val kept = totalFlushedRows + map.numEntries
-        if (kept > 0L && totalInputRows.toDouble / kept.toDouble < PERIODIC_MIN_COMPACTION) {
+        if (kept > 0L && totalInputRows.toDouble / kept.toDouble < minCompaction) {
           bypass = true
           if (map.numEntries > 0) {
             if (numFlushes != null) {
@@ -819,20 +857,6 @@ private[window] object HashTop1LimitIterator {
   private[window] val MAX_SINGLE_LONG_CAPACITY: Int = 1 << 26
   private[window] val MAX_GENERIC_CAPACITY: Int = 1 << 25
 
-  // Compaction ratio = processedRows / keptKeys (same convention as
-  // SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION).
-  private val ADAPTIVE_BYPASS_MIN_ROWS: Long = 10000L
-  private val FIRST_FLUSH_MIN_COMPACTION: Double = 1.10
-  private val MULTI_FLUSH_BYPASS_MIN_FLUSHES: Int = 2
-  private val MULTI_FLUSH_MIN_COMPACTION: Double = 2.0
-  private val PERIODIC_BYPASS_CHECK_ROWS: Long = 100000L
-  private val PERIODIC_MIN_COMPACTION: Double = 1.05
-
-  private[window] val KEY_BYTE = 0
-  private[window] val KEY_SHORT = 1
-  private[window] val KEY_INT = 2
-  private[window] val KEY_LONG = 3
-
   private def isSingleLongKeyType(dt: DataType): Boolean = dt match {
     case ByteType | ShortType | IntegerType | LongType | DateType | TimestampType |
          TimestampNTZType | _: YearMonthIntervalType | _: DayTimeIntervalType => true
@@ -858,16 +882,25 @@ private[window] object HashTop1LimitIterator {
     }
     if (singleOrd >= 0) {
       val kind = partitionSpec.head.dataType match {
-        case ByteType => KEY_BYTE
-        case ShortType => KEY_SHORT
-        case IntegerType | DateType | _: YearMonthIntervalType => KEY_INT
-        case _ => KEY_LONG
+        case ByteType => KeyByte
+        case ShortType => KeyShort
+        case IntegerType | DateType | _: YearMonthIntervalType => KeyInt
+        case _ => KeyLong
       }
       new SingleLongTop1Map(
         arena, singleOrd, kind, ordering, output.length, computeInitialCapacity(maxBytes, 16L))
     } else {
-      new GenericTop1Map(
-        arena, partitionSpec, output, ordering, computeInitialCapacity(maxBytes, 24L))
+      val partitionSchema = StructType(partitionSpec.zipWithIndex.map {
+        case (e, i) => StructField(s"k$i", e.dataType, e.nullable)
+      })
+      val initialCapacity = computeInitialCapacity(maxBytes, 24L)
+      if (UnsafeRowUtils.isBinaryStable(partitionSchema)) {
+        new GenericTop1Map(arena, partitionSpec, output, ordering, initialCapacity)
+      } else {
+        new SemanticGenericTop1Map(
+          arena, partitionSpec, output, ordering, initialCapacity,
+          new UnsafeRowKeyOperations(partitionSchema))
+      }
     }
   }
 

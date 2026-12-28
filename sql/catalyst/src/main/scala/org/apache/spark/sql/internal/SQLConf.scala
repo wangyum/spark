@@ -6420,21 +6420,72 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("When true, use a streaming hash-based implementation for partial " +
         "WindowGroupLimitExec with RowNumber and limit = 1 over non-empty partition keys, " +
-        "avoiding a map-side SortExec when the child output is not already ordered.")
+        "avoiding a map-side SortExec when the child output is not already ordered. " +
+        "Disabled by default.")
       .version("4.5.0")
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(false)
 
   val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES =
     buildConf("spark.sql.execution.windowGroupLimitHashPartial.maxBytes")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("Maximum memory in bytes per task for the hash table used by hash-based partial " +
-        "WindowGroupLimitExec before flushing current top-1 rows downstream.")
+        "WindowGroupLimitExec before flushing current top-1 rows downstream. The effective " +
+        "per-task ceiling is also bounded by the task's buffer page size " +
+        s"('${BUFFER_PAGESIZE.key}'), whichever is smaller, and, regardless of this value, by " +
+        "a structural limit of at most 1024 data pages of at most 4MB each (4GB total).")
       .version("4.5.0")
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ > 0, "The max bytes for hash partial window group limit must be positive.")
       .createWithDefaultString("64m")
+
+  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS =
+    buildConf("spark.sql.execution.windowGroupLimitHashPartial.minRows")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("The number of rows between periodic compaction-ratio evaluations by hash-based " +
+        s"partial WindowGroupLimitExec (see '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key}'). " +
+        "The ratio is also evaluated whenever the hash map is about to flush, but only once " +
+        "the map has processed at least this many rows.")
+      .version("4.5.0")
+      .longConf
+      .checkValue(_ > 0, "The minimum row count must be positive.")
+      .createWithDefault(10000)
+
+  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION =
+    buildConf("spark.sql.execution.windowGroupLimitHashPartial.minCompaction")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("The minimum compaction ratio required to keep hash-based partial " +
+        s"WindowGroupLimitExec (see '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key}') at its " +
+        "periodic evaluation. The compaction ratio is the number of processed rows divided by " +
+        "the number of partition keys held in the hash map, so a ratio of 10 means the hash " +
+        "map collapses ten rows into one. When the periodic evaluation finds the ratio below " +
+        "this value, the hash map is bypassed and the rest of the partition is passed through " +
+        "unfiltered. A larger value bypasses more aggressively.")
+      .version("4.5.0")
+      .doubleConf
+      .checkValue(v => v >= 1.0 && v.isFinite,
+        "The minimum compaction ratio must be a finite value of at least 1.0.")
+      .createWithDefault(1.05)
+
+  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL =
+    buildConf("spark.sql.execution.windowGroupLimitHashPartial.minCompactionToSpill")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("The minimum compaction ratio required to keep hash-based partial " +
+        s"WindowGroupLimitExec (see '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key}') when its " +
+        "hash map is about to flush because it is full. Below this ratio, the current hash map " +
+        "is flushed one last time and the rest of the partition is passed through unfiltered " +
+        "instead of refilling a new hash map. Like the periodic evaluation, it only runs once " +
+        s"the current hash map epoch has processed " +
+        s"'${WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key}' rows.")
+      .version("4.5.0")
+      .doubleConf
+      .checkValue(v => v >= 1.0 && v.isFinite,
+        "The minimum compaction ratio must be a finite value of at least 1.0.")
+      .createWithDefault(2.0)
 
   val COLLAPSE_WINDOW_WITH_EMPTY_ORDER_SPEC_IN_CHILD =
     buildConf("spark.sql.optimizer.collapseWindowWithEmptyOrderSpecInChild")
@@ -12296,6 +12347,15 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def windowGroupLimitHashPartialMaxBytes: Long =
     getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES)
+
+  def windowGroupLimitHashPartialMinRows: Long =
+    getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS)
+
+  def windowGroupLimitHashPartialMinCompaction: Double =
+    getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION)
+
+  def windowGroupLimitHashPartialMinCompactionToSpill: Double =
+    getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL)
 
   def windowMonotonicDequeEnabled: Boolean = getConf(WINDOW_MONOTONIC_DEQUE_ENABLED)
 

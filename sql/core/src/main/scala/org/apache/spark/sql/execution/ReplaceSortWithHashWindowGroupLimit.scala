@@ -36,7 +36,7 @@ import org.apache.spark.sql.execution.window.{Partial, PartialHash, WindowGroupL
  *  - The mode choice is frozen in the immutable `WindowGroupLimitExec.mode` field before
  *    requirement planning and execution.
  */
-object ReplacePartialWindowGroupLimitWithHash extends Rule[SparkPlan] {
+object ReplaceSortWithHashWindowGroupLimit extends Rule[SparkPlan] {
 
   override def apply(plan: SparkPlan): SparkPlan = {
     if (!conf.windowGroupLimitHashPartialEnabled) {
