@@ -93,6 +93,11 @@ case class WindowGroupLimitExec(
   protected override def doExecute(): RDD[InternalRow] = {
     val evaluatorFactory = mode match {
       case PartialHash =>
+        // The bypass thresholds have their own confs (below), but the decision algorithm itself
+        // mirrors HashAggregateExec's TungstenAggregationIterator.processInputs (see
+        // HashTop1LimitIterator): a partition key collapsing too few rows per entry is the same
+        // "is this hash-based reduction worthwhile" question that iterator already answers for
+        // grouping keys.
         new HashWindowGroupLimitEvaluatorFactory(
           partitionSpec,
           orderSpec,
@@ -100,7 +105,9 @@ case class WindowGroupLimitExec(
           conf.windowGroupLimitHashPartialMaxBytes,
           conf.windowGroupLimitHashPartialMinRows,
           conf.windowGroupLimitHashPartialMinCompaction,
-          conf.windowGroupLimitHashPartialMinCompactionToSpill,
+          math.max(
+            conf.windowGroupLimitHashPartialMinCompaction,
+            conf.windowGroupLimitHashPartialMinCompactionToSpill),
           longMetric("numOutputRows"),
           longMetric("numFlushes"),
           longMetric("numPassthroughRows"),

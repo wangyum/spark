@@ -365,13 +365,17 @@ abstract class HashWindowGroupLimitSuiteBase
         .select($"id".as("k"), ($"id" * 2).as("ts"), $"id".cast("string").as("payload"))
         .createOrReplaceTempView("uniq_t")
 
+      // Pin the bypass thresholds the assertions below depend on, rather than relying on defaults.
       val df = checkMatchesSortBaseline(
         """
           |SELECT k, ts, payload FROM uniq_t
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "2m")
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "2m",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "10000",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
       val partial = partialLimits(df).head
       assert(partial.mode == PartialHash)
       assert(partial.metrics("numFlushes").value == 1L,
@@ -394,7 +398,13 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m")
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
+        // Each 1m-budget epoch holds far fewer than 10000 rows before filling, so the
+        // epoch-local bypass checks (see HashWindowGroupLimitEvaluatorFactory) need a smaller
+        // minRows to ever engage within a single epoch instead of only across many flushes.
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
       val thrashPartial = partialLimits(thrashDf).head
       assert(thrashPartial.mode == PartialHash)
       assert(thrashPartial.metrics("numFlushes").value <= 3L,

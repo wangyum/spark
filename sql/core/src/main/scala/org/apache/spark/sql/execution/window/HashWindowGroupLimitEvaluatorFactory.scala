@@ -679,14 +679,27 @@ private[window] final class SemanticGenericTop1Map(
 /**
  * Streaming Tungsten hash-based partial top-1 iterator for `RowNumber` with `limit = 1`.
  *
- * Never spills to disk: when the bounded Tungsten arena fills or execution memory is exhausted,
- * current best rows are flushed downstream, all pages are freed, and the next batch begins.
- * Compaction (`rows / kept`) is evaluated the same way as, and using the same convention as,
- * `SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION` / `_MIN_COMPACTION_TO_SPILL`: periodically
- * every `minRows` rows against `minCompaction`, and whenever the hash map is about to flush
- * (analogous to the aggregation map's spill) against the higher `minCompactionToSpill`. Once
- * either check finds the ratio too low, the current map is flushed one last time and the
- * iterator switches to zero-copy pass-through for the remainder of the partition.
+ * The adaptive bypass decision has its own confs (`minRows`/`minCompaction`/`minCompactionToSpill`
+ * under `spark.sql.execution.windowGroupLimitHashPartial.*`), since partition-key cardinality
+ * under this operator's flush-based (rather than spill-based) memory budget does not share a
+ * natural parameter scale with `HashAggregateExec`'s grouping-key cardinality -- but the decision
+ * algorithm itself mirrors `TungstenAggregationIterator.processInputs`'s windowed, per-epoch
+ * design, the one backing that operator's own `SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS` /
+ * `_MIN_COMPACTION` / `_MIN_COMPACTION_TO_SPILL`: a periodic check every `minRows` rows
+ * compares the whole epoch's compaction against `minCompaction`, and a check whenever the hash
+ * map is about to flush (the equivalent of the aggregation map's spill) compares the epoch's
+ * recent window -- rows and entries added since the periodic check before last -- against the
+ * higher `minCompactionToSpill`. Both checks measure "processed rows / distinct partition keys
+ * retained", the same ratio the aggregation side measures as "processed rows / distinct grouping
+ * keys retained". Unlike `TungstenAggregationIterator`, which keeps a bypassed map frozen in
+ * memory (later combined with pass-through rows, since a spilled epoch's output is only ever
+ * assembled once at the very end), this iterator has no merge step to defer to: there is no
+ * sort-based fallback for top-1 selection, so a full hash map is always flushed downstream and
+ * freed here, whether or not this flush is the one that triggers the bypass decision. The bypass
+ * decision only controls whether a new hash map is created afterward or the iterator switches to
+ * zero-copy pass-through for the remainder of the partition. Flushing (rather than the bounded
+ * Tungsten arena filling or an OOM) is also what starts a new epoch, mirroring how a spill starts
+ * a new in-memory map epoch for `TungstenAggregationIterator`.
  */
 private[window] final class HashTop1LimitIterator(
     input: Iterator[InternalRow],
@@ -712,9 +725,26 @@ private[window] final class HashTop1LimitIterator(
 
   taskContext.addTaskCompletionListener[Unit](_ => close())
 
-  private var totalInputRows: Long = 0L
-  private var totalFlushedRows: Long = 0L
-  private var nextPeriodicCheckRow: Long = minRows
+  // Rows processed in the current epoch (since iterator start, or since the last flush). Reset
+  // to 0 at the start of every epoch, exactly like TungstenAggregationIterator's `processedRows`.
+  private var processedRows: Long = 0L
+  // The processed-row count at which the compaction ratio is evaluated next. Advances by
+  // `minRows` after a periodic check that keeps hashing, and resets to `minRows` on a new epoch.
+  private var nextCheckRow: Long = minRows
+  // The epoch's entry count at its last periodic check, and at the check before that, where the
+  // window of recent rows the flush check judges starts: `windowRows`/`windowEntries` below.
+  private var checkEntries: Long = 0L
+  private var windowEntries: Long = 0L
+  // The flush check waits for `minRows` rows of the current epoch, and for at least one row when
+  // `minRows = 0`.
+  private val flushCheckMinRows: Long = math.max(minRows, 1L)
+
+  private def windowRows: Long = math.max(0L, nextCheckRow - 2 * minRows)
+
+  // Whether `rows` processed rows fail to collapse into `entries` retained partition keys by at
+  // least `threshold`.
+  private def ineffective(rows: Long, entries: Long, threshold: Double): Boolean =
+    rows < entries.toDouble * threshold
 
   private var bypass: Boolean = false
   private var flushing: Boolean = false
@@ -789,7 +819,6 @@ private[window] final class HashTop1LimitIterator(
         pendingRow = null
         r
       } else {
-        totalInputRows += 1L
         input.next().asInstanceOf[UnsafeRow]
       }
       if (!map.insertOrUpdate(row)) {
@@ -802,25 +831,34 @@ private[window] final class HashTop1LimitIterator(
             numPassthroughRows += 1
           }
           return
-        } else {
-          pendingRow = row.copy()
-          totalFlushedRows += entries
-          val compaction = totalInputRows.toDouble / totalFlushedRows.toDouble
-          if (totalInputRows >= minRows && compaction < minCompactionToSpill) {
-            bypass = true
-          }
-          if (numFlushes != null) {
-            numFlushes += 1
-          }
-          flushing = true
-          map.resetFlush()
-          return
         }
+        // The map is full and would normally flush. Adaptive bypass may instead keep hashing
+        // rows pointless: bypass this and all remaining rows through unfiltered, skipping the
+        // (pointless, since there is no merge step to recover it later) cost of flushing again.
+        if (processedRows >= flushCheckMinRows &&
+            ineffective(processedRows - windowRows, entries - windowEntries,
+              minCompactionToSpill)) {
+          bypass = true
+        }
+        pendingRow = row.copy()
+        if (numFlushes != null) {
+          numFlushes += 1
+        }
+        flushing = true
+        map.resetFlush()
+        // The map starts a new in-memory epoch after this flush, so the counters restart and the
+        // ratio of that epoch alone decides whether the remaining rows are bypassed.
+        processedRows = 0L
+        nextCheckRow = minRows
+        checkEntries = 0L
+        windowEntries = 0L
+        return
       }
-      if (input.hasNext && totalInputRows >= nextPeriodicCheckRow) {
-        nextPeriodicCheckRow += minRows
-        val kept = totalFlushedRows + map.numEntries
-        if (kept > 0L && totalInputRows.toDouble / kept.toDouble < minCompaction) {
+      processedRows += 1L
+      // Periodic check: if the hash map is not collapsing enough rows, bypass it for the rest of
+      // the input.
+      if (input.hasNext && processedRows == nextCheckRow) {
+        if (ineffective(processedRows, map.numEntries, minCompaction)) {
           bypass = true
           if (map.numEntries > 0) {
             if (numFlushes != null) {
@@ -830,6 +868,10 @@ private[window] final class HashTop1LimitIterator(
             map.resetFlush()
           }
           return
+        } else {
+          nextCheckRow += minRows
+          windowEntries = checkEntries
+          checkEntries = map.numEntries
         }
       }
     }
