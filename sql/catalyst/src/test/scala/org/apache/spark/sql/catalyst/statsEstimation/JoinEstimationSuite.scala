@@ -293,7 +293,8 @@ class JoinEstimationSuite extends StatsEstimationTestBase {
       rowCount = Some(5 * 3),
       // Keep the column stat from both sides unchanged.
       attributeStats = AttributeMap(
-        Seq("key-1-5", "key-5-9", "key-1-2", "key-2-4").map(nameToColInfo)))
+        Seq("key-1-5", "key-5-9", "key-1-2", "key-2-4").map(nameToColInfo)),
+      isCartesianFallback = true)
     assert(join.stats == expectedStats)
   }
 

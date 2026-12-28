@@ -2329,6 +2329,17 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           val df = sql(readTpcds(dir, q))
           assert(countPreShuffleDedupAggs(df.queryExecution.executedPlan) > 0,
             s"Expected pre-shuffle dedup in $q at ratio=0.5")
+          if (q == "q10a" || q == "q35a" || q == "q69") {
+            withSQLConf(
+              SQLConf.CBO_ENABLED.key -> "false",
+              SQLConf.PLAN_STATS_ENABLED.key -> "false",
+              SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+              ratioKey -> "0.5") {
+              assert(collectPartialAggs(sql(readTpcds(dir, q))).isEmpty,
+                s"Did not expect speculative LeftSemi/LeftAnti PartialCount in $q under " +
+                  "CBO_OFF 0.5")
+            }
+          }
         }
       }
     } finally {

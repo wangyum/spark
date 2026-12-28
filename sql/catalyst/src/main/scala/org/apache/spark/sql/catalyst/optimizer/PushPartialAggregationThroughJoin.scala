@@ -225,14 +225,14 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         parentKeys: Seq[Expression],
         shuffleDepth: Int,
         canStopHere: Boolean,
-        isShuffleJoin: Boolean): Option[PushResult] = {
+        isInnerShuffleJoin: Boolean): Option[PushResult] = {
       if (guard.isProtected(plan)) {
         None
       } else {
         pushIntoJoin(plan, parentKeys, shuffleDepth)
           .orElse(Option.when(canStopHere)(
             tryPushNode(plan, otherSide, parentKeys,
-              isTopShuffleLevel = shuffleDepth == 1, isShuffleJoin)).flatten)
+              isTopShuffleLevel = shuffleDepth == 1, isInnerShuffleJoin)).flatten)
       }
     }
 
@@ -251,6 +251,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         return None
       }
       val isShuffleJoin = getQualifiedBroadcastBuildSide(j, conf).isEmpty
+      val isInnerShuffleJoin = isShuffleJoin && j.joinType == Inner
       val isBoundary = isShuffleJoin || isExpandingJoin(j)
       val (allowLeft, allowRight) = allowedSides(j, isBoundary, conf)
       if (!allowLeft && !allowRight) {
@@ -261,10 +262,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       val nextDepth = if (isBoundary) shuffleDepth + 1 else shuffleDepth
       val resL = Option.when(allowLeft)(
         pushSubtree(j.left, j.right, lParentKeys ++ keyPairs.map(_.left),
-          nextDepth, isBoundary, isShuffleJoin)).flatten
+          nextDepth, isBoundary, isInnerShuffleJoin)).flatten
       val resR = Option.when(allowRight)(
         pushSubtree(j.right, j.left, rParentKeys ++ keyPairs.map(_.right),
-          nextDepth, isBoundary, isShuffleJoin)).flatten
+          nextDepth, isBoundary, isInnerShuffleJoin)).flatten
       val wrapperAttrs = innerProjOpt.map(_.map(_.asInstanceOf[Attribute]))
       rebuildJoin(j, wrapperAttrs, keyPairs, resL, resR)
     }
@@ -313,7 +314,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         otherSide: LogicalPlan,
         joinKeys: Seq[Expression],
         isTopShuffleLevel: Boolean,
-        isShuffleJoin: Boolean): Option[PushResult] = {
+        isInnerShuffleJoin: Boolean): Option[PushResult] = {
       val out = plan.outputSet
       val ownedDemands = aggDemands.filter(_.isOwnedBy(out))
       // Every owned aggregate's filter must either lie completely on this side or be disjoint
@@ -374,7 +375,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       //    when adaptive partial aggregation is enabled (e.g. TPC-DS Q24a/Q24b).
       val allowNoStatsAtOne = !isPureOppositeCount || isTopShuffleLevel
       val allowNoStatsFallback =
-        isPureOppositeCount && canSpeculateSmallCount(plan, otherSide, isShuffleJoin, conf)
+        isPureOppositeCount && canSpeculateSmallCount(plan, otherSide, isInnerShuffleJoin, conf)
       if (!Aggregate.supportsHashAggregate(bufAttrs, keyPlan.groupingAttrs) ||
           !shouldPush(plan, keyPlan.cboGroupingExps, conf,
             allowNoStatsAtOne = allowNoStatsAtOne,

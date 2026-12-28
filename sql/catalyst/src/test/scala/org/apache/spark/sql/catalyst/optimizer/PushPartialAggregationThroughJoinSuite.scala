@@ -1997,19 +1997,30 @@ class PushPartialAggregationThroughJoinSuite
         assert(partialAggs(Optimize.execute(qAsym)).isEmpty)
       }
     }
-    // Blocked when side exceeds 8x broadcast threshold (80 MB) or asymmetry < 100x.
+    // Blocked when side exceeds 8x broadcast threshold (80 MB), asymmetry < 100x, or join is not
+    // an Inner join (LeftSemi/LeftAnti/LeftOuter/RightOuter never trigger small-count fallback).
     val tooLargeDim = noStatsPlan(90L * 1024 * 1024, $"dx".int, $"dg".int)
     val qTooLarge = hugeFact.join(tooLargeDim, Inner, Some($"fa" === $"dx"))
       .groupBy($"dg")(sum($"fv").as("s")).analyze
     val notAsymFact = noStatsPlan(1024L * 1024 * 1024, $"fa".int, $"fv".int)
     val qNotAsym = notAsymFact.join(smallDim, Inner, Some($"fa" === $"dx"))
       .groupBy($"dg")(sum($"fv").as("s")).analyze
+    val qSemiAsym = smallDim.join(hugeFact, LeftSemi, Some($"dx" === $"fa"))
+      .groupBy($"dg")(count(Literal(1)).as("cnt")).analyze
+    val qAntiAsym = smallDim.join(hugeFact, LeftAnti, Some($"dx" === $"fa"))
+      .groupBy($"dg")(count(Literal(1)).as("cnt")).analyze
+    val qLeftOuterAsym = smallDim.join(hugeFact, LeftOuter, Some($"dx" === $"fa"))
+      .groupBy($"dg")(count(Literal(1)).as("cnt")).analyze
+    val qRightOuterAsym = hugeFact.join(smallDim, RightOuter, Some($"fa" === $"dx"))
+      .groupBy($"dg")(sum($"fv").as("s")).analyze
     withPushConf(ratio = 0.5, broadcastThreshold = 10L * 1024 * 1024,
         extra = Seq(
           SQLConf.CBO_ENABLED.key -> "false",
           SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true")) {
-      assert(partialAggs(Optimize.execute(qTooLarge)).isEmpty)
-      assert(partialAggs(Optimize.execute(qNotAsym)).isEmpty)
+      Seq(qTooLarge, qNotAsym, qSemiAsym, qAntiAsym, qLeftOuterAsym, qRightOuterAsym).foreach { q =>
+        assert(partialAggs(Optimize.execute(q)).isEmpty,
+          s"did not expect small-count fallback push at CBO_OFF 0.5:\n${Optimize.execute(q)}")
+      }
     }
 
     // 3. `ratio == 1.0`: pushes both sides at top shuffle level; in nested shuffle joins,

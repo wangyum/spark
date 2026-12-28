@@ -170,7 +170,7 @@ private[sql] object JoinPushdownGuard extends PredicateHelper with JoinSelection
 
   /**
    * Without column statistics (e.g. CBO disabled), allow opposite-side `PartialCount` only on a
-   * small leaf scan joining against a much larger shuffle partner when runtime pass-through
+   * small leaf scan joining against a much larger inner shuffle partner when runtime pass-through
    * (`adaptivePartialAggregation`) is enabled. A non-reducing side adds negligible work and passes
    * through at runtime, whereas a duplicating dimension (such as TPC-DS Q24a/Q24b
    * `customer_address`) avoids large join fanout and can shrink below the broadcast threshold.
@@ -178,9 +178,10 @@ private[sql] object JoinPushdownGuard extends PredicateHelper with JoinSelection
   def canSpeculateSmallCount(
       side: LogicalPlan,
       otherSide: LogicalPlan,
-      isShuffleJoin: Boolean,
+      isInnerShuffleJoin: Boolean,
       conf: SQLConf): Boolean = {
-    if (!isShuffleJoin || !conf.adaptivePartialAggregationEnabled || !isSimpleScanSubtree(side)) {
+    if (!isInnerShuffleJoin || !conf.adaptivePartialAggregationEnabled ||
+        !isSimpleScanSubtree(side)) {
       return false
     }
     val baseThreshold =
