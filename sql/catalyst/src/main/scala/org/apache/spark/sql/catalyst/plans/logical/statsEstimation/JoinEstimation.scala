@@ -146,10 +146,18 @@ case class JoinEstimation(join: Join) extends Logging {
       }
 
       val outputAttrStats = AttributeMap(outputStats)
+      // Neither side is provably unique and no equi-join key pair had usable column stats to
+      // narrow `numInnerJoinedRows` below the blind uniqueness/multiply fallback computed by
+      // `computeCardinalityAndStats`: the row count is a fallback estimate, not a real
+      // NDV/histogram-based one. Derived from the branch actually taken, not guessed from the
+      // resulting numbers, so callers (e.g. `AggregateEstimation`) can read it directly instead of
+      // re-deriving it.
+      val isFallback = !leftSideUniqueness && !rightSideUniqueness && joinKeyPairs.isEmpty
       Some(Statistics(
         sizeInBytes = getOutputSize(join.output, outputRows, outputAttrStats),
         rowCount = Some(outputRows),
-        attributeStats = outputAttrStats))
+        attributeStats = outputAttrStats,
+        isCartesianFallback = isFallback))
 
     case _ =>
       // When there is no equi-join condition, we do estimation like cartesian product.
@@ -159,7 +167,8 @@ case class JoinEstimation(join: Join) extends Logging {
       Some(Statistics(
         sizeInBytes = getOutputSize(join.output, outputRows, inputAttrStats),
         rowCount = Some(outputRows),
-        attributeStats = inputAttrStats))
+        attributeStats = inputAttrStats,
+        isCartesianFallback = true))
   }
 
   // scalastyle:off

@@ -51,12 +51,18 @@ object Statistics {
  * @param attributeStats Statistics for Attributes.
  * @param isRuntime Whether the statistics is inferred from query stage runtime statistics during
  *                  adaptive query execution.
+ * @param isCartesianFallback Whether `rowCount` was derived from an unconstrained uniqueness or
+ *                             blind-multiply fallback (e.g. a `Join` with no usable join-key
+ *                             column stats) rather than a real NDV/histogram-based cardinality
+ *                             estimate. Only ever set by the producer of the statistics (e.g.
+ *                             `JoinEstimation`), never re-derived from `rowCount` itself.
  */
 case class Statistics(
     sizeInBytes: BigInt,
     rowCount: Option[BigInt] = None,
     attributeStats: AttributeMap[ColumnStat] = AttributeMap(Nil),
-    isRuntime: Boolean = false) {
+    isRuntime: Boolean = false,
+    isCartesianFallback: Boolean = false) {
 
   override def toString: String = "Statistics(" + simpleString + ")"
 

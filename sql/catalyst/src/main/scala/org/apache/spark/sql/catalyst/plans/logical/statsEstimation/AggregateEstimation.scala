@@ -21,7 +21,7 @@ import java.util.IdentityHashMap
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, Expression, ExprId, IntegerLiteral, KnownFloatingPointNormalized}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, Expression, ExprId, IntegerLiteral, KnownFloatingPointNormalized}
 import org.apache.spark.sql.catalyst.planning.ExtractAllEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftExistence, LeftOuter, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -82,33 +82,15 @@ object AggregateEstimation {
   }
 
   /**
-   * Whether `join`'s estimated row count is a Cartesian fallback (`leftRows * rightRows`) caused
-   * by missing join-key stats or non-equi predicates rather than a genuine cardinality estimate.
+   * Whether `join`'s estimated row count is a Cartesian fallback (missing join-key stats or
+   * non-equi predicates) rather than a genuine cardinality estimate. Read directly from
+   * [[Statistics.isCartesianFallback]], which `JoinEstimation` sets at the one place it actually
+   * knows the answer, rather than re-derived here from the output row counts: re-deriving it
+   * independently would silently drift out of sync whenever `JoinEstimation`'s fallback formula
+   * changes.
    */
   private[sql] def isCartesianFallbackJoin(join: Join): Boolean = join.joinType match {
-    case Inner | Cross | LeftOuter | RightOuter | FullOuter =>
-      val lStats = join.left.stats
-      val rStats = join.right.stats
-      (lStats.rowCount, rStats.rowCount, join.stats.rowCount) match {
-        case (Some(lRows), Some(rRows), Some(jRows))
-            if lRows > 1 && rRows > 1 && jRows >= lRows * rRows =>
-          join match {
-            case ExtractAllEquiJoinKeys(_, leftKeys, rightKeys, _, _, left, right, _) =>
-              val strippedL = leftKeys.map(CharVarcharUtils.stripCastToPlainString)
-              val strippedR = rightKeys.map(CharVarcharUtils.stripCastToPlainString)
-              val hasKeyStats = strippedL.zip(strippedR).exists {
-                case (lk: AttributeReference, rk: AttributeReference) =>
-                  lStats.attributeStats.get(lk).exists(_.hasCountStats) &&
-                    rStats.attributeStats.get(rk).exists(_.hasCountStats)
-                case _ => false
-              }
-              !hasKeyStats &&
-                !left.distinctKeys.exists(_.subsetOf(DistinctKeyVisitor.joinKeySet(leftKeys))) &&
-                !right.distinctKeys.exists(_.subsetOf(DistinctKeyVisitor.joinKeySet(rightKeys)))
-            case _ => join.condition.isDefined
-          }
-        case _ => false
-      }
+    case Inner | Cross | LeftOuter | RightOuter | FullOuter => join.stats.isCartesianFallback
     case _ => false
   }
 
@@ -171,6 +153,10 @@ object AggregateEstimation {
     }
   }
 
+  /** The effective NDV of a column stat, counting a null as one more distinct value. */
+  private def statNdv(stat: ColumnStat): Option[BigInt] =
+    stat.distinctCount.map(dc => if (stat.nullCount.exists(_ > 0)) dc + 1 else dc)
+
   /**
    * Lower-bound uniqueness check using only injective grouping expressions (bare attributes and
    * lossless scan/normalization wrappers such as CHAR `readSidePadding`) whose column stats are
@@ -214,9 +200,6 @@ object AggregateEstimation {
       mutable.ArrayBuffer.empty[(LogicalPlan, mutable.HashMap[ExprId, (Double, Boolean)])]
 
     def hasResolvedOrigins: Boolean = byOrigin.nonEmpty
-
-    private def statNdv(stat: ColumnStat): Option[BigInt] =
-      stat.distinctCount.map(dc => if (stat.nullCount.exists(_ > 0)) dc + 1 else dc)
 
     private def yaoScale(originRows: Double, originNdv: Double, sampleRows: Double): Double = {
       val d0 = originNdv.min(originRows)
