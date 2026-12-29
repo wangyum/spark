@@ -427,6 +427,59 @@ abstract class HashWindowGroupLimitSuiteBase
     }
   }
 
+  test("Adaptive bypass: wide key space needs patience but unbounded keys still bypass promptly") {
+    withTempView("wide_t", "unbounded_t") {
+      // A key space 40x minRows: by the coupon collector effect, the windowed compaction ratio
+      // only crosses minCompaction on the third periodic check here, not the first or second
+      // (worked out from the exact exponential formula: with minRows = 5000 and 200000 keys, the
+      // expected new-entries-per-window at checks 1/2/3 are ~4938/4817/4703, giving ratios of
+      // ~1.013/1.038/1.063). Giving each ineffective window another chance exactly as long as it
+      // keeps measurably improving on the last one (see HashTop1LimitIterator.lastWindowRatio)
+      // lets this case reach its real, good compaction instead of bypassing before it gets there.
+      // minRows is large enough here that the per-window entry counts are not noticeably noisy
+      // from one real xxhash64 draw to another, so the three ratios above reliably show up in
+      // that same increasing order.
+      spark.range(0, 30000, 1, 1)
+        .selectExpr("pmod(xxhash64(id), 200000) as k", "id as ts", "cast(id as string) as payload")
+        .createOrReplaceTempView("wide_t")
+
+      val wideDf = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM wide_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "5000",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
+      val widePartial = partialLimits(wideDf).head
+      assert(widePartial.mode == PartialHash)
+      assert(widePartial.metrics("numPassthroughRows").value == 0L,
+        "Expected the hash map to converge to real compaction rather than bypass")
+
+      // Genuinely unbounded keys (every row distinct) must still bypass promptly: the windowed
+      // ratio is exactly 1.0 every check and never improves, so patience runs out at the second
+      // one, same as before this improving-window patience was added.
+      spark.range(0, 12000, 1, 1)
+        .select($"id".as("k"), $"id".as("ts"), $"id".cast("string").as("payload"))
+        .createOrReplaceTempView("unbounded_t")
+
+      val unboundedDf = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM unbounded_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "5000",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
+      val unboundedPartial = partialLimits(unboundedDf).head
+      assert(unboundedPartial.mode == PartialHash)
+      assert(unboundedPartial.metrics("numPassthroughRows").value > 0L,
+        "Expected prompt bypass for genuinely unbounded keys")
+    }
+  }
+
   test("Pre-bucketed table keeps PartialHash; pre-sorted bucketed table removes partial") {
     withTable("bucketed_t", "bucketed_sorted_t") {
       val rows = (1 to 200).flatMap { k =>

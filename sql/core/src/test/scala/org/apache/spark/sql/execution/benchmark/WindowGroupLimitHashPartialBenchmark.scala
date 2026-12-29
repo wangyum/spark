@@ -101,5 +101,20 @@ object WindowGroupLimitHashPartialBenchmark extends SqlBasedBenchmark {
       addBaselineFixCases(benchmark, () => top1Query("id", n, numPartitions))
       benchmark.run()
     }
+
+    // A key space much wider relative to `minRows` (default 10000): 1M keys over 500k rows per
+    // partition, matching a production regression this scenario was built to reproduce locally.
+    // The windowed compaction ratio only crosses `minCompaction` (1.05) after about 6 periodic
+    // checks here (~6% of the partition), far more patience than the other scenarios above need.
+    val wideNumKeys = 1000000
+    val wideRowsPerPartition = 500000L
+    val wideN = wideRowsPerPartition * numPartitions
+    runBenchmark("wide key space, scattered (slow-to-converge compaction)") {
+      val benchmark = new Benchmark("window top-1, wide key space, scattered", wideN,
+        output = output)
+      addBaselineFixCases(benchmark,
+        () => top1Query(s"pmod(xxhash64(id), $wideNumKeys)", wideN, numPartitions))
+      benchmark.run()
+    }
   }
 }

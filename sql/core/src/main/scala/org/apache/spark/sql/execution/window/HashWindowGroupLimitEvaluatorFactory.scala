@@ -686,11 +686,13 @@ private[window] final class SemanticGenericTop1Map(
  * algorithm itself mirrors `TungstenAggregationIterator.processInputs`'s windowed, per-epoch
  * design, the one backing that operator's own `SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS` /
  * `_MIN_COMPACTION` / `_MIN_COMPACTION_TO_SPILL`: a periodic check every `minRows` rows compares
- * that most recent `minRows`-row window's own compaction against `minCompaction`, requiring two
- * such windows in a row to fall short (see `consecutiveIneffectiveWindows`) before bypassing --
- * one lone bad window does not yet distinguish a partition-key space that is merely wider than
- * `minRows` (where the next window's ratio reliably improves) from a genuinely unbounded one
- * (where it does not). A check whenever the hash map is about to flush (the equivalent of the
+ * that most recent `minRows`-row window's own compaction against `minCompaction`, giving an
+ * ineffective window another chance exactly as long as each successive window's own ratio keeps
+ * measurably improving on the one before it (see `lastWindowRatio`) before bypassing -- one lone
+ * bad window does not yet distinguish a partition-key space that is merely wider than `minRows`
+ * (where every window's ratio reliably improves on the last, for as many windows as it takes to
+ * cross `minCompaction`) from a genuinely unbounded one (where it never improves at all). A check
+ * whenever the hash map is about to flush (the equivalent of the
  * aggregation map's spill) compares the epoch's recent window -- rows and entries added since the
  * periodic check before last -- against the higher `minCompactionToSpill`. All checks measure
  * "processed rows / distinct partition keys retained", the same ratio the aggregation side
@@ -742,19 +744,24 @@ private[window] final class HashTop1LimitIterator(
   // The flush check waits for `minRows` rows of the current epoch, and for at least one row when
   // `minRows = 0`.
   private val flushCheckMinRows: Long = math.max(minRows, 1L)
-  // Consecutive periodic checks (see `fillBatch`) that found the most recent `minRows`-row window
-  // ineffective. Reset to 0 on any check that doesn't, and on every new epoch. A single ineffective
-  // window is not enough to bypass on its own: under a partition-key space genuinely larger than
-  // `minRows` but still far smaller than the row count (the scenario this bypass exists for), the
-  // very first window alone looks just as ineffective as truly unbounded keys would -- by the
-  // coupon collector effect, almost every row in that first window is still a brand new key either
-  // way. A second consecutive ineffective window is the cheapest way to tell the two apart without
-  // estimating cardinality: under a bounded key space, the rate of new keys per window strictly
-  // declines as more of the space gets sampled, so a second window's ratio measurably improves;
-  // under genuinely unbounded keys, it stays flat. Requiring persistence costs at most one extra
-  // `minRows`-row window of hashing before giving up on the unbounded case, negligible against the
-  // millions of rows this bypass is meant to protect.
-  private var consecutiveIneffectiveWindows: Int = 0
+  // The most recent periodic check's own window ratio (see `windowRatio` below), when that
+  // window fell short of `minCompaction`; `Double.NegativeInfinity` otherwise (including at the
+  // start of every epoch), so the very next ineffective window always counts as "improving" on
+  // it and is given a chance rather than bypassing immediately. A single ineffective window is
+  // not enough to bypass on its own: under a partition-key space genuinely larger than `minRows`
+  // but still far smaller than the row count (the scenario this bypass exists for), the very
+  // first window alone looks just as ineffective as truly unbounded keys would -- by the coupon
+  // collector effect, almost every row in that first window is still a brand new key either way.
+  // Comparing each ineffective window's ratio to the previous one is how this tells the two
+  // apart without estimating cardinality: under a bounded key space, the rate of new keys per
+  // window strictly declines as more of the space gets sampled, so every window's ratio measures
+  // strictly better than the last, for as many windows as it takes to cross `minCompaction` --
+  // which, the wider the key space is relative to `minRows`, can take more than just one or two
+  // such windows (see `HashWindowGroupLimitSuite`'s "Adaptive bypass: wide key space needs
+  // patience but unbounded keys still bypass promptly" test for a worked example). Under
+  // genuinely unbounded keys the ratio instead stays exactly flat window over window, so this
+  // never waits more than one extra `minRows`-row window before bypassing that case.
+  private var lastWindowRatio: Double = Double.NegativeInfinity
 
   private def windowRows: Long = math.max(0L, nextCheckRow - 2 * minRows)
 
@@ -762,6 +769,11 @@ private[window] final class HashTop1LimitIterator(
   // least `threshold`.
   private def ineffective(rows: Long, entries: Long, threshold: Double): Boolean =
     rows < entries.toDouble * threshold
+
+  // Rows retained per entry over the window being judged; `Double.PositiveInfinity` when the
+  // window added no new entries at all (the best possible outcome, never "ineffective").
+  private def windowRatio(rows: Long, entries: Long): Double =
+    if (entries <= 0L) Double.PositiveInfinity else rows.toDouble / entries.toDouble
 
   private var bypass: Boolean = false
   private var flushing: Boolean = false
@@ -869,19 +881,21 @@ private[window] final class HashTop1LimitIterator(
         nextCheckRow = minRows
         checkEntries = 0L
         windowEntries = 0L
-        consecutiveIneffectiveWindows = 0
+        lastWindowRatio = Double.NegativeInfinity
         return
       }
       processedRows += 1L
       // Periodic check: if the hash map is not collapsing enough rows over the most recent
-      // `minRows`-row window, for two such windows in a row, bypass it for the rest of the input.
+      // `minRows`-row window, and that window's own ratio isn't at least an improvement on the
+      // last ineffective window's (see `lastWindowRatio`), bypass it for the rest of the input.
       if (input.hasNext && processedRows == nextCheckRow) {
-        if (ineffective(minRows, map.numEntries - checkEntries, minCompaction)) {
-          consecutiveIneffectiveWindows += 1
+        val ratio = windowRatio(minRows, map.numEntries - checkEntries)
+        if (ratio >= minCompaction || ratio > lastWindowRatio) {
+          lastWindowRatio = if (ratio >= minCompaction) Double.NegativeInfinity else ratio
+          nextCheckRow += minRows
+          windowEntries = checkEntries
+          checkEntries = map.numEntries
         } else {
-          consecutiveIneffectiveWindows = 0
-        }
-        if (consecutiveIneffectiveWindows >= 2) {
           bypass = true
           if (map.numEntries > 0) {
             if (numFlushes != null) {
@@ -891,10 +905,6 @@ private[window] final class HashTop1LimitIterator(
             map.resetFlush()
           }
           return
-        } else {
-          nextCheckRow += minRows
-          windowEntries = checkEntries
-          checkEntries = map.numEntries
         }
       }
     }
