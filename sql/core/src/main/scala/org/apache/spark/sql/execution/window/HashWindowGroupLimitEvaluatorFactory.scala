@@ -692,20 +692,25 @@ private[window] final class SemanticGenericTop1Map(
  * bad window does not yet distinguish a partition-key space that is merely wider than `minRows`
  * (where every window's ratio reliably improves on the last, for as many windows as it takes to
  * cross `minCompaction`) from a genuinely unbounded one (where it never improves at all). A check
- * whenever the hash map is about to flush (the equivalent of the
- * aggregation map's spill) compares the epoch's recent window -- rows and entries added since the
- * periodic check before last -- against the higher `minCompactionToSpill`. All checks measure
- * "processed rows / distinct partition keys retained", the same ratio the aggregation side
- * measures as "processed rows / distinct grouping keys retained". Unlike
- * `TungstenAggregationIterator`, which keeps a bypassed map frozen in memory (later combined with
- * pass-through rows, since a spilled epoch's output is only ever assembled once at the very end),
- * this iterator has no merge step to defer to: there is no
- * sort-based fallback for top-1 selection, so a full hash map is always flushed downstream and
- * freed here, whether or not this flush is the one that triggers the bypass decision. The bypass
- * decision only controls whether a new hash map is created afterward or the iterator switches to
- * zero-copy pass-through for the remainder of the partition. Flushing (rather than the bounded
- * Tungsten arena filling or an OOM) is also what starts a new epoch, mirroring how a spill starts
- * a new in-memory map epoch for `TungstenAggregationIterator`.
+ * whenever the hash map is about to flush (the equivalent of the aggregation map's spill)
+ * compares the epoch's recent window -- rows and entries added since the periodic check before
+ * last -- against the higher `minCompactionToSpill`. All checks measure "processed rows /
+ * distinct partition keys retained", the same ratio the aggregation side measures as "processed
+ * rows / distinct grouping keys retained". Unlike `TungstenAggregationIterator`, which keeps a
+ * bypassed map frozen in memory (later combined with pass-through rows, since a spilled epoch's
+ * output is only ever assembled once at the very end), this iterator has no merge step to defer
+ * to: there is no sort-based fallback for top-1 selection, so a full hash map is always flushed
+ * downstream and freed here, whether or not this flush is the one that triggers the bypass
+ * decision. Flushing (rather than the bounded Tungsten arena filling or an OOM) is also what
+ * starts a new epoch, mirroring how a spill starts a new in-memory map epoch for
+ * `TungstenAggregationIterator`.
+ *
+ * Unlike `TungstenAggregationIterator`'s bypass, which is permanent for the rest of the task,
+ * this one periodically re-probes: every `reprobeRows` pass-through rows it gives hashing one
+ * more full epoch's chance (reusing the same already-freed map and the checks above), since nothing
+ * about a partition's key distribution guarantees it stays equally (in)effective to hash for the
+ * rest of the partition. A probe that fails costs one more bounded, infrequent flush; one that
+ * succeeds resumes real compaction for however much of the partition remains.
  */
 private[window] final class HashTop1LimitIterator(
     input: Iterator[InternalRow],
@@ -775,6 +780,18 @@ private[window] final class HashTop1LimitIterator(
   private def windowRatio(rows: Long, entries: Long): Double =
     if (entries <= 0L) Double.PositiveInfinity else rows.toDouble / entries.toDouble
 
+  // Once bypassed, re-probe hashing every this many pass-through rows, mirroring Trino's
+  // PartialAggregationController, which periodically re-enables partial aggregation in case the
+  // input's cardinality improves later in the partition -- a case neither this iterator nor
+  // TungstenAggregationIterator's own bypass can otherwise ever recover from once bypass is set.
+  // The multiplier (200) mirrors Trino's own choice of 200x its disable check's own window; not
+  // yet exposed as its own conf. A probe costs one full epoch's worth of hashing (at least
+  // `minRows` rows, more if the trend keeps improving) before confirming or reverting the bypass,
+  // so this trades a bounded, infrequent CPU cost for a chance to recover from a key distribution
+  // that only turns favorable partway through the partition.
+  private val reprobeRows: Long = flushCheckMinRows * 200
+  private var passthroughRowsSinceProbe: Long = 0L
+
   private var bypass: Boolean = false
   private var flushing: Boolean = false
   private var pendingRow: UnsafeRow = _
@@ -813,14 +830,28 @@ private[window] final class HashTop1LimitIterator(
           finishFlush()
         }
       } else if (bypass) {
-        if (pendingRow != null) {
+        if (passthroughRowsSinceProbe >= reprobeRows && (pendingRow != null || input.hasNext)) {
+          // Give hashing another full epoch's chance: the map was already freed by the flush
+          // that set `bypass`, so it is ready to reuse, and resetting the epoch counters below
+          // makes `fillBatch` treat this exactly like starting a fresh epoch after any other
+          // flush. `pendingRow`, if set, is picked up by `fillBatch` itself.
+          bypass = false
+          passthroughRowsSinceProbe = 0L
+          processedRows = 0L
+          nextCheckRow = minRows
+          checkEntries = 0L
+          windowEntries = 0L
+          lastWindowRatio = Double.NegativeInfinity
+        } else if (pendingRow != null) {
           nextToEmit = pendingRow
           pendingRow = null
+          passthroughRowsSinceProbe += 1
           if (numPassthroughRows != null) {
             numPassthroughRows += 1
           }
         } else if (input.hasNext) {
           nextToEmit = input.next().asInstanceOf[UnsafeRow]
+          passthroughRowsSinceProbe += 1
           if (numPassthroughRows != null) {
             numPassthroughRows += 1
           }

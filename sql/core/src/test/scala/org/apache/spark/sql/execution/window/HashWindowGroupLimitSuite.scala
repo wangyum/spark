@@ -480,6 +480,42 @@ abstract class HashWindowGroupLimitSuiteBase
     }
   }
 
+  test("Adaptive bypass: periodic re-probe recovers when key distribution turns favorable later") {
+    withTempView("mixed_t") {
+      // First 25000 rows: unique keys (bypass triggers quickly). Remaining 30000 rows:
+      // low-cardinality scattered keys (1000 distinct) that a later re-probe should recognize and
+      // resume real hashing for, recovering real compaction for the rest of the partition -- a
+      // case a one-shot, never-reconsidered bypass (TungstenAggregationIterator's own design, and
+      // this iterator's own before the re-probe was added) can never reach once bypassed.
+      spark.range(0, 55000, 1, 1)
+        .selectExpr(
+          "case when id < 25000 then id else pmod(xxhash64(id), 1000) + 100000 end as k",
+          "id as ts",
+          "cast(id as string) as payload")
+        .createOrReplaceTempView("mixed_t")
+
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM mixed_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
+      val partial = partialLimits(df).head
+      assert(partial.mode == PartialHash)
+      // Without the re-probe, bypass triggered in the unique segment would never be
+      // reconsidered, so nearly all of the low-cardinality segment's 30000 rows would also show
+      // up as pass-through. A successful re-probe recovers real compaction for most of it instead.
+      assert(partial.metrics("numPassthroughRows").value < 50000L,
+        "Expected the re-probe to recover real compaction partway through the low-cardinality " +
+          "segment, not leave the whole partition passed through")
+      assert(partial.metrics("numFlushes").value >= 2L,
+        "Expected at least one re-probe attempt beyond the original bypass-triggering flush")
+    }
+  }
+
   test("Pre-bucketed table keeps PartialHash; pre-sorted bucketed table removes partial") {
     withTable("bucketed_t", "bucketed_sorted_t") {
       val rows = (1 to 200).flatMap { k =>

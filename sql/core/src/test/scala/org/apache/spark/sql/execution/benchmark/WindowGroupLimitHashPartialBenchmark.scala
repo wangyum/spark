@@ -24,7 +24,7 @@ import org.apache.spark.sql.internal.SQLConf
 /**
  * Benchmark comparing the streaming hash-based partial WindowGroupLimitExec (see
  * [[SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED]]) against the sort-based baseline, for a
- * top-1 `ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) = 1` query, across three
+ * top-1 `ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) = 1` query, across these
  * key-distribution scenarios:
  *   - low-cardinality, clustered: `k` is derived from contiguous `id` blocks, so each of the
  *     `numPartitions` map-side partitions holds a disjoint sub-range of the `numKeys` distinct
@@ -38,6 +38,12 @@ import org.apache.spark.sql.internal.SQLConf
  *     instead of repeatedly touching the same hot one.
  *   - high-cardinality: `k = id`, so neither approach can reduce rows; the adaptive bypass should
  *     engage early for the hash path (see `spark.sql.execution.windowGroupLimitHashPartial.min*`).
+ *   - wide key space, scattered: a key space much wider relative to `minRows`, where the windowed
+ *     compaction ratio only crosses `minCompaction` after several periodic checks, not the first
+ *     or second (see `HashTop1LimitIterator.lastWindowRatio`'s trend-based patience).
+ *   - mixed distribution: the key distribution changes partway through a single partition, from
+ *     unique keys to low-cardinality scattered ones, exercising the periodic re-probe that can
+ *     recover real compaction after an earlier bypass (see `HashTop1LimitIterator.reprobeRows`).
  *
  * `v` is `xxhash64(id)` rather than `id` itself so the sort-based baseline is not handed an input
  * already (reverse-)sorted within each clustered run, which `SortExec` would otherwise resolve in
@@ -114,6 +120,23 @@ object WindowGroupLimitHashPartialBenchmark extends SqlBasedBenchmark {
         output = output)
       addBaselineFixCases(benchmark,
         () => top1Query(s"pmod(xxhash64(id), $wideNumKeys)", wideN, numPartitions))
+      benchmark.run()
+    }
+
+    // A key distribution that changes partway through the partition: default minRows = 10000
+    // means a periodic re-probe (see HashTop1LimitIterator.reprobeRows) is attempted every
+    // 2,000,000 pass-through rows. The first 2.5M rows are unique keys (bypass triggers quickly,
+    // and one re-probe attempt lands inside this segment and fails). The remaining 10M rows have
+    // only 5000 scattered keys; the next re-probe lands here and should recover real compaction
+    // for the rest of the partition, which a one-shot, never-reconsidered bypass could not.
+    val mixedUniqueRows = 2500000L
+    val mixedLowCardRows = 10000000L
+    val mixedN = mixedUniqueRows + mixedLowCardRows
+    runBenchmark("mixed distribution (unique then low-card, single partition)") {
+      val benchmark = new Benchmark("window top-1, mixed distribution", mixedN, output = output)
+      addBaselineFixCases(benchmark, () => top1Query(
+        s"case when id < $mixedUniqueRows then id else pmod(xxhash64(id), 5000) + 1000000000 end",
+        mixedN, 1))
       benchmark.run()
     }
   }
