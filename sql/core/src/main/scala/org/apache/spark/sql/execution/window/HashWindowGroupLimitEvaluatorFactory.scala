@@ -768,6 +768,19 @@ private[window] final class HashTop1LimitIterator(
   // never waits more than one extra `minRows`-row window before bypassing that case.
   private var lastWindowRatio: Double = Double.NegativeInfinity
 
+  // Resets the five epoch-scoped counters above to their start-of-epoch values. Called both when
+  // a flush starts a new in-memory epoch (fillBatch) and when a re-probe gives hashing another
+  // epoch's chance (advance) -- deliberately excludes `bypass`/`passthroughRowsSinceProbe`, which
+  // each call site manages itself (fillBatch leaves `bypass` as whatever it just decided, while
+  // advance explicitly clears both when lifting a bypass).
+  private def resetEpochCounters(): Unit = {
+    processedRows = 0L
+    nextCheckRow = minRows
+    checkEntries = 0L
+    windowEntries = 0L
+    lastWindowRatio = Double.NegativeInfinity
+  }
+
   private def windowRows: Long = math.max(0L, nextCheckRow - 2 * minRows)
 
   // Whether `rows` processed rows fail to collapse into `entries` retained partition keys by at
@@ -788,8 +801,15 @@ private[window] final class HashTop1LimitIterator(
   // yet exposed as its own conf. A probe costs one full epoch's worth of hashing (at least
   // `minRows` rows, more if the trend keeps improving) before confirming or reverting the bypass,
   // so this trades a bounded, infrequent CPU cost for a chance to recover from a key distribution
-  // that only turns favorable partway through the partition.
-  private val reprobeRows: Long = flushCheckMinRows * 200
+  // that only turns favorable partway through the partition. Saturates to `Long.MaxValue` instead
+  // of overflowing: `minRows` (and so `flushCheckMinRows`) has no configured upper bound, and an
+  // overflowed-negative `reprobeRows` would make every single pass-through row re-probe.
+  private val reprobeRows: Long =
+    try {
+      Math.multiplyExact(flushCheckMinRows, 200L)
+    } catch {
+      case _: ArithmeticException => Long.MaxValue
+    }
   private var passthroughRowsSinceProbe: Long = 0L
 
   private var bypass: Boolean = false
@@ -837,11 +857,7 @@ private[window] final class HashTop1LimitIterator(
           // flush. `pendingRow`, if set, is picked up by `fillBatch` itself.
           bypass = false
           passthroughRowsSinceProbe = 0L
-          processedRows = 0L
-          nextCheckRow = minRows
-          checkEntries = 0L
-          windowEntries = 0L
-          lastWindowRatio = Double.NegativeInfinity
+          resetEpochCounters()
         } else if (pendingRow != null) {
           nextToEmit = pendingRow
           pendingRow = null
@@ -908,11 +924,7 @@ private[window] final class HashTop1LimitIterator(
         map.resetFlush()
         // The map starts a new in-memory epoch after this flush, so the counters restart and the
         // ratio of that epoch alone decides whether the remaining rows are bypassed.
-        processedRows = 0L
-        nextCheckRow = minRows
-        checkEntries = 0L
-        windowEntries = 0L
-        lastWindowRatio = Double.NegativeInfinity
+        resetEpochCounters()
         return
       }
       processedRows += 1L

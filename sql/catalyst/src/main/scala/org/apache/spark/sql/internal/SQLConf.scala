@@ -6462,15 +6462,20 @@ object SQLConf {
     buildConf("spark.sql.execution.windowGroupLimitHashPartial.minCompaction")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("The minimum compaction ratio required to keep hash-based partial " +
+      .doc("The minimum compaction ratio required to keep hashing in hash-based partial " +
         s"WindowGroupLimitExec (see '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key}') at its " +
-        "periodic evaluation. The compaction ratio is the number of processed rows divided by " +
-        "the number of distinct partition keys held in the hash map, so a ratio of 10 means the " +
-        "hash map collapses ten rows into one. When the periodic evaluation finds the ratio " +
-        "below this value, the hash map is flushed one last time and the rest of the partition " +
-        "is passed through unfiltered. A larger value bypasses more aggressively. The " +
-        "evaluation when the map is about to flush demands at least this value too, see " +
-        "'spark.sql.execution.windowGroupLimitHashPartial.minCompactionToSpill'.")
+        "periodic evaluation. The compaction ratio is the rows processed since the last " +
+        "periodic evaluation (or epoch start) divided by the new distinct partition keys added " +
+        "over that same window, so a ratio of 10 means that window collapsed ten rows into one " +
+        "-- not a ratio over the whole epoch. A window below this value does not by itself " +
+        "bypass hashing: it is tolerated as long as it is at least an improvement on the " +
+        "previous such window, and only bypasses once a window neither clears this value nor " +
+        "improves on the last one that didn't (see HashTop1LimitIterator's class doc for the " +
+        "full algorithm, including why this needs more than a single bad window to decide). " +
+        "The resulting bypass is also not permanent: HashTop1LimitIterator periodically " +
+        "re-probes hashing for the rest of the partition. A larger value bypasses more " +
+        "aggressively. The evaluation when the map is about to flush demands at least this " +
+        "value too, see 'spark.sql.execution.windowGroupLimitHashPartial.minCompactionToSpill'.")
       .version("4.5.0")
       .doubleConf
       .checkValue(v => v >= 1.0 && v.isFinite,
@@ -6481,18 +6486,18 @@ object SQLConf {
     buildConf("spark.sql.execution.windowGroupLimitHashPartial.minCompactionToSpill")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("The minimum compaction ratio required to keep hash-based partial " +
+      .doc("The minimum compaction ratio required to keep hashing in hash-based partial " +
         s"WindowGroupLimitExec (see '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key}') when its " +
         "hash map is about to flush because it is full. Below this ratio, the current hash map " +
-        "is flushed one last time and the rest of the partition is passed through unfiltered " +
-        "instead of refilling a new hash map. This evaluation measures the recent rows -- those " +
-        "processed since the periodic evaluation before last -- against the keys they added, or " +
-        "the whole map epoch before its second periodic evaluation. When the ratio is below the " +
-        "larger of this value and " +
+        "is flushed and hashing is bypassed instead of refilling a new hash map -- though, like " +
+        "the periodic evaluation's own bypass, not permanently: HashTop1LimitIterator " +
+        "periodically re-probes hashing for the rest of the partition. This evaluation measures " +
+        "the recent rows -- those processed since the periodic evaluation before last -- " +
+        "against the keys they added, or the whole map epoch before its second periodic " +
+        "evaluation. When the ratio is below the larger of this value and " +
         "'spark.sql.execution.windowGroupLimitHashPartial.minCompaction', the map is flushed " +
-        "and the rest of the input is passed through. Like the periodic evaluation, it only " +
-        "runs once the current map epoch has processed " +
-        s"'${WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key}' rows.")
+        "and hashing is bypassed. Like the periodic evaluation, it only runs once the current " +
+        s"map epoch has processed '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key}' rows.")
       .version("4.5.0")
       .doubleConf
       .checkValue(v => v >= 1.0 && v.isFinite,
