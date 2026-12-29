@@ -685,15 +685,19 @@ private[window] final class SemanticGenericTop1Map(
  * natural parameter scale with `HashAggregateExec`'s grouping-key cardinality -- but the decision
  * algorithm itself mirrors `TungstenAggregationIterator.processInputs`'s windowed, per-epoch
  * design, the one backing that operator's own `SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS` /
- * `_MIN_COMPACTION` / `_MIN_COMPACTION_TO_SPILL`: a periodic check every `minRows` rows
- * compares the whole epoch's compaction against `minCompaction`, and a check whenever the hash
- * map is about to flush (the equivalent of the aggregation map's spill) compares the epoch's
- * recent window -- rows and entries added since the periodic check before last -- against the
- * higher `minCompactionToSpill`. Both checks measure "processed rows / distinct partition keys
- * retained", the same ratio the aggregation side measures as "processed rows / distinct grouping
- * keys retained". Unlike `TungstenAggregationIterator`, which keeps a bypassed map frozen in
- * memory (later combined with pass-through rows, since a spilled epoch's output is only ever
- * assembled once at the very end), this iterator has no merge step to defer to: there is no
+ * `_MIN_COMPACTION` / `_MIN_COMPACTION_TO_SPILL`: a periodic check every `minRows` rows compares
+ * that most recent `minRows`-row window's own compaction against `minCompaction`, requiring two
+ * such windows in a row to fall short (see `consecutiveIneffectiveWindows`) before bypassing --
+ * one lone bad window does not yet distinguish a partition-key space that is merely wider than
+ * `minRows` (where the next window's ratio reliably improves) from a genuinely unbounded one
+ * (where it does not). A check whenever the hash map is about to flush (the equivalent of the
+ * aggregation map's spill) compares the epoch's recent window -- rows and entries added since the
+ * periodic check before last -- against the higher `minCompactionToSpill`. All checks measure
+ * "processed rows / distinct partition keys retained", the same ratio the aggregation side
+ * measures as "processed rows / distinct grouping keys retained". Unlike
+ * `TungstenAggregationIterator`, which keeps a bypassed map frozen in memory (later combined with
+ * pass-through rows, since a spilled epoch's output is only ever assembled once at the very end),
+ * this iterator has no merge step to defer to: there is no
  * sort-based fallback for top-1 selection, so a full hash map is always flushed downstream and
  * freed here, whether or not this flush is the one that triggers the bypass decision. The bypass
  * decision only controls whether a new hash map is created afterward or the iterator switches to
@@ -738,6 +742,19 @@ private[window] final class HashTop1LimitIterator(
   // The flush check waits for `minRows` rows of the current epoch, and for at least one row when
   // `minRows = 0`.
   private val flushCheckMinRows: Long = math.max(minRows, 1L)
+  // Consecutive periodic checks (see `fillBatch`) that found the most recent `minRows`-row window
+  // ineffective. Reset to 0 on any check that doesn't, and on every new epoch. A single ineffective
+  // window is not enough to bypass on its own: under a partition-key space genuinely larger than
+  // `minRows` but still far smaller than the row count (the scenario this bypass exists for), the
+  // very first window alone looks just as ineffective as truly unbounded keys would -- by the
+  // coupon collector effect, almost every row in that first window is still a brand new key either
+  // way. A second consecutive ineffective window is the cheapest way to tell the two apart without
+  // estimating cardinality: under a bounded key space, the rate of new keys per window strictly
+  // declines as more of the space gets sampled, so a second window's ratio measurably improves;
+  // under genuinely unbounded keys, it stays flat. Requiring persistence costs at most one extra
+  // `minRows`-row window of hashing before giving up on the unbounded case, negligible against the
+  // millions of rows this bypass is meant to protect.
+  private var consecutiveIneffectiveWindows: Int = 0
 
   private def windowRows: Long = math.max(0L, nextCheckRow - 2 * minRows)
 
@@ -852,13 +869,19 @@ private[window] final class HashTop1LimitIterator(
         nextCheckRow = minRows
         checkEntries = 0L
         windowEntries = 0L
+        consecutiveIneffectiveWindows = 0
         return
       }
       processedRows += 1L
-      // Periodic check: if the hash map is not collapsing enough rows, bypass it for the rest of
-      // the input.
+      // Periodic check: if the hash map is not collapsing enough rows over the most recent
+      // `minRows`-row window, for two such windows in a row, bypass it for the rest of the input.
       if (input.hasNext && processedRows == nextCheckRow) {
-        if (ineffective(processedRows, map.numEntries, minCompaction)) {
+        if (ineffective(minRows, map.numEntries - checkEntries, minCompaction)) {
+          consecutiveIneffectiveWindows += 1
+        } else {
+          consecutiveIneffectiveWindows = 0
+        }
+        if (consecutiveIneffectiveWindows >= 2) {
           bypass = true
           if (map.numEntries > 0) {
             if (numFlushes != null) {
