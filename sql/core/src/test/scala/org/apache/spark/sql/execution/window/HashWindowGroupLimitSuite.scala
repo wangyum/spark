@@ -198,7 +198,12 @@ abstract class HashWindowGroupLimitSuiteBase
           |""".stripMargin
       ).foreach { q =>
         val df = checkMatchesSortBaseline(q, SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
-        assert(partialLimits(df).forall(_.mode == PartialHash))
+        val partials = partialLimits(df)
+        // The partial node of the empty table may be optimized away; the other queries have one.
+        if (!q.contains("empty_t")) {
+          assert(partials.nonEmpty, s"Expected a partial node:\n${df.queryExecution}")
+        }
+        assert(partials.forall(_.mode == PartialHash))
       }
 
       // Also verify usePartitionEvaluator = false path.
@@ -283,7 +288,12 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
-      assert(partialLimits(df).head.mode == PartialHash)
+      val partial = partialLimits(df).head
+      assert(partial.mode == PartialHash)
+      // The final stage reduces whatever the partial node emits, so only the number of rows it
+      // emits shows that its table took 0.0 and -0.0, and NaN and NaN, for one key each (the keys
+      // are 0.0, NaN and 1.5). All the rows are in one partition, so one table sees them.
+      assert(partial.metrics("numOutputRows").value == 3L)
     }
   }
 
@@ -292,7 +302,7 @@ abstract class HashWindowGroupLimitSuiteBase
       sql(
         """
           |CREATE OR REPLACE TEMP VIEW collated AS
-          |SELECT CAST(k AS STRING COLLATE UTF8_LCASE) AS k_ci,
+          |SELECT /*+ COALESCE(1) */ CAST(k AS STRING COLLATE UTF8_LCASE) AS k_ci,
           |       CAST(k AS STRING COLLATE UTF8_BINARY_RTRIM) AS k_rtrim,
           |       ts, payload
           |FROM VALUES
@@ -312,9 +322,15 @@ abstract class HashWindowGroupLimitSuiteBase
           |SELECT k_rtrim, ts, payload FROM collated
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k_rtrim ORDER BY ts DESC) = 1
           |""".stripMargin
-      ).foreach { q =>
+      // As for the float keys, the number of rows the partial node emits shows how its table
+      // compares the keys. Case-insensitively 'abc', 'ABC' and 'AbC' are one key, and 'xyz' and
+      // 'xyz   ' two (3 keys); ignoring trailing spaces 'xyz' and 'xyz   ' are one key, and the
+      // three cases of 'abc' three (4 keys).
+      ).zip(Seq(3L, 4L)).foreach { case (q, expectedKeys) =>
         val df = checkMatchesSortBaseline(q, SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
-        assert(partialLimits(df).head.mode == PartialHash)
+        val partial = partialLimits(df).head
+        assert(partial.mode == PartialHash)
+        assert(partial.metrics("numOutputRows").value == expectedKeys)
       }
     }
   }
@@ -738,7 +754,9 @@ abstract class HashWindowGroupLimitSuiteBase
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
         SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_LOOK_THROUGH_OPERATORS_ENABLED.key -> "true")
-      assert(partialLimits(df).forall(_.mode == PartialHash))
+      val partials = partialLimits(df)
+      assert(partials.nonEmpty && partials.forall(_.mode == PartialHash),
+        s"Expected PartialHash nodes:\n${df.queryExecution.executedPlan}")
     }
   }
 
@@ -942,6 +960,52 @@ abstract class HashWindowGroupLimitSuiteBase
     }
     tc.markTaskCompleted(None)
     tmm.cleanUpAllAllocatedMemory()
+  }
+
+  test("Correctness: partition key types and widths") {
+    withTempView("typed_t") {
+      spark.range(0, 2000, 1, 4).selectExpr(
+        "id AS ts",
+        "CAST(id % 5 AS DECIMAL(10, 2)) AS d",
+        "CAST(id % 3 AS BOOLEAN) AS b",
+        "CAST(id % 11 AS TIMESTAMP) AS t",
+        "date_add(DATE'2020-01-01', CAST(id % 4 AS INT)) AS dt",
+        "named_struct('a', CAST(id % 3 AS INT), 'b', CAST(id % 2 AS STRING)) AS s",
+        "array(CAST(id % 3 AS INT), CAST(id % 2 AS INT)) AS a",
+        "CAST(id % 3 AS INT) AS k1",
+        "CAST(id % 5 AS STRING) AS k2",
+        "id % 7 AS k3",
+        "CAST(id AS STRING) AS payload").createOrReplaceTempView("typed_t")
+      Seq("d", "b", "t", "dt", "s", "a", "k1, k2, k3").foreach { key =>
+        val df = checkMatchesSortBaseline(
+          s"""
+             |SELECT $key, ts, payload FROM typed_t
+             |QUALIFY ROW_NUMBER() OVER (PARTITION BY $key ORDER BY ts DESC) = 1
+             |""".stripMargin,
+          SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
+        val partials = partialLimits(df)
+        assert(partials.nonEmpty && partials.forall(_.mode == PartialHash),
+          s"Expected PartialHash for the key ($key):\n${df.queryExecution.executedPlan}")
+      }
+    }
+  }
+
+  test("Shapes the hash mode does not take keep the sort-based partial node") {
+    withTempView("shape_t") {
+      spark.range(0, 100, 1, 4).selectExpr("id % 7 AS k", "id AS ts")
+        .createOrReplaceTempView("shape_t")
+      Seq(
+        "SELECT k, ts FROM shape_t " +
+          "QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) <= 2",
+        "SELECT k, ts FROM shape_t " +
+          "QUALIFY RANK() OVER (PARTITION BY k ORDER BY ts DESC) = 1"
+      ).foreach { q =>
+        val df = checkMatchesSortBaseline(q, SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100")
+        val partials = partialLimits(df)
+        assert(partials.nonEmpty && partials.forall(_.mode == Partial),
+          s"Expected the sort-based Partial for:\n$q\n${df.queryExecution.executedPlan}")
+      }
+    }
   }
 
   test("Off-heap Tungsten arena execution with zero memory leak and Kryo serialization") {

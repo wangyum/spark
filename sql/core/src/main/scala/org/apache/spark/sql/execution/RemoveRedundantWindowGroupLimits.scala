@@ -48,14 +48,17 @@ object RemoveRedundantWindowGroupLimits extends Rule[SparkPlan] {
     // itself a local sort (see `removePartialLimit`'s doc). Leaving the dangling sort in place for
     // `RemoveRedundantSorts` to remove later does not help: by the time that rule runs, this one
     // has already made its (needlessly conservative) redundancy decision.
-    val downgraded = plan transformUp {
-      case w @ WindowGroupLimitExec(partSpec, orderSpec, _, _, PartialHash, child)
-          if SortOrder.orderingSatisfies(
-            child.outputOrdering, partSpec.map(SortOrder(_, Ascending)) ++ orderSpec) =>
+    val downgraded = plan transformDown {
+      // `EnsureRequirements` leaves a local sort directly above a PartialHash node when the node
+      // keeps no ordering of its own; once the node is downgraded below, the sort is dangling.
+      // Only this sort is stripped, never one above a sort-based Partial node that was not
+      // downgraded, so a plan without PartialHash nodes (the feature off) is left as it was.
+      case SortExec(sortOrder, false, w @ WindowGroupLimitExec(_, _, _, _, PartialHash, child), _)
+          if canDowngrade(w) && SortOrder.orderingSatisfies(child.outputOrdering, sortOrder) =>
         w.copy(mode = Partial)
-      case SortExec(sortOrder, false, w @ WindowGroupLimitExec(_, _, _, _, Partial, _), _)
-          if SortOrder.orderingSatisfies(w.outputOrdering, sortOrder) =>
-        w
+    } transformUp {
+      case w @ WindowGroupLimitExec(_, _, _, _, PartialHash, _) if canDowngrade(w) =>
+        w.copy(mode = Partial)
     }
     downgraded transform {
       case outer @ WindowGroupLimitExec(_, _, _, _, Final, child) =>
@@ -66,6 +69,13 @@ object RemoveRedundantWindowGroupLimits extends Rule[SparkPlan] {
           outer
         }
     }
+  }
+
+  // Whether the child of a PartialHash node already has the ordering the sort-based Partial mode
+  // requires, which makes the hash table pointless.
+  private def canDowngrade(w: WindowGroupLimitExec): Boolean = {
+    SortOrder.orderingSatisfies(
+      w.child.outputOrdering, w.partitionSpec.map(SortOrder(_, Ascending)) ++ w.orderSpec)
   }
 
   /**

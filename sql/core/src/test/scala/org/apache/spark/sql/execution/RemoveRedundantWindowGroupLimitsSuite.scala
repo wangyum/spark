@@ -18,10 +18,12 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Descending, RowNumber, SortOrder}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecutionSuite, EnableAdaptiveExecutionSuite}
-import org.apache.spark.sql.execution.window.WindowGroupLimitExec
+import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec}
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.IntegerType
 
 abstract class RemoveRedundantWindowGroupLimitsSuiteBase
     extends SharedSparkSession
@@ -43,6 +45,21 @@ abstract class RemoveRedundantWindowGroupLimitsSuiteBase
     case w: WholeStageCodegenExec => unwrapCodegen(w.child)
     case i: InputAdapter => unwrapCodegen(i.child)
     case other => other
+  }
+
+  test("a local sort above a sort-based partial node that was not downgraded stays") {
+    val k = AttributeReference("k", IntegerType)()
+    val ts = AttributeReference("ts", IntegerType)()
+    val order = Seq(SortOrder(k, Ascending), SortOrder(ts, Descending))
+    val sortedScan = SortExec(order, global = false, LocalTableScanExec(Seq(k, ts), Nil, None))
+    val partial = WindowGroupLimitExec(
+      Seq(k), Seq(SortOrder(ts, Descending)), RowNumber(), 1, Partial, sortedScan)
+    val plan = WindowGroupLimitExec(
+      Seq(k), Seq(SortOrder(ts, Descending)), RowNumber(), 1, Final,
+      SortExec(order, global = false, partial))
+    // The partial node is not a PartialHash one that the rule downgrades, so the sort above it,
+    // which the rule would strip as dangling if it were, is not dangling and stays.
+    assert(RemoveRedundantWindowGroupLimits(plan) == plan)
   }
 
   test("remove redundant WindowGroupLimits") {
