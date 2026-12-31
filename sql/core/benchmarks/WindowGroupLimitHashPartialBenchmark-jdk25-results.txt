@@ -6,8 +6,8 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, low card, clustered:        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                      7699           7767          96          2.7         367.1       1.0X
-fix (PartialHash)                                  1577           1582           6         13.3          75.2       4.9X
+baseline (sort-based Partial)                      7822           7885          89          2.7         373.0       1.0X
+fix (PartialHash)                                  1527           1550          33         13.7          72.8       5.1X
 
 
 ================================================================================================
@@ -18,8 +18,8 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, low card, scattered:        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                     22122          22275         216          0.9        1054.9       1.0X
-fix (PartialHash)                                  5023           5036          18          4.2         239.5       4.4X
+baseline (sort-based Partial)                     22399          23337        1326          0.9        1068.1       1.0X
+fix (PartialHash)                                  4486           4589         145          4.7         213.9       5.0X
 
 
 ================================================================================================
@@ -30,8 +30,8 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, high card, ordered:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                      9156           9160           6          2.3         436.6       1.0X
-fix (PartialHash)                                  9761           9791          42          2.1         465.5       0.9X
+baseline (sort-based Partial)                      9036           9111         105          2.3         430.9       1.0X
+fix (PartialHash)                                  9841           9890          69          2.1         469.3       0.9X
 
 
 ================================================================================================
@@ -42,8 +42,8 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, high card, random order:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                     33776          33861         119          0.6        1610.6       1.0X
-fix (PartialHash)                                 29095          29175         113          0.7        1387.4       1.2X
+baseline (sort-based Partial)                     34062          34092          42          0.6        1624.2       1.0X
+fix (PartialHash)                                 29295          29436         200          0.7        1396.9       1.2X
 
 
 ================================================================================================
@@ -54,9 +54,9 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, wide key space, scattered:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                      5224           5228           6          0.8        1305.9       1.0X
-fix (PartialHash)                                  4138           4143           7          1.0        1034.5       1.3X
-fix (PartialHash, maxBytes=8m)                     5265           5317          73          0.8        1316.2       1.0X
+baseline (sort-based Partial)                      5169           5255         121          0.8        1292.3       1.0X
+fix (PartialHash)                                  4018           4028          14          1.0        1004.6       1.3X
+fix (PartialHash, table limited to 8m)             5205           5272          95          0.8        1301.2       1.0X
 
 
 ================================================================================================
@@ -67,8 +67,8 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, mixed distribution:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                     16027          16151         175          0.8        1282.1       1.0X
-fix (PartialHash)                                  3569           3587          26          3.5         285.5       4.5X
+baseline (sort-based Partial)                     16604          16637          46          0.8        1328.3       1.0X
+fix (PartialHash)                                  3709           3724          22          3.4         296.7       4.5X
 
 
 ================================================================================================
@@ -79,9 +79,9 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, string key:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                     37391          37552         227          0.6        1783.0       1.0X
-fix (PartialHash)                                 11504          11595         128          1.8         548.6       3.3X
-fix (PartialHash, maxBytes=4m)                    39516          39690         246          0.5        1884.3       0.9X
+baseline (sort-based Partial)                     38152          38169          24          0.5        1819.2       1.0X
+fix (PartialHash)                                 11170          11283         160          1.9         532.6       3.4X
+fix (PartialHash, table limited to 4m)            39661          39803         200          0.5        1891.2       1.0X
 
 
 ================================================================================================
@@ -92,9 +92,9 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, composite key:              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                     40229          40509         395          0.5        1918.3       1.0X
-fix (PartialHash)                                 11411          11492         115          1.8         544.1       3.5X
-fix (PartialHash, maxBytes=4m)                    40639          40674          48          0.5        1937.8       1.0X
+baseline (sort-based Partial)                     40587          40612          34          0.5        1935.4       1.0X
+fix (PartialHash)                                 11638          11646          11          1.8         555.0       3.5X
+fix (PartialHash, table limited to 4m)            40648          40724         107          0.5        1938.3       1.0X
 
 
 ================================================================================================
@@ -105,8 +105,8 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, skewed key:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                     28624          28874         353          0.7        1364.9       1.0X
-fix (PartialHash)                                 13577          13593          23          1.5         647.4       2.1X
+baseline (sort-based Partial)                     28071          28190         168          0.7        1338.5       1.0X
+fix (PartialHash)                                 13686          13884         279          1.5         652.6       2.1X
 
 
 ================================================================================================
@@ -117,8 +117,8 @@ OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
 Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
 window top-1, wide rows:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-baseline (sort-based Partial)                     14562          14598          51          0.3        3471.9       1.0X
-fix (PartialHash)                                 13141          13266         177          0.3        3133.0       1.1X
-fix (PartialHash, maxBytes=16m)                   14796          14852          79          0.3        3527.6       1.0X
+baseline (sort-based Partial)                     15598          15616          25          0.3        3718.9       1.0X
+fix (PartialHash)                                 13127          13230         146          0.3        3129.8       1.2X
+fix (PartialHash, table limited to 16m)           14960          14998          53          0.3        3566.8       1.0X
 
 

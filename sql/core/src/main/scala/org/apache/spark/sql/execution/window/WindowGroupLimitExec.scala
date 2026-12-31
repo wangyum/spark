@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.window
 
+import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
@@ -90,6 +91,16 @@ case class WindowGroupLimitExec(
       case _ => Map.empty
     })
 
+  // This is for testing. Like HashAggregateExec's `testFallbackStartsAt`, it is not a SQL conf: it
+  // caps the memory the hash table of the [[PartialHash]] mode may take, so that a test or a
+  // benchmark can make the table fill up without exhausting the memory of the task. Without it,
+  // only what the task's memory manager grants limits the table.
+  private val testMaxBytes: Long = {
+    Option(session).flatMap { s =>
+      Option(s.conf.get(WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY, null))
+    }.filter(_.nonEmpty).map(JavaUtils.byteStringAsBytes).getOrElse(Long.MaxValue)
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val evaluatorFactory = mode match {
       case PartialHash =>
@@ -102,7 +113,7 @@ case class WindowGroupLimitExec(
           partitionSpec,
           orderSpec,
           child.output,
-          conf.windowGroupLimitHashPartialMaxBytes,
+          testMaxBytes,
           conf.windowGroupLimitHashPartialMinRows,
           conf.windowGroupLimitHashPartialMinCompaction,
           longMetric("numOutputRows"),
@@ -300,4 +311,10 @@ class GroupedLimitIterator(
       if (nextRowAvailable) currentGroup = nextGroup.copy()
     }
   }
+}
+
+object WindowGroupLimitExec {
+  // See `WindowGroupLimitExec.testMaxBytes`.
+  private[sql] val HASH_PARTIAL_TEST_MAX_BYTES_KEY =
+    "spark.sql.windowGroupLimitHashPartial.testMaxBytes"
 }

@@ -6426,22 +6426,6 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES =
-    buildConf("spark.sql.execution.windowGroupLimitHashPartial.maxBytes")
-      .internal()
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("Maximum memory in bytes per task for the hash table used by hash-based partial " +
-        "WindowGroupLimitExec. By default there is no limit beyond what the task's memory " +
-        "manager grants and a structural limit of at most 1024 data pages of at most 4MB " +
-        "each (4GB total), as for the hash map of HashAggregateExec. When the table is full " +
-        "its rows are moved to a sorter that can spill to disk and hashing continues in a " +
-        "fresh table, so a smaller value trades memory for more sorting rather than for " +
-        "less deduplication.")
-      .version("4.5.0")
-      .bytesConf(ByteUnit.BYTE)
-      .checkValue(_ > 0, "The max bytes for hash partial window group limit must be positive.")
-      .createWithDefault(Long.MaxValue)
-
   val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS =
     buildConf("spark.sql.execution.windowGroupLimitHashPartial.minRows")
       .internal()
@@ -12332,9 +12316,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def windowGroupLimitHashPartialEnabled: Boolean =
     getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED)
-
-  def windowGroupLimitHashPartialMaxBytes: Long =
-    getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES)
 
   def windowGroupLimitHashPartialMinRows: Long =
     getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS)

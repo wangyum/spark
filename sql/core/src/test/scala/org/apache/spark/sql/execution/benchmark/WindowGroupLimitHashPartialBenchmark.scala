@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.benchmark
 
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.execution.window.WindowGroupLimitExec
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -52,8 +53,9 @@ import org.apache.spark.sql.internal.SQLConf
  *     rather than the single-long one), a heavily skewed `BIGINT` key (a few hot keys repeat a
  *     lot, a long tail barely repeats), and rows of about 500 bytes (20 string payload columns),
  *     where copying a row into the table dominates.
- *   - table larger than `maxBytes`: the wide key space, string key, composite key and wide rows
- *     scenarios also run with a small `maxBytes`, so the table fills up repeatedly and moves its
+ *   - table larger than its limit: the wide key space, string key, composite key and wide rows
+ *     scenarios also run with the hash table limited to a few MB (a test-only setting, see
+ *     `WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY`), so the table fills up and moves its
  *     rows to the sorter.
  *
  * `v` is `xxhash64(id)` rather than `id` itself so the sort-based baseline is not handed an input
@@ -72,7 +74,7 @@ import org.apache.spark.sql.internal.SQLConf
  */
 object WindowGroupLimitHashPartialBenchmark extends SqlBasedBenchmark {
 
-  // Adds the sort-based baseline and the hash-based fix, plus the fix with a small `maxBytes` when
+  // Adds the sort-based baseline and the hash-based fix, plus the fix with a small table limit when
   // `smallMaxBytes` is given, to see how it behaves once the table no longer fits.
   private def addBaselineFixCases(
       benchmark: Benchmark,
@@ -81,11 +83,11 @@ object WindowGroupLimitHashPartialBenchmark extends SqlBasedBenchmark {
     val cases = Seq[(String, Boolean, Option[String])](
       ("baseline (sort-based Partial)", false, None),
       ("fix (PartialHash)", true, None)) ++
-      smallMaxBytes.map(b => (s"fix (PartialHash, maxBytes=$b)", true, Some(b)))
+      smallMaxBytes.map(b => (s"fix (PartialHash, table limited to $b)", true, Some(b)))
     cases.foreach { case (label, enabled, maxBytes) =>
       benchmark.addCase(label) { _ =>
         val confs = Seq(SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key -> enabled.toString) ++
-          maxBytes.map(SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> _)
+          maxBytes.map(WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY -> _)
         withSQLConf(confs: _*) {
           query().noop()
         }

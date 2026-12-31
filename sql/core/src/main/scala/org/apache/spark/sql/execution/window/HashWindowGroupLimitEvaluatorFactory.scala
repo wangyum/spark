@@ -681,11 +681,11 @@ private[window] final class SemanticGenericTop1Map(
  * is full, its surviving rows move to an [[UnsafeExternalRowSorter]] (which spills to disk under
  * memory pressure) and hashing continues in a fresh map. At the end of the input the sorter's
  * output is reduced to the first row per key, exactly as the sort-based `Partial` mode does, so a
- * task whose keys do not fit in `maxBytes` still deduplicates across epochs. If the map never
- * fills, its rows, one per key, are only sorted by key, which is much less work than the sort
- * of all the input rows the sort-based plan does, and the key order compresses better in the
- * shuffle and is cheaper for the final stage to sort. If the sorter cannot get memory either,
- * the rest of the full map is emitted downstream, where the final stage reduces it.
+ * task whose keys do not fit in the memory it can get still deduplicates across epochs. If the
+ * map never fills, its rows, one per key, are only sorted by key, which is much less work than
+ * sorting all the input rows as the sort-based plan does, and the key order compresses better
+ * in the shuffle and is cheaper for the final stage to sort. If the sorter cannot get memory
+ * either, the rest of the full map is emitted downstream, where the final stage reduces it.
  *
  * Hashing is adaptive in the way `TungstenAggregationIterator` is: every `minRows` rows, the
  * compaction of the most recent `minRows`-row window (rows per new distinct key) is compared with

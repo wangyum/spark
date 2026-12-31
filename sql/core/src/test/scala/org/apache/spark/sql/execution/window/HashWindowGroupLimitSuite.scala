@@ -332,7 +332,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "4k")
+        WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY -> "4k")
       val partial = partialLimits(df).head
       assert(partial.mode == PartialHash)
       assert(partial.metrics("numFlushes").value > 0L,
@@ -351,7 +351,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "128b")
+        WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY -> "128b")
       val oversizedPartial = partialLimits(oversizedDf).head
       assert(oversizedPartial.mode == PartialHash)
       assert(oversizedPartial.metrics("numPassthroughRows").value == 3L)
@@ -400,7 +400,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
+        WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY -> "1m",
         // Keep the periodic compaction check out of the way: this case is about overflow. (The
         // first 20,000 keys are all distinct, which that check would rightly bypass.)
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000000",
@@ -446,7 +446,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
+        WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY -> "1m",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000000")
       val partial = partialLimits(df).head
       assert(partial.mode == PartialHash)
@@ -472,7 +472,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
+        WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY -> "1m",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000000")
       val partial = partialLimits(df).head
       assert(partial.mode == PartialHash)
@@ -507,7 +507,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
+        WindowGroupLimitExec.HASH_PARTIAL_TEST_MAX_BYTES_KEY -> "1m",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05")
       val partial = partialLimits(df).head
