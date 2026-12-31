@@ -1,0 +1,124 @@
+================================================================================================
+low-cardinality, clustered (each partition owns a disjoint key range)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, low card, clustered:        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                      7699           7767          96          2.7         367.1       1.0X
+fix (PartialHash)                                  1577           1582           6         13.3          75.2       4.9X
+
+
+================================================================================================
+low-cardinality, scattered (same key count, randomly interleaved)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, low card, scattered:        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                     22122          22275         216          0.9        1054.9       1.0X
+fix (PartialHash)                                  5023           5036          18          4.2         239.5       4.4X
+
+
+================================================================================================
+high-cardinality (unique keys, already ordered)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, high card, ordered:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                      9156           9160           6          2.3         436.6       1.0X
+fix (PartialHash)                                  9761           9791          42          2.1         465.5       0.9X
+
+
+================================================================================================
+high-cardinality (unique keys, random order)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, high card, random order:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                     33776          33861         119          0.6        1610.6       1.0X
+fix (PartialHash)                                 29095          29175         113          0.7        1387.4       1.2X
+
+
+================================================================================================
+wide key space, scattered (slow-to-converge compaction)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, wide key space, scattered:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                      5224           5228           6          0.8        1305.9       1.0X
+fix (PartialHash)                                  4138           4143           7          1.0        1034.5       1.3X
+fix (PartialHash, maxBytes=8m)                     5265           5317          73          0.8        1316.2       1.0X
+
+
+================================================================================================
+mixed distribution (unique then low-card, single partition)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, mixed distribution:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                     16027          16151         175          0.8        1282.1       1.0X
+fix (PartialHash)                                  3569           3587          26          3.5         285.5       4.5X
+
+
+================================================================================================
+string key, scattered (generic hash map)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, string key:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                     37391          37552         227          0.6        1783.0       1.0X
+fix (PartialHash)                                 11504          11595         128          1.8         548.6       3.3X
+fix (PartialHash, maxBytes=4m)                    39516          39690         246          0.5        1884.3       0.9X
+
+
+================================================================================================
+composite key (bigint, string), scattered (generic hash map)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, composite key:              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                     40229          40509         395          0.5        1918.3       1.0X
+fix (PartialHash)                                 11411          11492         115          1.8         544.1       3.5X
+fix (PartialHash, maxBytes=4m)                    40639          40674          48          0.5        1937.8       1.0X
+
+
+================================================================================================
+skewed key (hot keys plus a long tail)
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, skewed key:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                     28624          28874         353          0.7        1364.9       1.0X
+fix (PartialHash)                                 13577          13593          23          1.5         647.4       2.1X
+
+
+================================================================================================
+wide rows (20 string payload columns), scattered
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.3-ea-beta on Linux 6.8.0-64-generic
+Intel(R) Xeon(R) Silver 4214 CPU @ 2.20GHz
+window top-1, wide rows:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+baseline (sort-based Partial)                     14562          14598          51          0.3        3471.9       1.0X
+fix (PartialHash)                                 13141          13266         177          0.3        3133.0       1.1X
+fix (PartialHash, maxBytes=16m)                   14796          14852          79          0.3        3527.6       1.0X
+
+

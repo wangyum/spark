@@ -17,8 +17,8 @@
 
 package org.apache.spark.sql.execution.window
 
-import org.apache.spark.{SparkConf, TaskContextImpl}
-import org.apache.spark.memory.{MemoryMode, TaskMemoryManager, TestMemoryManager}
+import org.apache.spark.{SparkConf, TaskContext, TaskContextImpl}
+import org.apache.spark.memory.{MemoryConsumer, MemoryMode, TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -28,7 +28,8 @@ import org.apache.spark.sql.execution.{
 import org.apache.spark.sql.execution.adaptive.{
   AdaptiveSparkPlanHelper, DisableAdaptiveExecutionSuite, EnableAdaptiveExecutionSuite}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
-import org.apache.spark.sql.functions.{lit, repeat}
+import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.functions.{lit, pmod, repeat, when, xxhash64}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
@@ -357,11 +358,12 @@ abstract class HashWindowGroupLimitSuiteBase
     }
   }
 
-  test("Adaptive bypass, multi-flush bypass, and early LIMIT termination") {
+  test("Adaptive bypass, overflow into the sorter, and early LIMIT termination") {
     withTempView("uniq_t", "thrash_t") {
-      // 25,000 unique keys with 2MB cap: first batch crosses 10,000 rows and flushes once,
-      // then switches to pass-through for remaining rows.
-      spark.range(0, 25000, 1, 1)
+      // 50,000 unique keys: neither of the first two 10,000-row windows shows any compaction
+      // (the second does not improve on the first), so hashing is bypassed at row 20,000 and the
+      // remaining 30,000 rows are passed through.
+      spark.range(0, 50000, 1, 1)
         .select($"id".as("k"), ($"id" * 2).as("ts"), $"id".cast("string").as("payload"))
         .createOrReplaceTempView("uniq_t")
 
@@ -372,19 +374,19 @@ abstract class HashWindowGroupLimitSuiteBase
           |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "2m",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "10000",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05")
       val partial = partialLimits(df).head
       assert(partial.mode == PartialHash)
       assert(partial.metrics("numFlushes").value == 1L,
         "Expected 1 flush followed by adaptive pass-through for all-unique keys")
-      assert(partial.metrics("numPassthroughRows").value > 0L,
-        "Expected remaining rows to be counted as pass-through rows")
+      assert(partial.metrics("numPassthroughRows").value == 30000L,
+        "Expected the rows after the second ineffective window to be passed through")
 
-      // Multi-flush bypass: working set exceeds tight maxBytes with weak per-batch compaction
-      // stops thrashing after 2 flushes and switches to pass-through.
+      // Overflow: the working set (20,000 keys, each seen twice) exceeds a tight maxBytes, so
+      // the hash table fills up. The first table collapses almost nothing (each of its keys is
+      // seen once), so hashing stops paying and the rest of the input goes straight to the
+      // sorter, which must still deduplicate keys that repeat across the table and the rest.
       spark.range(0, 40000, 1, 1)
         .select(
           (($"id" * 2654435761L) % 20000L).as("k"),
@@ -399,18 +401,18 @@ abstract class HashWindowGroupLimitSuiteBase
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
-        // Each 1m-budget epoch holds far fewer than 10000 rows before filling, so the
-        // epoch-local bypass checks (see HashWindowGroupLimitEvaluatorFactory) need a smaller
-        // minRows to ever engage within a single epoch instead of only across many flushes.
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
+        // Keep the periodic compaction check out of the way: this case is about overflow. (The
+        // first 20,000 keys are all distinct, which that check would rightly bypass.)
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000000",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05")
       val thrashPartial = partialLimits(thrashDf).head
       assert(thrashPartial.mode == PartialHash)
-      assert(thrashPartial.metrics("numFlushes").value <= 3L,
-        s"Expected multi-flush bypass to stop thrashing, got " +
-          s"${thrashPartial.metrics("numFlushes").value} flushes")
-      assert(thrashPartial.metrics("numPassthroughRows").value > 0L)
+      assert(thrashPartial.metrics("numFlushes").value == 1L,
+        "Expected one overflow, after which the rows go straight to the sorter")
+      assert(thrashPartial.metrics("numPassthroughRows").value == 0L)
+      // The sorter leaves exactly one row per distinct key (20,000 here). Emitting the full
+      // table downstream as well would produce far more.
+      assert(thrashPartial.metrics("numOutputRows").value == 20000L)
 
       // Early LIMIT termination must cleanly release Tungsten memory via TaskCompletionListener.
       withSQLConf(
@@ -424,6 +426,102 @@ abstract class HashWindowGroupLimitSuiteBase
             |""".stripMargin)
         assert(limited.collect().length == 1)
       }
+    }
+  }
+
+  test("A full table that collapsed little sends the rest of the input straight to the sorter") {
+    withTempView("direct_t") {
+      // 20,000 distinct keys, each seen twice in a scattered order. A 1m table holds roughly
+      // 8,000 entries, so the first table fills up having collapsed almost nothing, and hashing
+      // the other rows would only add work in front of the sorter that the rows reach anyway.
+      spark.range(0, 40000, 1, 1)
+        .select(
+          (($"id" * 2654435761L) % 20000L).as("k"),
+          $"id".as("ts"),
+          repeat(lit("a"), 64).as("payload"))
+        .createOrReplaceTempView("direct_t")
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM direct_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000000")
+      val partial = partialLimits(df).head
+      assert(partial.mode == PartialHash)
+      assert(partial.metrics("numFlushes").value == 1L)
+      assert(partial.metrics("numOutputRows").value == 20000L)
+    }
+  }
+
+  test("Hashing continues across overflows while full tables collapse enough rows") {
+    withTempView("hot_t") {
+      // Three of four rows hit 100 hot keys, so every full table has collapsed several rows per
+      // entry and is worth refilling. The sorter still has to deduplicate across tables.
+      spark.range(0, 150000, 1, 1)
+        .select(
+          when(pmod($"id", lit(4L)) =!= 0L, pmod(xxhash64($"id"), lit(100L)))
+            .otherwise(pmod(xxhash64($"id"), lit(20000L)) + 100L).as("k"),
+          $"id".as("ts"),
+          repeat(lit("a"), 64).as("payload"))
+        .createOrReplaceTempView("hot_t")
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM hot_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000000")
+      val partial = partialLimits(df).head
+      assert(partial.mode == PartialHash)
+      assert(partial.metrics("numFlushes").value >= 2L,
+        "Expected the table to be refilled after an overflow that collapsed enough rows")
+      val distinctKeys = spark.table("hot_t").select($"k").distinct().count()
+      assert(partial.metrics("numOutputRows").value == distinctKeys)
+    }
+  }
+
+  test("Bypass after overflow still reduces and emits the rows already moved to the sorter") {
+    withTempView("overflow_then_unique_t") {
+      // In the first 120,000 rows, three of four draw their keys from 100 hot values and the rest
+      // from 12,000 others. A 1m table holds roughly 8,000 entries, so it fills up a few times
+      // while compaction stays healthy (several rows per entry), and every full table moves to
+      // the sorter. The next 30,000 rows are all distinct, so the periodic check bypasses hashing
+      // while the sorter is already in use: its rows must still be reduced and emitted before the
+      // pass-through.
+      spark.range(0, 150000, 1, 1)
+        .select(
+          when($"id" < 120000L,
+            when(pmod($"id", lit(4L)) =!= 0L, pmod(xxhash64($"id"), lit(100L)))
+              .otherwise(pmod(xxhash64($"id"), lit(12000L)) + 100L))
+            .otherwise($"id" + 1000000L).as("k"),
+          $"id".as("ts"),
+          repeat(lit("a"), 64).as("payload"))
+        .createOrReplaceTempView("overflow_then_unique_t")
+
+      val df = checkMatchesSortBaseline(
+        """
+          |SELECT k, ts, payload FROM overflow_then_unique_t
+          |QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) = 1
+          |""".stripMargin,
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MAX_BYTES.key -> "1m",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "1000",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05")
+      val partial = partialLimits(df).head
+      assert(partial.mode == PartialHash)
+      // Only an overflow counts as a flush once the sorter exists, so two or more means the
+      // bypass below happened with rows already in the sorter.
+      assert(partial.metrics("numFlushes").value >= 2L,
+        "Expected the table to overflow into the sorter at least twice before the bypass")
+      assert(partial.metrics("numPassthroughRows").value > 0L,
+        "Expected the all-distinct tail to be bypassed and passed through")
+      // The sorter's rows were reduced across tables before the pass-through started, so the
+      // partial emits exactly one row per distinct key.
+      val distinctKeys = spark.table("overflow_then_unique_t").select($"k").distinct().count()
+      assert(partial.metrics("numOutputRows").value == distinctKeys)
     }
   }
 
@@ -450,8 +548,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "5000",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05")
       val widePartial = partialLimits(wideDf).head
       assert(widePartial.mode == PartialHash)
       assert(widePartial.metrics("numPassthroughRows").value == 0L,
@@ -471,8 +568,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "5000",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05")
       val unboundedPartial = partialLimits(unboundedDf).head
       assert(unboundedPartial.mode == PartialHash)
       assert(unboundedPartial.metrics("numPassthroughRows").value > 0L,
@@ -501,8 +597,7 @@ abstract class HashWindowGroupLimitSuiteBase
           |""".stripMargin,
         SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "100",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key -> "100",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL.key -> "2.0")
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION.key -> "1.05")
       val partial = partialLimits(df).head
       assert(partial.mode == PartialHash)
       // Without the re-probe, bypass triggered in the unique segment would never be
@@ -647,6 +742,208 @@ abstract class HashWindowGroupLimitSuiteBase
     }
   }
 
+  test("Rows are emitted downstream when the sorter cannot get memory") {
+    val kAttr = AttributeReference("k", LongType)()
+    val tsAttr = AttributeReference("ts", IntegerType)()
+    val pAttr = AttributeReference("p", StringType)()
+    val output = Seq(kAttr, tsAttr, pAttr)
+    // The table is only limited by this task's memory, so it takes all of it and leaves nothing
+    // for the sorter that a full table moves its rows to.
+    val memMgr = new TestMemoryManager(new SparkConf())
+    memMgr.limit(256L * 1024L)
+    val tmm = new TaskMemoryManager(memMgr, 0L)
+    val tc = new TaskContextImpl(0, 0, 0, 0L, 0, 0, tmm, new java.util.Properties(), null)
+    val proj = UnsafeProjection.create(Array[DataType](LongType, IntegerType, StringType))
+    val numKeys = 3000
+    val inputRows: Seq[UnsafeRow] = (for {
+      rep <- 1 to 3
+      k <- 1 to numKeys
+    } yield proj(InternalRow(k.toLong, rep * 10 + (k % 7), UTF8String.fromString("x" * 40))).copy())
+
+    val numFlushes = new SQLMetric("sum")
+    val iter = new HashTop1LimitIterator(
+      inputRows.iterator,
+      output,
+      Seq(kAttr),
+      Seq(SortOrder(tsAttr, Descending)),
+      tc,
+      maxBytes = Long.MaxValue,
+      minRows = 1000000L,
+      minCompaction = 1.05,
+      numOutputRows = null,
+      numFlushes = numFlushes,
+      numPassthroughRows = null,
+      peakMemory = null)
+
+    TaskContext.setTaskContext(tc)
+    val emitted = try iter.map(_.copy()).toSeq finally TaskContext.unset()
+    tc.markTaskCompleted(None)
+    assert(tmm.cleanUpAllAllocatedMemory() == 0L, "Expected no leaked memory")
+    assert(numFlushes.value > 0L, "Expected the table to fill up")
+    // The rows left in a full table were emitted instead of being moved to the sorter, so keys
+    // can repeat; reducing them again must still give each key's best row (ts = 30 + k % 7).
+    assert(emitted.length > numKeys,
+      s"Expected rows emitted downstream, not reduced by the sorter, got ${emitted.length}")
+    val best = emitted.groupBy(_.getLong(0)).map {
+      case (k, rows) => k -> rows.map(_.getInt(1)).max
+    }
+    assert(best.size == numKeys)
+    (1 to numKeys).foreach { k => assert(best(k.toLong) == 30 + (k % 7), s"key $k") }
+  }
+
+  test("A reserve keeps the sorter alive when the table takes the rest of the task's memory") {
+    val kAttr = AttributeReference("k", LongType)()
+    val tsAttr = AttributeReference("ts", IntegerType)()
+    val pAttr = AttributeReference("p", StringType)()
+    val output = Seq(kAttr, tsAttr, pAttr)
+    // The table is only limited by this task's memory (12MB, 64k pages). Without the reserve it
+    // would take all of it and the sorter could not get its first page.
+    val memMgr = new TestMemoryManager(new SparkConf().set("spark.buffer.pageSize", "64k"))
+    memMgr.limit(12L * 1024L * 1024L)
+    val tmm = new TaskMemoryManager(memMgr, 0L)
+    val tc = new TaskContextImpl(0, 0, 0, 0L, 0, 0, tmm, new java.util.Properties(), null)
+    val proj = UnsafeProjection.create(Array[DataType](LongType, IntegerType, StringType))
+    val numKeys = 100000
+    // Each key's three rows are adjacent, so a full table has collapsed three rows per entry and
+    // hashing goes on, each full table moving to the sorter.
+    val inputRows: Seq[UnsafeRow] = (for {
+      k <- 1 to numKeys
+      rep <- 1 to 3
+    } yield proj(InternalRow(k.toLong, rep * 10 + (k % 7), UTF8String.fromString("x" * 40))).copy())
+
+    val numFlushes = new SQLMetric("sum")
+    val iter = new HashTop1LimitIterator(
+      inputRows.iterator,
+      output,
+      Seq(kAttr),
+      Seq(SortOrder(tsAttr, Descending)),
+      tc,
+      maxBytes = Long.MaxValue,
+      minRows = 1000000L,
+      minCompaction = 1.05,
+      numOutputRows = null,
+      numFlushes = numFlushes,
+      numPassthroughRows = null,
+      peakMemory = null)
+
+    TaskContext.setTaskContext(tc)
+    val emitted = try iter.map(_.copy()).toSeq finally TaskContext.unset()
+    tc.markTaskCompleted(None)
+    assert(tmm.cleanUpAllAllocatedMemory() == 0L, "Expected no leaked memory")
+    assert(numFlushes.value > 0L, "Expected the table to fill up")
+    // Every full table went to the sorter, which reduced the keys that repeat across tables.
+    assert(emitted.length == numKeys, s"Expected one row per key, got ${emitted.length}")
+    assert(emitted.forall(r => r.getInt(1) == 30 + (r.getLong(0) % 7).toInt))
+  }
+
+  test("Direct mode passes the rest of the input through when the sorter cannot grow") {
+    val kAttr = AttributeReference("k", LongType)()
+    val tsAttr = AttributeReference("ts", IntegerType)()
+    val pAttr = AttributeReference("p", StringType)()
+    val output = Seq(kAttr, tsAttr, pAttr)
+    // Little memory for the task as a whole: the first table fills up having collapsed nothing
+    // (every key of the first pass is new), so the rest of the input goes straight to the sorter,
+    // which cannot hold it and cannot spill enough in this task.
+    val memMgr = new TestMemoryManager(new SparkConf().set("spark.buffer.pageSize", "64k"))
+    memMgr.limit(12L * 1024L * 1024L)
+    val tmm = new TaskMemoryManager(memMgr, 0L)
+    val tc = new TaskContextImpl(0, 0, 0, 0L, 0, 0, tmm, new java.util.Properties(), null)
+    val proj = UnsafeProjection.create(Array[DataType](LongType, IntegerType, StringType))
+    val numKeys = 100000
+    val inputRows: Seq[UnsafeRow] = (for {
+      rep <- 1 to 2
+      k <- 1 to numKeys
+    } yield proj(InternalRow(k.toLong, rep * 10 + (k % 7), UTF8String.fromString("x" * 40))).copy())
+
+    val iter = new HashTop1LimitIterator(
+      inputRows.iterator,
+      output,
+      Seq(kAttr),
+      Seq(SortOrder(tsAttr, Descending)),
+      tc,
+      maxBytes = Long.MaxValue,
+      minRows = 1000000L,
+      minCompaction = 1.05,
+      numOutputRows = null,
+      numFlushes = null,
+      numPassthroughRows = null,
+      peakMemory = null)
+
+    TaskContext.setTaskContext(tc)
+    val emitted = try iter.map(_.copy()).toSeq finally TaskContext.unset()
+    tc.markTaskCompleted(None)
+    assert(tmm.cleanUpAllAllocatedMemory() == 0L, "Expected no leaked memory")
+    // Keys may repeat, since what was passed through was not reduced, but the best row of every
+    // key must be among the emitted rows (ts = 20 + k % 7).
+    val best = emitted.groupBy(_.getLong(0)).map {
+      case (k, rows) => k -> rows.map(_.getInt(1)).max
+    }
+    assert(best.size == numKeys)
+    (1 to numKeys).foreach { k => assert(best(k.toLong) == 20 + (k % 7), s"key $k") }
+  }
+
+  test("The consumer of the emitted rows can get a page while the table holds its memory") {
+    val kAttr = AttributeReference("k", LongType)()
+    val tsAttr = AttributeReference("ts", IntegerType)()
+    val pAttr = AttributeReference("p", StringType)()
+    val output = Seq(kAttr, tsAttr, pAttr)
+    val reserveBytes = 5L * 1024L * 1024L
+    // Room for the reserve and a small table only.
+    val memMgr = new TestMemoryManager(new SparkConf().set("spark.buffer.pageSize", "64k"))
+    memMgr.limit(reserveBytes + 256L * 1024L)
+    val tmm = new TaskMemoryManager(memMgr, 0L)
+    val tc = new TaskContextImpl(0, 0, 0, 0L, 0, 0, tmm, new java.util.Properties(), null)
+    val proj = UnsafeProjection.create(Array[DataType](LongType, IntegerType, StringType))
+    val inputRows: Seq[UnsafeRow] = (1 to 50).map { k =>
+      proj(InternalRow(k.toLong, k, UTF8String.fromString("x" * 40))).copy()
+    }
+    val iter = new HashTop1LimitIterator(
+      inputRows.iterator,
+      output,
+      Seq(kAttr),
+      Seq(SortOrder(tsAttr, Descending)),
+      tc,
+      maxBytes = Long.MaxValue,
+      // The 50 keys are all distinct, so hashing is bypassed after two windows of 10 rows and the
+      // table is emitted as it is, holding its memory, while the rest of the input passes through.
+      minRows = 10L,
+      minCompaction = 1.05,
+      numOutputRows = null,
+      numFlushes = null,
+      numPassthroughRows = null,
+      peakMemory = null)
+
+    // Stands for the shuffle writer, which needs a page for the first row it receives.
+    val downstream = new MemoryConsumer(tmm, 64L * 1024L, MemoryMode.ON_HEAP) {
+      override def spill(size: Long, trigger: MemoryConsumer): Long = 0L
+    }
+    val blocker = new MemoryConsumer(tmm, 64L * 1024L, MemoryMode.ON_HEAP) {
+      override def spill(size: Long, trigger: MemoryConsumer): Long = 0L
+    }
+
+    TaskContext.setTaskContext(tc)
+    try {
+      // The table is built and holds its memory once the first row is ready.
+      assert(iter.hasNext)
+      // Everything the table left unused is taken by others, as in a task whose share is used up.
+      var blockerPage = tmm.allocatePage(64L * 1024L, blocker)
+      while (blockerPage != null) {
+        blockerPage = tmm.allocatePage(64L * 1024L, blocker)
+      }
+      iter.next()
+      val page = tmm.allocatePage(64L * 1024L, downstream)
+      assert(page != null && page.size() >= 64L * 1024L)
+      tmm.freePage(page, downstream)
+      while (iter.hasNext) {
+        iter.next()
+      }
+    } finally {
+      TaskContext.unset()
+    }
+    tc.markTaskCompleted(None)
+    tmm.cleanUpAllAllocatedMemory()
+  }
+
   test("Off-heap Tungsten arena execution with zero memory leak and Kryo serialization") {
     // 1. Verify Kryo serialization of HashWindowGroupLimitEvaluatorFactory.
     val kAttr = AttributeReference("k", LongType)()
@@ -655,7 +952,7 @@ abstract class HashWindowGroupLimitSuiteBase
     val output = Seq(kAttr, tsAttr, pAttr)
     val factory = new HashWindowGroupLimitEvaluatorFactory(
       Seq(kAttr), Seq(SortOrder(tsAttr, Descending)), output, 64L * 1024L,
-      10000L, 1.05, 2.0, null, null, null, null)
+      10000L, 1.05, null, null, null, null)
     val kryo = new KryoSerializer(new SparkConf()).newInstance()
     val roundTripped = kryo.deserialize[HashWindowGroupLimitEvaluatorFactory](
       kryo.serialize(factory))
@@ -702,13 +999,14 @@ abstract class HashWindowGroupLimitSuiteBase
         maxBytes = 8L * 1024L,
         minRows = 10000L,
         minCompaction = 1.05,
-        minCompactionToSpill = 2.0,
         numOutputRows = null,
         numFlushes = null,
         numPassthroughRows = null,
         peakMemory = null)
 
-      val emitted = iter.map(_.copy()).toSeq
+      // The sorter that receives the rows of a full table reads the current TaskContext.
+      TaskContext.setTaskContext(tc)
+      val emitted = try iter.map(_.copy()).toSeq finally TaskContext.unset()
       tc.markTaskCompleted(None)
       assert(tmm.cleanUpAllAllocatedMemory() == 0L, "Expected zero leaked off-heap Tungsten memory")
 

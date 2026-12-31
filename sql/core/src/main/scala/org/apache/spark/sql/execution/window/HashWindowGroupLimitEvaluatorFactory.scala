@@ -20,12 +20,14 @@ package org.apache.spark.sql.execution.window
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, TaskContext}
-import org.apache.spark.memory.{MemoryConsumer, TaskMemoryManager}
+import org.apache.spark.memory.{MemoryConsumer, SparkOutOfMemoryError, TaskMemoryManager}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, SortOrder, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, Expression, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateOrdering
 import org.apache.spark.sql.catalyst.util.{UnsafeRowKeyOperations, UnsafeRowUtils}
+import org.apache.spark.sql.execution.{SortExecSorterHolder, UnsafeExternalRowSorter}
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ByteType, DataType, DateType, DayTimeIntervalType, IntegerType, LongType, ShortType, StructField, StructType, TimestampNTZType, TimestampType, YearMonthIntervalType}
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.array.{ByteArrayMethods, LongArray}
@@ -42,7 +44,6 @@ private[window] class HashWindowGroupLimitEvaluatorFactory(
     maxBytes: Long,
     minRows: Long,
     minCompaction: Double,
-    minCompactionToSpill: Double,
     numOutputRows: SQLMetric,
     numFlushes: SQLMetric,
     numPassthroughRows: SQLMetric,
@@ -56,20 +57,15 @@ private[window] class HashWindowGroupLimitEvaluatorFactory(
           inputs: Iterator[InternalRow]*): Iterator[InternalRow] = {
         val tc = TaskContext.get()
         assert(tc != null, "TaskContext must be set when executing HashTop1LimitIterator")
-        // Bound how much memory this non-cooperating consumer (see `TungstenTop1Arena.spill`)
-        // can hold onto: never more than this task's own fair share of a single Tungsten page,
-        // regardless of how high `maxBytes` is configured.
-        val effectiveMaxBytes = math.min(maxBytes, tc.taskMemoryManager().pageSizeBytes())
         new HashTop1LimitIterator(
           inputs.head,
           childOutput,
           partitionSpec,
           orderSpec,
           tc,
-          effectiveMaxBytes,
+          maxBytes,
           minRows,
           minCompaction,
-          minCompactionToSpill,
           numOutputRows,
           numFlushes,
           numPassthroughRows,
@@ -110,29 +106,31 @@ private[window] final class TungstenTop1Arena(
   private var peakBytes: Long = 0L
 
   /**
-   * Always returns `0L`: this arena holds exactly one best-row-per-key candidate for every
-   * partition key seen so far, with no secondary representation to fall back to, so there is no
-   * way to honor a request to release memory without losing data.
-   *
-   * A third-party spill request (`trigger ne this`) would have to flush and free pages
-   * synchronously from inside the caller's own `acquireExecutionMemory` call stack, with no
-   * iterator output channel available there to emit the freed candidate rows first; freeing them
-   * anyway (e.g. via `freeAll()`) would silently drop the only surviving row for some partition
-   * keys. A self-triggered request (`trigger eq this`, the path `TaskMemoryManager
-   * .acquireExecutionMemory` takes when this consumer is itself the one requesting more memory)
-   * would reenter `insertOrUpdate` mid-call while it still holds a reference to the just-freed
-   * `indexArray`/data pages, risking use-after-free. A real implementation of this method would
-   * have to solve both before it can safely free anything, which is exactly the problem this
-   * arena's never-spills-to-disk design (see [[HashTop1LimitIterator]]) avoids by construction.
-   *
-   * As a result this operator never participates in `TaskMemoryManager`'s cross-consumer
-   * memory-pressure protocol the way, e.g., `HashAggregateExec`'s spillable aggregation map does:
-   * under memory pressure it can force sibling consumers in the same task to spill more of their
-   * own data than they otherwise would. `maxBytes` is clamped against the task's own
-   * `pageSizeBytes()` (see `HashWindowGroupLimitEvaluatorFactory.createEvaluator`) to bound how
-   * much memory this non-cooperating consumer can hold onto.
+   * Always returns `0L`: the table holds the only surviving row of every key it has seen, so
+   * freeing it on request would lose data, and the request arrives from inside another
+   * consumer's `acquireExecutionMemory` call, where this iterator cannot emit rows. Like the hash
+   * map of `HashAggregateExec`, the table only gives memory back when it is full (see
+   * [[HashTop1LimitIterator]]), which is why the sorter it hands its rows to needs a reserve.
    */
   override def spill(size: Long, trigger: MemoryConsumer): Long = 0L
+
+  private var reservePage: MemoryBlock = _
+
+  /**
+   * Holds `bytes` of memory until [[releaseReserve]], so that the sorter a full table moves its
+   * rows to can still get its first page when the table has taken everything else this task can
+   * get. Does nothing if that much memory is not available.
+   */
+  def reserve(bytes: Long): Unit = {
+    reservePage = tryAllocatePage(bytes, bytes)
+  }
+
+  def releaseReserve(): Unit = {
+    if (reservePage != null) {
+      freePage(reservePage)
+      reservePage = null
+    }
+  }
 
   def tryAllocateLongArray(numLongs: Int): LongArray = {
     val bytes = numLongs.toLong * 8L
@@ -679,38 +677,22 @@ private[window] final class SemanticGenericTop1Map(
 /**
  * Streaming Tungsten hash-based partial top-1 iterator for `RowNumber` with `limit = 1`.
  *
- * The adaptive bypass decision has its own confs (`minRows`/`minCompaction`/`minCompactionToSpill`
- * under `spark.sql.execution.windowGroupLimitHashPartial.*`), since partition-key cardinality
- * under this operator's flush-based (rather than spill-based) memory budget does not share a
- * natural parameter scale with `HashAggregateExec`'s grouping-key cardinality -- but the decision
- * algorithm itself mirrors `TungstenAggregationIterator.processInputs`'s windowed, per-epoch
- * design, the one backing that operator's own `SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS` /
- * `_MIN_COMPACTION` / `_MIN_COMPACTION_TO_SPILL`: a periodic check every `minRows` rows compares
- * that most recent `minRows`-row window's own compaction against `minCompaction`, giving an
- * ineffective window another chance exactly as long as each successive window's own ratio keeps
- * measurably improving on the one before it (see `lastWindowRatio`) before bypassing -- one lone
- * bad window does not yet distinguish a partition-key space that is merely wider than `minRows`
- * (where every window's ratio reliably improves on the last, for as many windows as it takes to
- * cross `minCompaction`) from a genuinely unbounded one (where it never improves at all). A check
- * whenever the hash map is about to flush (the equivalent of the aggregation map's spill)
- * compares the epoch's recent window -- rows and entries added since the periodic check before
- * last -- against the higher `minCompactionToSpill`. All checks measure "processed rows /
- * distinct partition keys retained", the same ratio the aggregation side measures as "processed
- * rows / distinct grouping keys retained". Unlike `TungstenAggregationIterator`, which keeps a
- * bypassed map frozen in memory (later combined with pass-through rows, since a spilled epoch's
- * output is only ever assembled once at the very end), this iterator has no merge step to defer
- * to: there is no sort-based fallback for top-1 selection, so a full hash map is always flushed
- * downstream and freed here, whether or not this flush is the one that triggers the bypass
- * decision. Flushing (rather than the bounded Tungsten arena filling or an OOM) is also what
- * starts a new epoch, mirroring how a spill starts a new in-memory map epoch for
- * `TungstenAggregationIterator`.
+ * Rows are folded into a bounded hash map that keeps the best row per partition key. When the map
+ * is full, its surviving rows move to an [[UnsafeExternalRowSorter]] (which spills to disk under
+ * memory pressure) and hashing continues in a fresh map. At the end of the input the sorter's
+ * output is reduced to the first row per key, exactly as the sort-based `Partial` mode does, so a
+ * task whose keys do not fit in `maxBytes` still deduplicates across epochs. If the map never
+ * fills, its rows, one per key, are only sorted by key, which is much less work than the sort
+ * of all the input rows the sort-based plan does, and the key order compresses better in the
+ * shuffle and is cheaper for the final stage to sort. If the sorter cannot get memory either,
+ * the rest of the full map is emitted downstream, where the final stage reduces it.
  *
- * Unlike `TungstenAggregationIterator`'s bypass, which is permanent for the rest of the task,
- * this one periodically re-probes: every `reprobeRows` pass-through rows it gives hashing one
- * more full epoch's chance (reusing the same already-freed map and the checks above), since nothing
- * about a partition's key distribution guarantees it stays equally (in)effective to hash for the
- * rest of the partition. A probe that fails costs one more bounded, infrequent flush; one that
- * succeeds resumes real compaction for however much of the partition remains.
+ * Hashing is adaptive in the way `TungstenAggregationIterator` is: every `minRows` rows, the
+ * compaction of the most recent `minRows`-row window (rows per new distinct key) is compared with
+ * `minCompaction`. A window below it is tolerated while its ratio keeps improving on the previous
+ * window's (see `lastWindowRatio`), because a key space wider than `minRows` looks ineffective
+ * at first; otherwise the remaining rows bypass the map and are passed through, and the final
+ * stage reduces them. Every `reprobeRows` pass-through rows hashing gets another chance.
  */
 private[window] final class HashTop1LimitIterator(
     input: Iterator[InternalRow],
@@ -721,7 +703,6 @@ private[window] final class HashTop1LimitIterator(
     maxBytes: Long,
     minRows: Long,
     minCompaction: Double,
-    minCompactionToSpill: Double,
     numOutputRows: SQLMetric,
     numFlushes: SQLMetric,
     numPassthroughRows: SQLMetric,
@@ -734,76 +715,46 @@ private[window] final class HashTop1LimitIterator(
   private val map: Top1HashMap = createMap(arena, partitionSpec, orderSpec, output, maxBytes)
   private val emitRow = new UnsafeRow(output.length)
 
+  // The sorter a full table moves its rows to, and whatever consumes the rows we emit (such as the
+  // shuffle writer), each need a first page, which may be all the memory left once the table has
+  // grown. Hold some back until the first overflow or the first row that leaves the table.
+  arena.reserve(SORTER_RESERVE_BYTES)
+
   taskContext.addTaskCompletionListener[Unit](_ => close())
 
-  // Rows processed in the current epoch (since iterator start, or since the last flush). Reset
-  // to 0 at the start of every epoch, exactly like TungstenAggregationIterator's `processedRows`.
+  // Rows processed in the current epoch (since iterator start, or since the map last filled up).
   private var processedRows: Long = 0L
-  // The processed-row count at which the compaction ratio is evaluated next. Advances by
-  // `minRows` after a periodic check that keeps hashing, and resets to `minRows` on a new epoch.
+  // The processed-row count at which the compaction ratio is evaluated next.
   private var nextCheckRow: Long = minRows
-  // The epoch's entry count at its last periodic check, and at the check before that, where the
-  // window of recent rows the flush check judges starts: `windowRows`/`windowEntries` below.
+  // The epoch's entry count at its last periodic check, to count the keys the next window adds.
   private var checkEntries: Long = 0L
-  private var windowEntries: Long = 0L
-  // The flush check waits for `minRows` rows of the current epoch, and for at least one row when
-  // `minRows = 0`.
+  // The window size `reprobeRows` is derived from; at least one row when `minRows = 0`.
   private val flushCheckMinRows: Long = math.max(minRows, 1L)
-  // The most recent periodic check's own window ratio (see `windowRatio` below), when that
-  // window fell short of `minCompaction`; `Double.NegativeInfinity` otherwise (including at the
-  // start of every epoch), so the very next ineffective window always counts as "improving" on
-  // it and is given a chance rather than bypassing immediately. A single ineffective window is
-  // not enough to bypass on its own: under a partition-key space genuinely larger than `minRows`
-  // but still far smaller than the row count (the scenario this bypass exists for), the very
-  // first window alone looks just as ineffective as truly unbounded keys would -- by the coupon
-  // collector effect, almost every row in that first window is still a brand new key either way.
-  // Comparing each ineffective window's ratio to the previous one is how this tells the two
-  // apart without estimating cardinality: under a bounded key space, the rate of new keys per
-  // window strictly declines as more of the space gets sampled, so every window's ratio measures
-  // strictly better than the last, for as many windows as it takes to cross `minCompaction` --
-  // which, the wider the key space is relative to `minRows`, can take more than just one or two
-  // such windows (see `HashWindowGroupLimitSuite`'s "Adaptive bypass: wide key space needs
-  // patience but unbounded keys still bypass promptly" test for a worked example). Under
-  // genuinely unbounded keys the ratio instead stays exactly flat window over window, so this
-  // never waits more than one extra `minRows`-row window before bypassing that case.
+  // The ratio of the last periodic window when it fell short of `minCompaction`, else negative
+  // infinity. A window below `minCompaction` is only bypassed if it also fails to improve on the
+  // previous one: for a key space wider than `minRows` the first windows look as ineffective as
+  // unbounded keys would, but their ratio keeps rising (the rate of new keys declines as more of
+  // the space is seen), while for unbounded keys it stays flat.
   private var lastWindowRatio: Double = Double.NegativeInfinity
 
-  // Resets the five epoch-scoped counters above to their start-of-epoch values. Called both when
-  // a flush starts a new in-memory epoch (fillBatch) and when a re-probe gives hashing another
-  // epoch's chance (advance) -- deliberately excludes `bypass`/`passthroughRowsSinceProbe`, which
-  // each call site manages itself (fillBatch leaves `bypass` as whatever it just decided, while
-  // advance explicitly clears both when lifting a bypass).
+  // Resets the epoch-scoped counters above, both when the map fills up and a new epoch starts and
+  // when a re-probe gives hashing another chance. `bypass` and `passthroughRowsSinceProbe` are
+  // managed by the call sites.
   private def resetEpochCounters(): Unit = {
     processedRows = 0L
     nextCheckRow = minRows
     checkEntries = 0L
-    windowEntries = 0L
     lastWindowRatio = Double.NegativeInfinity
   }
-
-  private def windowRows: Long = math.max(0L, nextCheckRow - 2 * minRows)
-
-  // Whether `rows` processed rows fail to collapse into `entries` retained partition keys by at
-  // least `threshold`.
-  private def ineffective(rows: Long, entries: Long, threshold: Double): Boolean =
-    rows < entries.toDouble * threshold
 
   // Rows retained per entry over the window being judged; `Double.PositiveInfinity` when the
   // window added no new entries at all (the best possible outcome, never "ineffective").
   private def windowRatio(rows: Long, entries: Long): Double =
     if (entries <= 0L) Double.PositiveInfinity else rows.toDouble / entries.toDouble
 
-  // Once bypassed, re-probe hashing every this many pass-through rows, mirroring Trino's
-  // PartialAggregationController, which periodically re-enables partial aggregation in case the
-  // input's cardinality improves later in the partition -- a case neither this iterator nor
-  // TungstenAggregationIterator's own bypass can otherwise ever recover from once bypass is set.
-  // The multiplier (200) mirrors Trino's own choice of 200x its disable check's own window; not
-  // yet exposed as its own conf. A probe costs one full epoch's worth of hashing (at least
-  // `minRows` rows, more if the trend keeps improving) before confirming or reverting the bypass,
-  // so this trades a bounded, infrequent CPU cost for a chance to recover from a key distribution
-  // that only turns favorable partway through the partition. Saturates to `Long.MaxValue` instead
-  // of overflowing: `minRows` (and so `flushCheckMinRows`) has no configured upper bound, and an
-  // overflowed-negative `reprobeRows` would make every single pass-through row re-probe.
+  // Once bypassed, re-probe hashing every this many pass-through rows (200 windows, as Trino's
+  // PartialAggregationController does), in case the key distribution turns favorable later in
+  // the partition. Saturates instead of overflowing, since `minRows` has no upper bound.
   private val reprobeRows: Long =
     try {
       Math.multiplyExact(flushCheckMinRows, 200L)
@@ -813,10 +764,72 @@ private[window] final class HashTop1LimitIterator(
   private var passthroughRowsSinceProbe: Long = 0L
 
   private var bypass: Boolean = false
+  // Set once a full map turned out to collapse too few rows to pay for hashing them: the rest of
+  // the input goes straight to the sorter, which is what the sort-based plan would do anyway.
+  private var direct: Boolean = false
   private var flushing: Boolean = false
   private var pendingRow: UnsafeRow = _
   private var nextToEmit: UnsafeRow = _
   private var closed: Boolean = false
+
+  // Receives the surviving rows of every full map; created on the first overflow.
+  private var sorterHolder: SortExecSorterHolder = _
+  private var sorter: UnsafeExternalRowSorter = _
+  private var sortedOut: Iterator[InternalRow] = _
+
+  // `keyOnly`: the sorter takes the rows of a single table, one per key, so it only has to group
+  // them by key and not to order the rows of a key.
+  private def drainMapToSorter(keyOnly: Boolean = false): Unit = {
+    map.resetFlush()
+    // Whether `emitRow` holds a row the sorter did not take.
+    var inFlight = false
+    try {
+      if (sorter == null) {
+        arena.releaseReserve()
+        val sortOrder = partitionSpec.map(SortOrder(_, Ascending)) ++
+          (if (keyOnly) Nil else orderSpec)
+        sorterHolder = new SortExecSorterHolder(sortOrder, output, SQLConf.get.enableRadixSort, 0)
+        sorter = sorterHolder.createSorter()
+      }
+      while (map.nextFlushedRow(emitRow)) {
+        inFlight = true
+        sorter.insertRow(emitRow)
+        inFlight = false
+      }
+      map.freeAll()
+    } catch {
+      case _: SparkOutOfMemoryError =>
+        // The table may hold all the memory this task can get, leaving none for the sorter. A
+        // partial result may hold several rows per key, so emit what is left of the table
+        // downstream instead of failing the task; the final stage reduces the duplicates.
+        if (sorter == null && sorterHolder != null) {
+          sorterHolder.cleanupResources()
+          sorterHolder = null
+        }
+        if (inFlight) {
+          nextToEmit = emitRow
+        }
+        flushing = true
+    }
+  }
+
+  // `keyOnly`: the sorter holds the rows of one table only, so there is one row per key already.
+  private def startSortedOutput(keyOnly: Boolean = false): Unit = {
+    if (keyOnly) {
+      sortedOut = sorter.sort()
+    } else {
+      val dummy = new SQLMetric("sum")
+      sortedOut = new GroupedLimitIterator(
+        sorter.sort(), output, partitionSpec, SimpleLimitIterator(_, 1, dummy))
+    }
+  }
+
+  // True while rows are passed straight through from the input, so `hasNext` and `next` can skip
+  // the state machine in `advance`: nothing else is waiting to be emitted.
+  private def passingThrough: Boolean = {
+    bypass && sortedOut == null && !flushing && pendingRow == null && !closed &&
+      passthroughRowsSinceProbe < reprobeRows
+  }
 
   override def hasNext: Boolean = {
     if (nextToEmit != null) {
@@ -825,14 +838,32 @@ private[window] final class HashTop1LimitIterator(
     if (closed) {
       return false
     }
+    if (passingThrough && input.hasNext) {
+      return true
+    }
     advance()
     nextToEmit != null
   }
 
   override def next(): InternalRow = {
+    if (nextToEmit == null && passingThrough) {
+      arena.releaseReserve()
+      val row = input.next()
+      passthroughRowsSinceProbe += 1
+      if (numPassthroughRows != null) {
+        numPassthroughRows += 1
+      }
+      if (numOutputRows != null) {
+        numOutputRows += 1
+      }
+      return row
+    }
     if (!hasNext) {
       throw new NoSuchElementException
     }
+    // A row is about to leave while the table may still hold all its memory, so whatever consumes
+    // it (such as the shuffle writer) needs the reserve to get its first page.
+    arena.releaseReserve()
     val res = nextToEmit
     nextToEmit = null
     if (numOutputRows != null) {
@@ -843,7 +874,19 @@ private[window] final class HashTop1LimitIterator(
 
   private def advance(): Unit = {
     while (nextToEmit == null && !closed) {
-      if (flushing) {
+      if (sortedOut != null) {
+        if (sortedOut.hasNext) {
+          nextToEmit = sortedOut.next().asInstanceOf[UnsafeRow]
+        } else {
+          sortedOut = null
+          sorterHolder.cleanupResources()
+          sorter = null
+          sorterHolder = null
+          if (!bypass && !flushing) {
+            close()
+          }
+        }
+      } else if (flushing) {
         if (map.nextFlushedRow(emitRow)) {
           nextToEmit = emitRow
         } else {
@@ -889,6 +932,29 @@ private[window] final class HashTop1LimitIterator(
   }
 
   private def fillBatch(): Unit = {
+    if (direct) {
+      var row: UnsafeRow = null
+      try {
+        while (pendingRow != null || input.hasNext) {
+          row = if (pendingRow != null) pendingRow else input.next().asInstanceOf[UnsafeRow]
+          sorter.insertRow(row)
+          pendingRow = null
+          row = null
+        }
+      } catch {
+        case _: SparkOutOfMemoryError =>
+          // The sorter cannot grow and cannot spill enough: reduce and emit what it holds, then
+          // pass the remaining rows through, as for a bypass that starts with a sorter in use.
+          if (row != null && pendingRow == null) {
+            pendingRow = row.copy()
+          }
+          direct = false
+          bypass = true
+          passthroughRowsSinceProbe = 0L
+      }
+      startSortedOutput()
+      return
+    }
     while (pendingRow != null || input.hasNext) {
       val row = if (pendingRow != null) {
         val r = pendingRow
@@ -908,22 +974,20 @@ private[window] final class HashTop1LimitIterator(
           }
           return
         }
-        // The map is full and would normally flush. Adaptive bypass may instead keep hashing
-        // rows pointless: bypass this and all remaining rows through unfiltered, skipping the
-        // (pointless, since there is no merge step to recover it later) cost of flushing again.
-        if (processedRows >= flushCheckMinRows &&
-            ineffective(processedRows - windowRows, entries - windowEntries,
-              minCompactionToSpill)) {
-          bypass = true
-        }
+        // The map is full: move its rows to the sorter and keep hashing in a fresh map. The
+        // sorter keeps deduplicating across epochs, so a low ratio in one epoch is not a reason
+        // to stop; the periodic check below is what detects keys that never repeat.
         pendingRow = row.copy()
         if (numFlushes != null) {
           numFlushes += 1
         }
-        flushing = true
-        map.resetFlush()
-        // The map starts a new in-memory epoch after this flush, so the counters restart and the
-        // ratio of that epoch alone decides whether the remaining rows are bypassed.
+        val epochRatio = windowRatio(processedRows, entries)
+        drainMapToSorter()
+        // Hashing only pays if it keeps well under half of the rows from reaching the sorter;
+        // a table that is too small for the key space does not, however many times it is refilled.
+        if (!flushing && sorter != null && epochRatio < OVERFLOW_MIN_RATIO) {
+          direct = true
+        }
         resetEpochCounters()
         return
       }
@@ -936,11 +1000,14 @@ private[window] final class HashTop1LimitIterator(
         if (ratio >= minCompaction || ratio > lastWindowRatio) {
           lastWindowRatio = if (ratio >= minCompaction) Double.NegativeInfinity else ratio
           nextCheckRow += minRows
-          windowEntries = checkEntries
           checkEntries = map.numEntries
         } else {
           bypass = true
-          if (map.numEntries > 0) {
+          if (sorter != null) {
+            // Rows already moved to the sorter must still be reduced and emitted first.
+            drainMapToSorter()
+            startSortedOutput()
+          } else if (map.numEntries > 0) {
             if (numFlushes != null) {
               numFlushes += 1
             }
@@ -951,9 +1018,17 @@ private[window] final class HashTop1LimitIterator(
         }
       }
     }
-    if (map.numEntries > 0) {
-      flushing = true
-      map.resetFlush()
+    if (sorter != null) {
+      drainMapToSorter()
+      startSortedOutput()
+    } else if (map.numEntries > 0) {
+      // Emitted in key order, which compresses better in the shuffle and is cheaper for the final
+      // stage to sort than the table's hash order: on a 1B-row string-key table the unsorted
+      // output wrote twice the shuffle bytes and used more CPU than the sort-based plan.
+      drainMapToSorter(keyOnly = true)
+      if (sorter != null) {
+        startSortedOutput(keyOnly = true)
+      }
     } else {
       close()
     }
@@ -964,13 +1039,25 @@ private[window] final class HashTop1LimitIterator(
       closed = true
       pendingRow = null
       nextToEmit = null
+      sortedOut = null
+      if (sorterHolder != null) {
+        sorterHolder.cleanupResources()
+        sorterHolder = null
+        sorter = null
+      }
       map.freeAll()
+      arena.releaseReserve()
     }
   }
 }
 
 private[window] object HashTop1LimitIterator {
   private val INITIAL_CAPACITY: Int = 1024
+  // Enough for the sorter's pointer array and a first page of a few MB; it makes do with a
+  // partial page, and spills itself when it later needs more than the table leaves it.
+  private val SORTER_RESERVE_BYTES: Long = 5L << 20
+  // Rows per entry a full map must have collapsed for the next epoch to keep hashing.
+  private val OVERFLOW_MIN_RATIO: Double = 2.0
   // Bounded so `newCap * longsPerSlot` stays within Int.MaxValue / 8 bytes.
   private[window] val MAX_SINGLE_LONG_CAPACITY: Int = 1 << 26
   private[window] val MAX_GENERIC_CAPACITY: Int = 1 << 25

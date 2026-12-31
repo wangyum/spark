@@ -6431,14 +6431,16 @@ object SQLConf {
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("Maximum memory in bytes per task for the hash table used by hash-based partial " +
-        "WindowGroupLimitExec before flushing current top-1 rows downstream. The effective " +
-        "per-task ceiling is also bounded by the task's buffer page size " +
-        s"('${BUFFER_PAGESIZE.key}'), whichever is smaller, and, regardless of this value, by " +
-        "a structural limit of at most 1024 data pages of at most 4MB each (4GB total).")
+        "WindowGroupLimitExec. By default there is no limit beyond what the task's memory " +
+        "manager grants and a structural limit of at most 1024 data pages of at most 4MB " +
+        "each (4GB total), as for the hash map of HashAggregateExec. When the table is full " +
+        "its rows are moved to a sorter that can spill to disk and hashing continues in a " +
+        "fresh table, so a smaller value trades memory for more sorting rather than for " +
+        "less deduplication.")
       .version("4.5.0")
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ > 0, "The max bytes for hash partial window group limit must be positive.")
-      .createWithDefaultString("64m")
+      .createWithDefault(Long.MaxValue)
 
   val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS =
     buildConf("spark.sql.execution.windowGroupLimitHashPartial.minRows")
@@ -6446,12 +6448,8 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("The number of rows between periodic compaction-ratio evaluations by hash-based " +
         s"partial WindowGroupLimitExec (see '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key}'). " +
-        "The ratio is also evaluated when the hash map is about to flush, but only once the " +
-        "current map epoch has processed at least this many rows, and over the rows since the " +
-        "periodic evaluation before last, so this also sets how many recent rows that " +
-        "evaluation measures: at least this many and fewer than twice that, or the whole map " +
-        "epoch when it fills before its second periodic evaluation. The epoch (and these " +
-        "counters) restarts on every flush, mirroring " +
+        "Each evaluation covers the most recent window of this many rows. The count restarts " +
+        "whenever the hash table fills up and a new table starts, mirroring " +
         "'spark.sql.execution.aggregate.adaptivePartialAggregation.minRows'.")
       .version("4.5.0")
       .longConf
@@ -6464,45 +6462,18 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("The minimum compaction ratio required to keep hashing in hash-based partial " +
         s"WindowGroupLimitExec (see '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key}') at its " +
-        "periodic evaluation. The compaction ratio is the rows processed since the last " +
-        "periodic evaluation (or epoch start) divided by the new distinct partition keys added " +
-        "over that same window, so a ratio of 10 means that window collapsed ten rows into one " +
-        "-- not a ratio over the whole epoch. A window below this value does not by itself " +
-        "bypass hashing: it is tolerated as long as it is at least an improvement on the " +
-        "previous such window, and only bypasses once a window neither clears this value nor " +
-        "improves on the last one that didn't (see HashTop1LimitIterator's class doc for the " +
-        "full algorithm, including why this needs more than a single bad window to decide). " +
-        "The resulting bypass is also not permanent: HashTop1LimitIterator periodically " +
-        "re-probes hashing for the rest of the partition. A larger value bypasses more " +
-        "aggressively. The evaluation when the map is about to flush demands at least this " +
-        "value too, see 'spark.sql.execution.windowGroupLimitHashPartial.minCompactionToSpill'.")
+        "periodic evaluation. The compaction ratio is the rows processed over the evaluated " +
+        "window divided by the new distinct partition keys added over that same window. A " +
+        "window below this value does not by itself bypass hashing: it is tolerated as long " +
+        "as it improves on the previous such window, and only bypasses once a window neither " +
+        "clears this value nor improves on the last one that didn't. Bypassed rows are passed " +
+        "through and hashing is periodically re-probed. A larger value bypasses more " +
+        "aggressively.")
       .version("4.5.0")
       .doubleConf
       .checkValue(v => v >= 1.0 && v.isFinite,
         "The minimum compaction ratio must be a finite value of at least 1.0.")
       .createWithDefault(1.05)
-
-  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL =
-    buildConf("spark.sql.execution.windowGroupLimitHashPartial.minCompactionToSpill")
-      .internal()
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("The minimum compaction ratio required to keep hashing in hash-based partial " +
-        s"WindowGroupLimitExec (see '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key}') when its " +
-        "hash map is about to flush because it is full. Below this ratio, the current hash map " +
-        "is flushed and hashing is bypassed instead of refilling a new hash map -- though, like " +
-        "the periodic evaluation's own bypass, not permanently: HashTop1LimitIterator " +
-        "periodically re-probes hashing for the rest of the partition. This evaluation measures " +
-        "the recent rows -- those processed since the periodic evaluation before last -- " +
-        "against the keys they added, or the whole map epoch before its second periodic " +
-        "evaluation. When the ratio is below the larger of this value and " +
-        "'spark.sql.execution.windowGroupLimitHashPartial.minCompaction', the map is flushed " +
-        "and hashing is bypassed. Like the periodic evaluation, it only runs once the current " +
-        s"map epoch has processed '${WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_ROWS.key}' rows.")
-      .version("4.5.0")
-      .doubleConf
-      .checkValue(v => v >= 1.0 && v.isFinite,
-        "The minimum compaction ratio must be a finite value of at least 1.0.")
-      .createWithDefault(2.0)
 
   val COLLAPSE_WINDOW_WITH_EMPTY_ORDER_SPEC_IN_CHILD =
     buildConf("spark.sql.optimizer.collapseWindowWithEmptyOrderSpecInChild")
@@ -12370,9 +12341,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def windowGroupLimitHashPartialMinCompaction: Double =
     getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION)
-
-  def windowGroupLimitHashPartialMinCompactionToSpill: Double =
-    getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_MIN_COMPACTION_TO_SPILL)
 
   def windowMonotonicDequeEnabled: Boolean = getConf(WINDOW_MONOTONIC_DEQUE_ENABLED)
 

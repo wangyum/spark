@@ -105,9 +105,6 @@ case class WindowGroupLimitExec(
           conf.windowGroupLimitHashPartialMaxBytes,
           conf.windowGroupLimitHashPartialMinRows,
           conf.windowGroupLimitHashPartialMinCompaction,
-          math.max(
-            conf.windowGroupLimitHashPartialMinCompaction,
-            conf.windowGroupLimitHashPartialMinCompactionToSpill),
           longMetric("numOutputRows"),
           longMetric("numFlushes"),
           longMetric("numPassthroughRows"),
