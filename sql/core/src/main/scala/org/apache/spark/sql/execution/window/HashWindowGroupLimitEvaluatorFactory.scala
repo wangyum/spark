@@ -114,21 +114,47 @@ private[window] final class TungstenTop1Arena(
    */
   override def spill(size: Long, trigger: MemoryConsumer): Long = 0L
 
-  private var reservePage: MemoryBlock = _
+  private val reservePages = new ArrayBuffer[MemoryBlock]()
+  private var reservedBytes: Long = 0L
+  // The smallest reserve to hold, and zero once it is released.
+  private var minReserveBytes: Long = 0L
 
   /**
-   * Holds `bytes` of memory until [[releaseReserve]], so that the sorter a full table moves its
-   * rows to can still get its first page when the table has taken everything else this task can
-   * get. Does nothing if that much memory is not available.
+   * Holds back memory until [[releaseReserve]], so that the sorter a full table moves its rows to
+   * can still get memory when the table has taken everything else this task can get: at least
+   * `bytes`, and an eighth of what the table holds as it grows, so that the sorter spills about
+   * eight times at most to take the table in, instead of once per few MB of a table that has
+   * grown to many GB, which would leave as many files to open together when merging them. Does
+   * nothing for the part of it that is not available.
    */
   def reserve(bytes: Long): Unit = {
-    reservePage = tryAllocatePage(bytes, bytes)
+    minReserveBytes = bytes
+    addReserve(bytes)
+  }
+
+  private def addReserve(bytes: Long): Unit = {
+    val page = tryAllocatePage(bytes, bytes, growReserve = false)
+    if (page != null) {
+      reservePages += page
+      reservedBytes += page.size()
+    }
+  }
+
+  private def growReserve(): Unit = {
+    if (minReserveBytes > 0L) {
+      val target = math.max(minReserveBytes, (getUsed - reservedBytes) / RESERVE_FRACTION)
+      if (target - reservedBytes >= RESERVE_STEP_BYTES) {
+        addReserve(target - reservedBytes)
+      }
+    }
   }
 
   def releaseReserve(): Unit = {
-    if (reservePage != null) {
-      freePage(reservePage)
-      reservePage = null
+    if (reservedBytes > 0L || minReserveBytes > 0L) {
+      reservePages.foreach(freePage)
+      reservePages.clear()
+      reservedBytes = 0L
+      minReserveBytes = 0L
     }
   }
 
@@ -241,7 +267,10 @@ private[window] final class TungstenTop1Arena(
     offset
   }
 
-  private def tryAllocatePage(desiredSize: Long, minRequired: Long): MemoryBlock = {
+  private def tryAllocatePage(
+      desiredSize: Long,
+      minRequired: Long,
+      growReserve: Boolean = true): MemoryBlock = {
     if (dataPages.length >= MAX_DATA_PAGES) {
       return null
     }
@@ -267,6 +296,9 @@ private[window] final class TungstenTop1Arena(
         peakMemory.set(peakBytes)
       }
     }
+    if (growReserve) {
+      this.growReserve()
+    }
     page
   }
 }
@@ -275,6 +307,9 @@ private[window] object TungstenTop1Arena {
   private val INITIAL_DATA_PAGE_SIZE: Long = 64L * 1024L
   private val MAX_DATA_PAGE_SIZE: Long = 4L * 1024L * 1024L
   private val MAX_DATA_PAGES: Int = 1024
+  // The reserve is this fraction of the table, and grows by at least this much at a time.
+  private val RESERVE_FRACTION: Long = 8L
+  private val RESERVE_STEP_BYTES: Long = 4L * 1024L * 1024L
 }
 
 /**
