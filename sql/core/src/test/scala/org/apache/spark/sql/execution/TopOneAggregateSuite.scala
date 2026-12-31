@@ -1,0 +1,150 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.spark.sql.execution
+
+import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.expressions.aggregate.TopOne
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Window => LogicalWindow}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
+
+class TopOneAggregateSuite extends QueryTest with SharedSparkSession {
+  import testImplicits._
+
+  private val topOneConf = SQLConf.WINDOW_TOP_ONE_TO_AGGREGATE_ENABLED.key
+
+  private def hasTopOne(df: DataFrame): Boolean = {
+    df.queryExecution.optimizedPlan.exists {
+      case a: Aggregate => a.aggregateExpressions.exists(_.exists(_.isInstanceOf[TopOne]))
+      case _ => false
+    }
+  }
+
+  /** Runs the query with and without the rewrite; the ties are avoided by the caller. */
+  private def checkRewrite(query: String): Unit = {
+    val expected = withSQLConf(topOneConf -> "false") {
+      val df = sql(query)
+      assert(df.queryExecution.optimizedPlan.exists(_.isInstanceOf[LogicalWindow]) ||
+        df.queryExecution.optimizedPlan.exists(_.getClass.getSimpleName == "WindowGroupLimit"))
+      df.collect().toSeq
+    }
+    withSQLConf(topOneConf -> "true") {
+      val df = sql(query)
+      assert(hasTopOne(df), df.queryExecution.optimizedPlan.toString)
+      assert(!df.queryExecution.optimizedPlan.exists(_.isInstanceOf[LogicalWindow]))
+      checkAnswer(df, expected)
+    }
+  }
+
+  private def data(): Unit = {
+    val rows = (0 until 2000).map { i =>
+      val k = if (i % 17 == 0) null else (i % 23).toString
+      val k2 = i % 3
+      // unique (k, k2, ts) so no ties
+      val ts = if (i % 11 == 0) null else Integer.valueOf((i * 7919) % 10007)
+      val d = if (i % 13 == 0) Double.NaN else if (i % 29 == 0) -0.0 else i.toDouble / 3
+      (k, k2, ts, d, s"payload-$i" * (1 + i % 5), BigDecimal(i) / 7, (i, s"s$i"), i)
+    }
+    rows.toDF("k", "k2", "ts", "d", "s", "dec", "st", "id").createOrReplaceTempView("t")
+  }
+
+  test("top one matches row_number() = 1") {
+    data()
+    Seq("ts DESC", "ts ASC", "ts DESC NULLS LAST", "ts ASC NULLS FIRST").foreach { o =>
+      checkRewrite(
+        s"""SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY $o, id) rn
+           |FROM t) WHERE rn = 1""".stripMargin)
+    }
+  }
+
+  test("mixed directions, several keys, several partition keys") {
+    data()
+    checkRewrite(
+      """SELECT k, k2, s, dec, st FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k, k2 ORDER BY ts DESC NULLS LAST, id ASC) rn FROM t) WHERE rn <= 1""".stripMargin)
+    checkRewrite(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k2 ORDER BY ts ASC NULLS LAST, id DESC) rn FROM t) WHERE 2 > rn""".stripMargin)
+  }
+
+  test("floating point order and partition keys") {
+    data()
+    checkRewrite(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY d ORDER BY id DESC) rn FROM t) WHERE rn = 1""".stripMargin)
+    checkRewrite(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k2 ORDER BY d DESC, id) rn FROM t) WHERE rn < 2""".stripMargin)
+  }
+
+  test("remaining predicates are kept, other shapes are not rewritten") {
+    data()
+    checkRewrite(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k ORDER BY id) rn FROM t) WHERE rn = 1 AND k2 > 0""".stripMargin)
+    withSQLConf(topOneConf -> "true") {
+      Seq(
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
+          "WHERE rn = 2",
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
+          "WHERE rn <= 2",
+        "SELECT * FROM (SELECT *, rank() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
+          "WHERE rn = 1",
+        "SELECT * FROM (SELECT *, row_number() OVER (ORDER BY id) rn FROM t) WHERE rn = 1",
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) rn, " +
+          "sum(id) OVER (PARTITION BY k ORDER BY id) sm FROM t) WHERE rn = 1",
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
+          "WHERE rn = 1 OR k2 = 1"
+      ).foreach { q =>
+        assert(!hasTopOne(sql(q)), q)
+      }
+    }
+    withSQLConf(topOneConf -> "false") {
+      assert(!hasTopOne(sql("SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k " +
+        "ORDER BY id) rn FROM t) WHERE rn = 1")))
+    }
+  }
+
+  test("DataFrame API form and projection above the filter") {
+    data()
+    import org.apache.spark.sql.expressions.Window
+    import org.apache.spark.sql.functions._
+    val w = Window.partitionBy($"k2").orderBy($"ts".desc_nulls_last, $"id")
+    val df = spark.table("t").withColumn("rn", row_number().over(w)).where($"rn" === 1)
+      .select($"k2", $"s", $"id")
+    val expected = withSQLConf(topOneConf -> "false") { df.collect().toSeq }
+    withSQLConf(topOneConf -> "true") {
+      val again = spark.table("t").withColumn("rn", row_number().over(w)).where($"rn" === 1)
+        .select($"k2", $"s", $"id")
+      assert(hasTopOne(again))
+      checkAnswer(again, expected)
+    }
+  }
+
+  test("collated partition keys") {
+    val rows = Seq("a", "A", "b", "B", "a", "c").zipWithIndex.map { case (s, i) => (s, i) }
+    rows.toDF("c", "id").createOrReplaceTempView("coll")
+    val q = """SELECT c, id FROM (SELECT c COLLATE UTF8_LCASE c, id, row_number() OVER (
+        |PARTITION BY c COLLATE UTF8_LCASE ORDER BY id DESC) rn FROM coll) WHERE rn = 1"""
+      .stripMargin
+    withSQLConf(topOneConf -> "true") {
+      val df = sql(q)
+      assert(hasTopOne(df))
+      checkAnswer(df.selectExpr("id"), Seq(Row(3), Row(4), Row(5)))
+    }
+  }
+}

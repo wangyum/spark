@@ -6414,6 +6414,17 @@ object SQLConf {
         "The threshold of window group limit must be -1, 0 or positive integer.")
       .createWithDefault(1000)
 
+  val WINDOW_TOP_ONE_TO_AGGREGATE_ENABLED =
+    buildConf("spark.sql.optimizer.windowTopOneToAggregate.enabled")
+      .internal()
+      .doc("When true, a `row_number() = 1` filter over a single `row_number()` window with " +
+        "non-empty partition keys and an order spec is rewritten into an `Aggregate` of the " +
+        "internal `TopOne` function, which keeps the first row of every group in the sort " +
+        "order of the window.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED =
     buildConf("spark.sql.execution.windowGroupLimitHashPartial.enabled")
       .internal()
@@ -12314,6 +12325,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def windowExecBufferSpillSizeThreshold: Long = getConf(WINDOW_EXEC_BUFFER_SIZE_SPILL_THRESHOLD)
 
   def windowGroupLimitThreshold: Int = getConf(WINDOW_GROUP_LIMIT_THRESHOLD)
+
+  def windowTopOneToAggregateEnabled: Boolean = getConf(WINDOW_TOP_ONE_TO_AGGREGATE_ENABLED)
 
   def windowGroupLimitHashPartialEnabled: Boolean =
     getConf(WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED)
