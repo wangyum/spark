@@ -83,8 +83,8 @@ object AggUtils {
       (Aggregate.supportsHashAggregate(
         aggregateExpressions.flatMap(_.aggregateFunction.aggBufferAttributes),
         groupingExpressions) ||
-        (!isStreaming &&
-          Aggregate.supportsReplacingBufferHashAggregate(aggregateExpressions, groupingExpressions)))
+        (!isStreaming && Aggregate.supportsReplacingBufferHashAggregate(
+          aggregateExpressions, groupingExpressions)))
 
     val forceObjHashAggregate = forceApplyObjectHashAggregate(child.conf)
 

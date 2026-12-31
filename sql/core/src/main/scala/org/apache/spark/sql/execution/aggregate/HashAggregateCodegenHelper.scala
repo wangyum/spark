@@ -49,8 +49,8 @@ import org.apache.spark.unsafe.KVIterator
  *                              merged.
  * @param sortedOutput whether the output is sorted by grouping key even if the map did not spill,
  *                     which compresses better in the shuffle that follows.
- * @param boundMergeReplace for a aggregate with a variable-length buffer, see
- *                          [[org.apache.spark.sql.catalyst.expressions.aggregate.ReplacingBufferAggregate]]:
+ * @param boundMergeReplace for an aggregate with a variable-length buffer, see
+ *                          `ReplacingBufferAggregate`:
  *                          the condition for the input buffer to replace the buffer when merging
  *                          two of them, and the new buffer then, bound like the merge expressions.
  *                          The merge expressions are not used in that case.

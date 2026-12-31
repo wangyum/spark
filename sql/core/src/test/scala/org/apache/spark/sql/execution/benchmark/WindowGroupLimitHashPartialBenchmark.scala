@@ -93,6 +93,15 @@ object WindowGroupLimitHashPartialBenchmark extends SqlBasedBenchmark {
         }
       }
     }
+    // The window is rewritten into a hash aggregation of the TopOne function, with adaptive
+    // partial aggregation, which reduces the final stage as well.
+    benchmark.addCase("fix (TopOne aggregate)") { _ =>
+      withSQLConf(
+        SQLConf.WINDOW_TOP_ONE_TO_AGGREGATE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true") {
+        query().noop()
+      }
+    }
   }
 
   private def top1Query(keyExpr: String, n: Long, numPartitions: Int): DataFrame = {
