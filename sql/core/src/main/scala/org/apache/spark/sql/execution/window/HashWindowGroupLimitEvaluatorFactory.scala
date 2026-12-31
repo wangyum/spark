@@ -768,6 +768,9 @@ private[window] final class HashTop1LimitIterator(
   // the input goes straight to the sorter, which is what the sort-based plan would do anyway.
   private var direct: Boolean = false
   private var flushing: Boolean = false
+  // Whether the rows of the table being flushed were not reduced by a sorter, because it could not
+  // get memory: they count as pass-through rows.
+  private var unreducedFlush: Boolean = false
   private var pendingRow: UnsafeRow = _
   private var nextToEmit: UnsafeRow = _
   private var closed: Boolean = false
@@ -810,6 +813,7 @@ private[window] final class HashTop1LimitIterator(
           nextToEmit = emitRow
         }
         flushing = true
+        unreducedFlush = true
     }
   }
 
@@ -889,6 +893,9 @@ private[window] final class HashTop1LimitIterator(
       } else if (flushing) {
         if (map.nextFlushedRow(emitRow)) {
           nextToEmit = emitRow
+          if (unreducedFlush && numPassthroughRows != null) {
+            numPassthroughRows += 1
+          }
         } else {
           finishFlush()
         }
@@ -925,6 +932,7 @@ private[window] final class HashTop1LimitIterator(
 
   private def finishFlush(): Unit = {
     flushing = false
+    unreducedFlush = false
     map.freeAll()
     if (pendingRow == null && !input.hasNext) {
       close()
