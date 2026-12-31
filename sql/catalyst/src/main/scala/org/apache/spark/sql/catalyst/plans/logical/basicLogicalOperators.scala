@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.{Analyzer, AnsiStringPromotionType
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_PLAN
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, TypedImperativeAggregate}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, ReplacingBufferAggregate, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, ShufflePartitionIdPassThrough, SinglePartition}
@@ -1546,6 +1546,21 @@ object Aggregate {
     val aggregationBufferSchema = DataTypeUtils.fromAttributes(aggregateBufferAttributes)
     isAggregateBufferMutable(aggregationBufferSchema) &&
       groupingExpression.forall(e => supportsHashAggregateGroupingKey(e.dataType))
+  }
+
+  /**
+   * Returns whether a hash aggregation can keep the variable-length buffer of the only aggregate
+   * function, a [[ReplacingBufferAggregate]], in its hash map by replacing it as a whole.
+   */
+  def supportsReplacingBufferHashAggregate(
+      aggregateExpressions: Seq[AggregateExpression],
+      groupingExpressions: Seq[Expression]): Boolean = {
+    aggregateExpressions match {
+      case Seq(AggregateExpression(_: ReplacingBufferAggregate, _, false, None, _)) =>
+        groupingExpressions.nonEmpty &&
+          groupingExpressions.forall(e => supportsHashAggregateGroupingKey(e.dataType))
+      case _ => false
+    }
   }
 
   def supportsObjectHashAggregate(

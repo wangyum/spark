@@ -128,6 +128,14 @@ class TungstenAggregationIterator(
   // pass-through rows.
   private def createNewAggregationBuffer(): UnsafeRow = {
     val bufferSchema = aggregateFunctions.flatMap(_.aggBufferAttributes)
+    if (!bufferSchema.forall(a => UnsafeRow.isMutable(a.dataType))) {
+      // A buffer with variable-length fields (see ReplacingBufferAggregate) cannot be initialized
+      // by a mutable projection, it is the projection of the initial values.
+      return UnsafeProjection.create(aggregateFunctions.toSeq.flatMap {
+        case f: DeclarativeAggregate => f.initialValues
+        case other => Seq.fill(other.aggBufferAttributes.length)(Literal(null))
+      })(EmptyRow).copy()
+    }
     val buffer: UnsafeRow = UnsafeProjection.create(bufferSchema.map(_.dataType))
       .apply(new GenericInternalRow(bufferSchema.length))
     // Initialize declarative aggregates' buffer values
@@ -159,6 +167,66 @@ class TungstenAggregationIterator(
   // An aggregation buffer containing initial buffer values. It is used to
   // initialize other aggregation buffers.
   private[this] val initialAggregationBuffer: UnsafeRow = createNewAggregationBuffer()
+
+  ///////////////////////////////////////////////////////////////////////////
+  // Part 2b: Aggregate functions with a variable-length buffer, see ReplacingBufferAggregate.
+  ///////////////////////////////////////////////////////////////////////////
+
+  // The buffer of such a function cannot be updated in place: when an input row replaces it, the
+  // new buffer is computed into a new row, which is then stored in place of the buffer.
+  private[this] val replacingFunction: Option[ReplacingBufferAggregate] =
+    HashAggregateExec.replacingBufferFunction(
+      aggregateExpressions,
+      DataTypeUtils.fromAttributes(
+        aggregateFunctions.flatMap(_.aggBufferAttributes).toImmutableArraySeq))
+
+  // The condition for an input row to replace the buffer, and the new buffer, as functions of the
+  // buffer joined with the input row.
+  private[this] val inputReplace: Option[(BasePredicate, UnsafeProjection)] =
+    replacingFunction.map { f =>
+      val attributes = f.aggBufferAttributes ++ originalInputAttributes
+      val (condition, newBuffer) = aggregateExpressions.head.mode match {
+        case Partial | Complete => (f.updateReplaceCondition, f.updateReplaceExpressions)
+        case PartialMerge | Final => (f.mergeReplaceCondition, f.mergeReplaceExpressions)
+      }
+      (Predicate.create(condition, attributes), UnsafeProjection.create(newBuffer, attributes))
+    }
+
+  // The same for an input row that is an aggregation buffer, merged by the sort-based fallback.
+  private[this] val mergeReplace: Option[(BasePredicate, UnsafeProjection)] =
+    replacingFunction.map { f =>
+      val attributes = f.aggBufferAttributes ++ f.inputAggBufferAttributes
+      (Predicate.create(f.mergeReplaceCondition, attributes),
+        UnsafeProjection.create(f.mergeReplaceExpressions, attributes))
+    }
+
+  private[this] val replaceJoinedRow = new JoinedRow
+
+  // Applies an input row to a buffer that is not in the hash map: the new buffer overwrites it.
+  private def replaceBufferInPlace(
+      replace: (BasePredicate, UnsafeProjection),
+      buffer: UnsafeRow,
+      row: InternalRow): Unit = {
+    val joined = replaceJoinedRow(buffer, row)
+    if (replace._1.eval(joined)) {
+      buffer.copyFrom(replace._2(joined))
+    }
+  }
+
+  // Applies an input row to a buffer, `buffer` being the one in the hash map if `inMap`.
+  // Returns the buffer, which changes in the map when a larger one replaces it, or null if the
+  // map has no memory for that.
+  private def processReplacingRow(
+      buffer: UnsafeRow, row: InternalRow, inMap: Boolean): UnsafeRow = {
+    val replace = inputReplace.get
+    if (!inMap) {
+      replaceBufferInPlace(replace, buffer, row)
+      buffer
+    } else {
+      val joined = replaceJoinedRow(buffer, row)
+      if (replace._1.eval(joined)) hashMap.replaceAggregationBuffer(replace._2(joined)) else buffer
+    }
+  }
 
   ///////////////////////////////////////////////////////////////////////////
   // Part 3: Methods and fields used by hash-based aggregation.
@@ -257,12 +325,7 @@ class TungstenAggregationIterator(
             // is not lost when we drain the rest of `inputIter`.
             pendingPassThroughRow = newInput.copy()
           } else {
-            val sorter = hashMap.destructAndCreateExternalSorter()
-            if (externalSorter == null) {
-              externalSorter = sorter
-            } else {
-              externalSorter.merge(sorter)
-            }
+            spillToSorter()
             i = 0
             // The map starts a new in-memory epoch, so the counters restart and the ratio of that
             // epoch alone decides whether the remaining rows are passed through.
@@ -278,7 +341,21 @@ class TungstenAggregationIterator(
           }
         }
         if (!passThrough) {
-          processRow(buffer, newInput)
+          if (replacingFunction.isEmpty) {
+            processRow(buffer, newInput)
+          } else if (processReplacingRow(buffer, newInput, inMap = true) == null) {
+            // No memory for the new buffer: spill the map, the row starts over in an empty map.
+            spillToSorter()
+            i = 0
+            processedRows = 0L
+            nextCheckRow = minRows
+            checkKeys = 0L
+            windowKeys = 0L
+            buffer = hashMap.getAggregationBufferFromUnsafeRow(groupingKey)
+            if (buffer == null || processReplacingRow(buffer, newInput, inMap = true) == null) {
+              throw QueryExecutionErrors.aggregateOutOfMemoryError()
+            }
+          }
           i += 1
           processedRows += 1
           // Periodic check: if the aggregation is not collapsing enough rows, bypass it for the
@@ -302,6 +379,16 @@ class TungstenAggregationIterator(
 
         switchToSortBasedAggregation()
       }
+    }
+  }
+
+  // Spills the hash map into the external sorter, which merges the spills.
+  private def spillToSorter(): Unit = {
+    val sorter = hashMap.destructAndCreateExternalSorter()
+    if (externalSorter == null) {
+      externalSorter = sorter
+    } else {
+      externalSorter.merge(sorter)
     }
   }
 
@@ -337,8 +424,13 @@ class TungstenAggregationIterator(
     }
     val newFunctions = initializeAggregateFunctions(newExpressions, 0)
     val newInputAttributes = newFunctions.flatMap(_.inputAggBufferAttributes)
-    sortBasedProcessRow = generateProcessRow(
-      newExpressions, newFunctions.toImmutableArraySeq, newInputAttributes.toImmutableArraySeq)
+    sortBasedProcessRow = if (replacingFunction.isDefined) {
+      (buffer: InternalRow, row: InternalRow) =>
+        replaceBufferInPlace(mergeReplace.get, buffer.asInstanceOf[UnsafeRow], row)
+    } else {
+      generateProcessRow(
+        newExpressions, newFunctions.toImmutableArraySeq, newInputAttributes.toImmutableArraySeq)
+    }
 
     // Step 5: Get the sorted iterator from the externalSorter.
     sortedKVIterator = externalSorter.sortedIterator()
@@ -469,7 +561,11 @@ class TungstenAggregationIterator(
     val groupingKey = groupingProjection.apply(row)
     // Reset the buffer to initial values, then update it with this single row.
     passThroughAggregationBuffer.copyFrom(initialAggregationBuffer)
-    processRow(passThroughAggregationBuffer, row)
+    if (replacingFunction.isEmpty) {
+      processRow(passThroughAggregationBuffer, row)
+    } else {
+      processReplacingRow(passThroughAggregationBuffer, row, inMap = false)
+    }
     numPassthroughRows += 1
     generateOutput(groupingKey, passThroughAggregationBuffer)
   }

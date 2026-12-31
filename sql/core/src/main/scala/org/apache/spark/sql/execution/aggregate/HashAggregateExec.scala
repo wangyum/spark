@@ -38,7 +38,8 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.execution.vectorized.MutableColumnarRow
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CalendarIntervalType, DecimalType, StringType, UserDefinedType}
+import org.apache.spark.sql.types.{
+  CalendarIntervalType, DecimalType, StringType, StructType, UserDefinedType}
 import org.apache.spark.unsafe.KVIterator
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -58,7 +59,8 @@ case class HashAggregateExec(
     child: SparkPlan)
   extends AggregateCodegenSupport {
 
-  require(Aggregate.supportsHashAggregate(aggregateBufferAttributes, groupingExpressions))
+  require(Aggregate.supportsHashAggregate(aggregateBufferAttributes, groupingExpressions) ||
+    Aggregate.supportsReplacingBufferHashAggregate(aggregateExpressions, groupingExpressions))
   require(!isStreaming ||
     groupingExpressions.forall(e => UnsafeRowUtils.isBinaryStable(e.dataType)))
 
@@ -159,6 +161,15 @@ case class HashAggregateExec(
     .filter(_.isInstanceOf[DeclarativeAggregate])
     .map(_.asInstanceOf[DeclarativeAggregate])
   private val bufferSchema = DataTypeUtils.fromAttributes(aggregateBufferAttributes)
+
+  /**
+   * The aggregate function whose buffer holds variable-length fields, and is therefore replaced
+   * as a whole instead of being updated in place, see [[ReplacingBufferAggregate]].
+   */
+  private val replacingFunction: Option[ReplacingBufferAggregate] =
+    HashAggregateExec.replacingBufferFunction(aggregateExpressions, bufferSchema)
+
+  protected override def replacesAggregationBuffer: Boolean = replacingFunction.isDefined
 
   /**
    * Whether adaptive partial aggregation applies to this operator. When it does, the aggregation
@@ -306,7 +317,12 @@ case class HashAggregateExec(
       initialValues = declFunctions.flatMap(_.initialValues),
       boundMergeExpressions = bindReferences(
         declFunctions.flatMap(_.mergeExpressions),
-        aggregateBufferAttributes ++ declFunctions.flatMap(_.inputAggBufferAttributes)))
+        aggregateBufferAttributes ++ declFunctions.flatMap(_.inputAggBufferAttributes)),
+      boundMergeReplace = replacingFunction.map { f =>
+        val attrs = aggregateBufferAttributes ++ f.inputAggBufferAttributes
+        (BindReferences.bindReference(f.mergeReplaceCondition, attrs),
+          bindReferences(f.mergeReplaceExpressions, attrs))
+      })
   }
 
   /**
@@ -1115,7 +1131,10 @@ case class HashAggregateExec(
       offsets.toArray
     }
 
-    val updateRowInRegularHashMap: String = {
+    val updateRowInRegularHashMap: String = if (replacingFunction.isDefined) {
+      generateReplaceBufferCode(ctx, unsafeRowBuffer, unsafeRowKeys, inputAttrs,
+        adaptiveRowBypassedTerm)
+    } else {
       ctx.INPUT_ROW = unsafeRowBuffer
       val boundUpdateExprs = updateExprs.map { updateExprsForOneFunc =>
         bindReferences(updateExprsForOneFunc, inputAttrs)
@@ -1299,6 +1318,76 @@ case class HashAggregateExec(
      """.stripMargin
   }
 
+  /**
+   * Code updating the aggregation buffer of an aggregate with variable-length buffer fields
+   * (see [[ReplacingBufferAggregate]]) for one input row. Such a buffer cannot be changed in
+   * place, so when the input row replaces it the new buffer is written to a new row, which the
+   * hash map stores instead of the current buffer. If the map has no memory for it, it is spilled
+   * and the row is processed again against the buffer of an empty map.
+   */
+  private def generateReplaceBufferCode(
+      ctx: CodegenContext,
+      unsafeRowBuffer: String,
+      unsafeRowKeys: String,
+      inputAttrs: Seq[Attribute],
+      adaptiveRowBypassedTerm: String): String = {
+    val function = replacingFunction.get
+    val (condition, newBuffer) = aggregateExpressions.head.mode match {
+      case Partial | Complete =>
+        (function.updateReplaceCondition, function.updateReplaceExpressions)
+      case PartialMerge | Final =>
+        (function.mergeReplaceCondition, function.mergeReplaceExpressions)
+    }
+    ctx.INPUT_ROW = unsafeRowBuffer
+    val conditionCode = BindReferences.bindReference(condition, inputAttrs).genCode(ctx)
+    val newRowCode = GenerateUnsafeProjection.createCode(
+      ctx, bindReferences(newBuffer, inputAttrs))
+    val newRow = newRowCode.value
+    val retry = ctx.freshName("retryReplace")
+    val replaced = ctx.freshName("replacedBuffer")
+
+    val storeInHashMap =
+      s"""
+         |UnsafeRow $replaced = $hashMapTerm.replaceAggregationBuffer($newRow);
+         |if ($replaced == null) {
+         |  $sorterTerm = ${classOf[HashAggregateCodegenHelper].getName}
+         |    .spillHashMapToSorter($hashMapTerm, $sorterTerm);
+         |  // the map is empty now, the key starts over with the buffer of an empty group
+         |  $unsafeRowBuffer = $hashMapTerm.getAggregationBufferFromUnsafeRow($unsafeRowKeys);
+         |  if ($unsafeRowBuffer == null) {
+         |    throw QueryExecutionErrors.aggregateOutOfMemoryError();
+         |  }
+         |  $retry = true;
+         |} else {
+         |  $unsafeRowBuffer = $replaced;
+         |}
+       """.stripMargin
+
+    val storeNewRow = if (adaptivePartialAggEnabled) {
+      s"""
+         |if ($adaptiveRowBypassedTerm) {
+         |  // streamed through: the row is the partial buffer of this input row alone
+         |  $unsafeRowBuffer = $newRow;
+         |} else {
+         |  $storeInHashMap
+         |}
+       """.stripMargin
+    } else {
+      storeInHashMap
+    }
+    s"""
+       |boolean $retry;
+       |do {
+       |  $retry = false;
+       |  ${conditionCode.code}
+       |  if (${conditionCode.value}) {
+       |    ${newRowCode.code}
+       |    $storeNewRow
+       |  }
+       |} while ($retry);
+     """.stripMargin
+  }
+
   override def verboseString(maxFields: Int): String = toString(verbose = true, maxFields)
 
   override def simpleString(maxFields: Int): String = toString(verbose = false, maxFields)
@@ -1324,4 +1413,21 @@ case class HashAggregateExec(
 
   override protected def withNewChildInternal(newChild: SparkPlan): HashAggregateExec =
     copy(child = newChild)
+}
+
+object HashAggregateExec {
+  /**
+   * The function of an aggregate that replaces its buffer instead of updating it in place, if
+   * `HashAggregateExec` has to keep its variable-length buffer in the hash map this way: the
+   * only aggregate function, a [[ReplacingBufferAggregate]] with a buffer that is not mutable.
+   */
+  def replacingBufferFunction(
+      aggregateExpressions: Seq[AggregateExpression],
+      bufferSchema: StructType): Option[ReplacingBufferAggregate] = {
+    aggregateExpressions match {
+      case Seq(AggregateExpression(f: ReplacingBufferAggregate, _, false, None, _)) =>
+        if (Aggregate.isAggregateBufferMutable(bufferSchema)) None else Some(f)
+      case _ => None
+    }
+  }
 }

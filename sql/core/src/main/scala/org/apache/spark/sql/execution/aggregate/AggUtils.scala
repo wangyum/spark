@@ -80,9 +80,11 @@ object AggUtils {
     val supportsStreamingGroupingKeys = !isStreaming ||
       groupingExpressions.forall(e => UnsafeRowUtils.isBinaryStable(e.dataType))
     val useHash = child.conf.useHashAggregation && supportsStreamingGroupingKeys &&
-      Aggregate.supportsHashAggregate(
+      (Aggregate.supportsHashAggregate(
         aggregateExpressions.flatMap(_.aggregateFunction.aggBufferAttributes),
-        groupingExpressions)
+        groupingExpressions) ||
+        (!isStreaming &&
+          Aggregate.supportsReplacingBufferHashAggregate(aggregateExpressions, groupingExpressions)))
 
     val forceObjHashAggregate = forceApplyObjectHashAggregate(child.conf)
 

@@ -449,6 +449,28 @@ abstract class DeclarativeAggregate
 
 
 /**
+ * A [[DeclarativeAggregate]] whose aggregation buffer has variable-length fields (strings,
+ * structs, ...) that cannot be updated in place, and that either keeps the buffer of a group or
+ * replaces all of it by a value computed from the input: `HashAggregateExec` can then keep the
+ * buffer in its hash map, writing a new buffer row whenever `replaceCondition` holds instead of
+ * setting buffer fields.
+ *
+ * It must hold that updating the buffer is a no-op where the replace condition is false and
+ * that the new buffer is `replaceExpressions` where it is true, for both the update and the merge
+ * of two buffers.
+ */
+trait ReplacingBufferAggregate extends DeclarativeAggregate {
+  /** Whether an input row replaces the buffer, over the buffer attributes and the input. */
+  def updateReplaceCondition: Expression
+  /** The buffer after an input row replaced it, one expression per buffer attribute. */
+  def updateReplaceExpressions: Seq[Expression]
+  /** Whether the input buffer replaces the buffer, over `aggBufferAttributes` as left side. */
+  def mergeReplaceCondition: Expression
+  /** The buffer after the input buffer replaced it, one expression per buffer attribute. */
+  def mergeReplaceExpressions: Seq[Expression]
+}
+
+/**
  * Aggregation function which allows **arbitrary** user-defined java object to be used as internal
  * aggregation buffer.
  *

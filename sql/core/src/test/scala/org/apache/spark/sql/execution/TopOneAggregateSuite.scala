@@ -19,10 +19,13 @@ package org.apache.spark.sql.execution
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.aggregate.TopOne
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Window => LogicalWindow}
+import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
-class TopOneAggregateSuite extends QueryTest with SharedSparkSession {
+class TopOneAggregateSuite extends QueryTest with SharedSparkSession
+  with AdaptiveSparkPlanHelper {
   import testImplicits._
 
   private val topOneConf = SQLConf.WINDOW_TOP_ONE_TO_AGGREGATE_ENABLED.key
@@ -47,6 +50,33 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession {
       assert(hasTopOne(df), df.queryExecution.optimizedPlan.toString)
       assert(!df.queryExecution.optimizedPlan.exists(_.isInstanceOf[LogicalWindow]))
       checkAnswer(df, expected)
+      // The aggregation is a hash aggregation at both stages, whatever the payload.
+      val plan = df.queryExecution.executedPlan
+      val aggregates = collect(plan) { case a: BaseAggregateExec => a }
+      assert(aggregates.size == 2 && aggregates.forall(_.isInstanceOf[HashAggregateExec]),
+        plan.toString)
+      assert(collect(plan) { case _: SortAggregateExec | _: ObjectHashAggregateExec => 1 }.isEmpty)
+    }
+    // Other execution modes of the aggregation: no codegen, the sort-based fallback, the
+    // pass-through of the adaptive partial aggregation and a tiny task memory.
+    Seq(
+      Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false"),
+      Seq(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN"),
+      Seq("spark.sql.TungstenAggregate.testFallbackStartsAt" -> "0,10"),
+      Seq("spark.sql.TungstenAggregate.testFallbackStartsAt" -> "0,10",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false"),
+      Seq(SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> "50",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION.key -> "100000"),
+      Seq(SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> "50",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION.key -> "100000",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false"),
+      Seq(SQLConf.SHUFFLE_PARTITIONS.key -> "1", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")
+    ).foreach { confs =>
+      withSQLConf((topOneConf -> "true") +: confs: _*) {
+        withClue(confs.toString) { checkAnswer(sql(query), expected) }
+      }
     }
   }
 

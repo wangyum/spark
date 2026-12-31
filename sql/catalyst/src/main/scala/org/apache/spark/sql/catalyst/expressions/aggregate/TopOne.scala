@@ -36,7 +36,7 @@ case class TopOne(
     orderKeys: Seq[Expression],
     ascending: Seq[Boolean],
     nullsFirst: Seq[Boolean])
-  extends DeclarativeAggregate {
+  extends ReplacingBufferAggregate {
   require(orderKeys.nonEmpty && orderKeys.length == ascending.length &&
     orderKeys.length == nullsFirst.length)
 
@@ -96,6 +96,16 @@ case class TopOne(
   override lazy val mergeExpressions: Seq[Expression] =
     bestKeys.map(b => If(takeRight, b.right, b.left)) ++
       Seq(If(takeRight, bestRow.right, bestRow.left), Or(hasRow.left, hasRow.right))
+
+  override lazy val updateReplaceCondition: Expression = takeInput
+
+  override lazy val updateReplaceExpressions: Seq[Expression] =
+    orderKeys ++ Seq(row, Literal(true))
+
+  override lazy val mergeReplaceCondition: Expression = takeRight
+
+  override lazy val mergeReplaceExpressions: Seq[Expression] =
+    rightKeys ++ Seq(bestRow.right, Literal(true))
 
   override lazy val evaluateExpression: Expression = bestRow
 

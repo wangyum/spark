@@ -213,6 +213,18 @@ public final class BytesToBytesMap extends MemoryConsumer {
   private int numValues;
 
   /**
+   * Number of records that were replaced by {@link Location#replaceValue} and are not part of the
+   * map anymore. They stay in the data pages, marked with a negative record length, until the map
+   * is reset or freed.
+   */
+  private int numDeadRecords;
+
+  /**
+   * Bytes occupied by the dead records, see {@link #numDeadRecords}.
+   */
+  private long deadRecordBytes;
+
+  /**
    * The map will be expanded once the number of keys exceeds this threshold.
    */
   private int growthThreshold;
@@ -376,6 +388,11 @@ public final class BytesToBytesMap extends MemoryConsumer {
    */
   public int numValues() { return numValues; }
 
+  /**
+   * Returns the bytes held by records that {@link Location#replaceValue} replaced.
+   */
+  public long getDeadRecordBytes() { return deadRecordBytes; }
+
   public final class MapIterator implements Iterator<Location> {
 
     private int numRecords;
@@ -479,30 +496,47 @@ public final class BytesToBytesMap extends MemoryConsumer {
       numRecords--;
       if (currentPage != null) {
         int totalLength = UnsafeAlignedOffset.getSize(pageBaseObject, offsetInPage);
+        // A record replaced by Location#replaceValue has a negated length. Skip such records,
+        // which no longer count in numRecords.
+        while (totalLength < 0) {
+          offsetInPage += UnsafeAlignedOffset.getUaoSize() - totalLength + 8;
+          recordsInPage--;
+          if (recordsInPage == 0) {
+            advanceToNextPage();
+            if (currentPage == null) {
+              return nextSpilledRecord();
+            }
+          }
+          totalLength = UnsafeAlignedOffset.getSize(pageBaseObject, offsetInPage);
+        }
         loc.with(currentPage, offsetInPage);
         // [total size] [key size] [key] [value] [pointer to next]
         offsetInPage += UnsafeAlignedOffset.getUaoSize() + totalLength + 8;
         recordsInPage --;
         return loc;
       } else {
-        assert(reader != null);
-        if (!reader.hasNext()) {
-          advanceToNextPage();
-        }
-        try {
-          reader.loadNext();
-        } catch (IOException e) {
-          try {
-            reader.close();
-          } catch(IOException e2) {
-            logger.error("Error while closing spill reader", e2);
-          }
-          // Scala iterator does not handle exception
-          Platform.throwException(e);
-        }
-        loc.with(reader.getBaseObject(), reader.getBaseOffset(), reader.getRecordLength());
-        return loc;
+        return nextSpilledRecord();
       }
+    }
+
+    private Location nextSpilledRecord() {
+      assert(reader != null);
+      if (!reader.hasNext()) {
+        advanceToNextPage();
+      }
+      try {
+        reader.loadNext();
+      } catch (IOException e) {
+        try {
+          reader.close();
+        } catch(IOException e2) {
+          logger.error("Error while closing spill reader", e2);
+        }
+        // Scala iterator does not handle exception
+        Platform.throwException(e);
+      }
+      loc.with(reader.getBaseObject(), reader.getBaseOffset(), reader.getRecordLength());
+      return loc;
     }
 
     public synchronized long spill(long numBytes) throws IOException {
@@ -528,11 +562,28 @@ public final class BytesToBytesMap extends MemoryConsumer {
         int numRecords = UnsafeAlignedOffset.getSize(base, offset);
         int uaoSize = UnsafeAlignedOffset.getUaoSize();
         offset += uaoSize;
-        final UnsafeSorterSpillWriter writer =
-                new UnsafeSorterSpillWriter(blockManager, 32 * 1024, writeMetrics, numRecords);
+        // Records replaced by Location#replaceValue are not spilled, count the live ones.
+        int numLiveRecords = numRecords;
+        if (numDeadRecords > 0) {
+          numLiveRecords = 0;
+          long countOffset = offset;
+          for (int i = 0; i < numRecords; i++) {
+            int length = UnsafeAlignedOffset.getSize(base, countOffset);
+            if (length >= 0) {
+              numLiveRecords++;
+            }
+            countOffset += uaoSize + Math.abs(length) + 8;
+          }
+        }
+        final UnsafeSorterSpillWriter writer = new UnsafeSorterSpillWriter(
+          blockManager, 32 * 1024, writeMetrics, numLiveRecords);
         while (numRecords > 0) {
           int length = UnsafeAlignedOffset.getSize(base, offset);
-          writer.write(base, offset + uaoSize, length, 0);
+          if (length >= 0) {
+            writer.write(base, offset + uaoSize, length, 0);
+          } else {
+            length = -length;
+          }
           offset += uaoSize + length + 8;
           numRecords--;
         }
@@ -1000,6 +1051,73 @@ public final class BytesToBytesMap extends MemoryConsumer {
     }
 
     /**
+     * Replaces the value of the key at this location, which must be defined and hold a single
+     * value. If the new value has the length of the current one it is overwritten in place,
+     * otherwise a new record is appended and the current one is marked as dead: iterators skip
+     * it, it is not counted in {@link #numValues()}, and its memory is only reclaimed when the
+     * map is reset or freed. A subsequent call to `get[Key|Value]Address()` or
+     * `get[Key|Value]Length` returns the new value.
+     * <p>
+     * It is only valid to call this method immediately after looking up the same key, or after
+     * appending it.
+     * </p>
+     *
+     * @return true if the value was replaced, false if memory could not be acquired, in which
+     *         case the current value is unchanged.
+     */
+    public boolean replaceValue(Object vbase, long voff, int vlen) {
+      ensureReady();
+      assert (isDefined);
+      assert (vlen % 8 == 0);
+      assert (longArray != null);
+      if (vlen == valueLength) {
+        Platform.copyMemory(vbase, voff, baseObject, valueOffset, vlen);
+        return true;
+      }
+
+      final int uaoSize = UnsafeAlignedOffset.getUaoSize();
+      final int klen = keyLength;
+      final long recordLength = (2L * uaoSize) + klen + vlen + 8;
+      // The old record, remembered because acquiring a page does not move it but we re-point
+      // this location afterwards.
+      final Object oldBase = baseObject;
+      final long oldRecordOffset = keyOffset - 2L * uaoSize;
+      final int oldTotalLength = klen + valueLength + uaoSize;
+      assert (Platform.getLong(oldBase, valueOffset + valueLength) == 0) :
+        "replaceValue does not support keys with several values";
+      if (currentPage == null || currentPage.size() - pageCursor < recordLength) {
+        if (!acquireNewPage(recordLength + uaoSize)) {
+          return false;
+        }
+      }
+
+      final Object base = currentPage.getBaseObject();
+      long offset = currentPage.getBaseOffset() + pageCursor;
+      final long recordOffset = offset;
+      UnsafeAlignedOffset.putSize(base, offset, klen + vlen + uaoSize);
+      UnsafeAlignedOffset.putSize(base, offset + uaoSize, klen);
+      offset += (2L * uaoSize);
+      Platform.copyMemory(oldBase, keyOffset, base, offset, klen);
+      offset += klen;
+      Platform.copyMemory(vbase, voff, base, offset, vlen);
+      offset += vlen;
+      Platform.putLong(base, offset, 0);
+
+      offset = currentPage.getBaseOffset();
+      UnsafeAlignedOffset.putSize(base, offset, UnsafeAlignedOffset.getSize(base, offset) + 1);
+      pageCursor += recordLength;
+      // Mark the old record dead, only after the new one is complete.
+      UnsafeAlignedOffset.putSize(oldBase, oldRecordOffset, -oldTotalLength);
+      numDeadRecords++;
+      deadRecordBytes += 2L * uaoSize + oldTotalLength - uaoSize + 8;
+      final long storedKeyAddress = taskMemoryManager.encodePageNumberAndOffset(
+        currentPage, recordOffset);
+      longArray.set(pos * 2, storedKeyAddress);
+      updateAddressesAndSizes(storedKeyAddress);
+      return true;
+    }
+
+    /**
      * Append a new value for the key. This method could be called multiple times for a given key.
      * The return value indicates whether the put succeeded or whether it failed because the map
      * reached its capacity or additional memory could not be acquired.
@@ -1278,6 +1396,8 @@ public final class BytesToBytesMap extends MemoryConsumer {
     // stale page state. A caller may retry reset(), but cannot use the map until reset succeeds.
     numKeys = 0;
     numValues = 0;
+    numDeadRecords = 0;
+    deadRecordBytes = 0L;
     canGrowArray = true;
     currentPage = null;
     pageCursor = 0;

@@ -68,6 +68,11 @@ public final class UnsafeFixedWidthAggregationMap {
   private final UnsafeRow currentAggregationBuffer;
 
   /**
+   * The map location of the current aggregation buffer, valid until the next lookup.
+   */
+  private BytesToBytesMap.Location currentLocation;
+
+  /**
    * @return true if UnsafeFixedWidthAggregationMap supports aggregation buffers with the given
    *         schema, false otherwise.
    */
@@ -164,7 +169,32 @@ public final class UnsafeFixedWidthAggregationMap {
       }
     }
 
+    currentLocation = loc;
     // Reset the pointer to point to the value that we just stored or looked up:
+    currentAggregationBuffer.pointTo(
+      loc.getValueBase(),
+      loc.getValueOffset(),
+      loc.getValueLength()
+    );
+    return currentAggregationBuffer;
+  }
+
+  /**
+   * Replaces the aggregation buffer that the last call of one of the `getAggregationBuffer*`
+   * methods returned by `newBuffer`. This is how aggregation buffers with variable-length fields
+   * are updated, as such fields cannot be changed in place: the buffer is overwritten when the
+   * sizes match, otherwise a new record is stored and the previous one is dropped (see
+   * {@link BytesToBytesMap.Location#replaceValue}). It must be called before any other lookup.
+   *
+   * @return the current aggregation buffer, now holding the content of `newBuffer`, or null if
+   *         memory could not be acquired, in which case the buffer is unchanged.
+   */
+  public UnsafeRow replaceAggregationBuffer(UnsafeRow newBuffer) {
+    final BytesToBytesMap.Location loc = currentLocation;
+    if (!loc.replaceValue(
+        newBuffer.getBaseObject(), newBuffer.getBaseOffset(), newBuffer.getSizeInBytes())) {
+      return null;
+    }
     currentAggregationBuffer.pointTo(
       loc.getValueBase(),
       loc.getValueOffset(),

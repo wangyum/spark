@@ -81,8 +81,15 @@ trait AggregateCodegenSupport
     }
   }
 
+  /**
+   * Whether the aggregation buffer is not mutable in place but the operator replaces it as a
+   * whole, see [[ReplacingBufferAggregate]].
+   */
+  protected def replacesAggregationBuffer: Boolean = false
+
   override def supportCodegen: Boolean = {
-    val isMutableAggBuffer = aggregateBufferAttributes.forall(a => UnsafeRow.isMutable(a.dataType))
+    val isMutableAggBuffer = replacesAggregationBuffer ||
+      aggregateBufferAttributes.forall(a => UnsafeRow.isMutable(a.dataType))
     // ImperativeAggregate are not supported right now
     isMutableAggBuffer &&
       !aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[ImperativeAggregate])

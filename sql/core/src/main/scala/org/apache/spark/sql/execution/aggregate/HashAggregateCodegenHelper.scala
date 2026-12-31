@@ -47,12 +47,18 @@ import org.apache.spark.unsafe.KVIterator
  *                              aggregation buffer followed by the input aggregation buffer. Used
  *                              when the hash map has spilled and the sorted rows of a key are
  *                              merged.
+ * @param boundMergeReplace for a aggregate with a variable-length buffer, see
+ *                          [[org.apache.spark.sql.catalyst.expressions.aggregate.ReplacingBufferAggregate]]:
+ *                          the condition for the input buffer to replace the buffer when merging
+ *                          two of them, and the new buffer then, bound like the merge expressions.
+ *                          The merge expressions are not used in that case.
  */
 private[execution] class HashAggregateCodegenHelper(
     groupingKeySchema: StructType,
     bufferSchema: StructType,
     initialValues: Seq[Expression],
-    boundMergeExpressions: Seq[Expression]) extends Serializable {
+    boundMergeExpressions: Seq[Expression],
+    boundMergeReplace: Option[(Expression, Seq[Expression])] = None) extends Serializable {
 
   /**
    * Creates the regular hash map. Called by the generated code, so it must be public.
@@ -127,7 +133,13 @@ private[execution] class HashAggregateCodegenHelper(
     new KVIterator[UnsafeRow, UnsafeRow] {
 
       // Create a MutableProjection to merge the rows of same key together
-      val mergeProjection = MutableProjection.create(boundMergeExpressions)
+      val mergeProjection = if (boundMergeReplace.isEmpty) {
+        MutableProjection.create(boundMergeExpressions)
+      } else {
+        null
+      }
+      val replaceCondition = boundMergeReplace.map(r => Predicate.create(r._1)).orNull
+      val replaceProjection = boundMergeReplace.map(r => UnsafeProjection.create(r._2)).orNull
       val joinedRow = new JoinedRow()
 
       var currentKey: UnsafeRow = null
@@ -144,14 +156,20 @@ private[execution] class HashAggregateCodegenHelper(
           currentRow = sortedIter.getValue.copy()
           nextKey = null
           // use the first row as aggregate buffer
-          mergeProjection.target(currentRow)
+          if (mergeProjection != null) {
+            mergeProjection.target(currentRow)
+          }
 
           // merge the following rows with same key together
           var findNextGroup = false
           while (!findNextGroup && sortedIter.next()) {
             val key = sortedIter.getKey
             if (hashMap.keysEqual(currentKey, key)) {
-              mergeProjection(joinedRow(currentRow, sortedIter.getValue))
+              if (mergeProjection != null) {
+                mergeProjection(joinedRow(currentRow, sortedIter.getValue))
+              } else if (replaceCondition.eval(joinedRow(currentRow, sortedIter.getValue))) {
+                currentRow = replaceProjection(joinedRow).copy()
+              }
             } else {
               // We find a new group.
               findNextGroup = true
