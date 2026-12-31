@@ -38,7 +38,7 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
   }
 
   /** Runs the query with and without the rewrite; the ties are avoided by the caller. */
-  private def checkRewrite(query: String): Unit = {
+  private def checkRewrite(query: String, otherModes: Boolean = true): Unit = {
     val expected = withSQLConf(topOneConf -> "false") {
       val df = sql(query)
       assert(df.queryExecution.optimizedPlan.exists(_.isInstanceOf[LogicalWindow]) ||
@@ -59,7 +59,7 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
     }
     // Other execution modes of the aggregation: no codegen, the sort-based fallback, the
     // pass-through of the adaptive partial aggregation and a tiny task memory.
-    Seq(
+    (if (otherModes) Seq(
       Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false"),
       Seq(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN"),
       Seq("spark.sql.TungstenAggregate.testFallbackStartsAt" -> "0,10"),
@@ -73,7 +73,7 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
         SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION.key -> "100000",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false"),
       Seq(SQLConf.SHUFFLE_PARTITIONS.key -> "1", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")
-    ).foreach { confs =>
+    ) else Seq.empty[Seq[(String, String)]]).foreach { confs =>
       withSQLConf((topOneConf -> "true") +: confs: _*) {
         withClue(confs.toString) { checkAnswer(sql(query), expected) }
       }
@@ -163,6 +163,17 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
       assert(hasTopOne(again))
       checkAnswer(again, expected)
     }
+  }
+
+  test("many groups grow the hash map while buffers are replaced") {
+    // 60000 groups: the map of the first stage grows several times (the entry of the group that
+    // triggered the growth is replaced right after it was inserted).
+    spark.range(300000).selectExpr(
+      "pmod(xxhash64(id), 60000) as k", "xxhash64(id) as v", "concat('payload-', id) as s",
+      "id as id").createOrReplaceTempView("many")
+    checkRewrite(
+      """SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn
+        |FROM many) WHERE rn = 1""".stripMargin, otherModes = false)
   }
 
   test("collated partition keys") {

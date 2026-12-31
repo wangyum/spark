@@ -1051,6 +1051,20 @@ public final class BytesToBytesMap extends MemoryConsumer {
     }
 
     /**
+     * Sets `pos` to the entry of the hash table that holds `address` for the key with this
+     * location's hash code, after the table was rebuilt.
+     */
+    private void relocateEntry(long address) {
+      int p = keyHashcode & mask;
+      int step = 1;
+      while (longArray.get(p * 2) != address) {
+        p = (p + step) & mask;
+        step++;
+      }
+      pos = p;
+    }
+
+    /**
      * Replaces the value of the key at this location, which must be defined and hold a single
      * value. If the new value has the length of the current one it is overwritten in place,
      * otherwise a new record is appended and the current one is marked as dead: iterators skip
@@ -1214,6 +1228,9 @@ public final class BytesToBytesMap extends MemoryConsumer {
           if (longArray.size() / 2 < MAX_CAPACITY) {
             try {
               growAndRehash();
+              // The entry moved in the new array, keep this location pointing at it, as
+              // replaceValue updates the entry.
+              relocateEntry(storedKeyAddress);
             } catch (SparkOutOfMemoryError oom) {
               canGrowArray = false;
             }
