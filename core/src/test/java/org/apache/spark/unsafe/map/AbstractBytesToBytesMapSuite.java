@@ -763,6 +763,86 @@ public abstract class AbstractBytesToBytesMapSuite {
     }
   }
 
+  private static void appendThenReplace(BytesToBytesMap map, long key, int valueWords) {
+    final long[] k = new long[]{key};
+    final long[] v1 = new long[]{key};
+    final BytesToBytesMap.Location loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+    assertFalse(loc.isDefined());
+    assertTrue(loc.append(k, Platform.LONG_ARRAY_OFFSET, 8, v1, Platform.LONG_ARRAY_OFFSET, 8));
+    // Right after the append, which may have grown the map: replace by a larger value.
+    final long[] v2 = new long[valueWords];
+    java.util.Arrays.fill(v2, key * 10);
+    assertTrue(loc.replaceValue(v2, Platform.LONG_ARRAY_OFFSET, 8 * valueWords));
+    assertEquals(8 * valueWords, loc.getValueLength());
+  }
+
+  @Test
+  public void replaceValueSkipsDeadRecords() throws IOException {
+    BytesToBytesMap map = new BytesToBytesMap(
+      taskMemoryManager, blockManager, serializerManager, 1, 0.5, 1024);
+    try {
+      final int n = 3000;
+      for (int i = 0; i < n; i++) {
+        appendThenReplace(map, i, 2);
+      }
+      assertEquals(n, map.numKeys());
+      assertEquals(n, map.numValues());
+      assertTrue(map.getDeadRecordBytes() > 0);
+      // Replace again: by a value of the same size (in place), then by a larger one.
+      for (int i = 0; i < n; i += 3) {
+        final long[] k = new long[]{i};
+        final BytesToBytesMap.Location loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+        assertTrue(loc.isDefined());
+        final long[] same = new long[]{-i, -i};
+        assertTrue(loc.replaceValue(same, Platform.LONG_ARRAY_OFFSET, 16));
+        if (i % 2 == 0) {
+          final long[] larger = new long[]{i, i, i};
+          assertTrue(loc.replaceValue(larger, Platform.LONG_ARRAY_OFFSET, 24));
+        }
+      }
+      assertEquals(n, map.numValues());
+      for (int i = 0; i < n; i++) {
+        final long[] k = new long[]{i};
+        final BytesToBytesMap.Location loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+        assertTrue(loc.isDefined());
+        final long first = Platform.getLong(loc.getValueBase(), loc.getValueOffset());
+        if (i % 3 != 0) {
+          assertEquals(i * 10L, first);
+          assertEquals(16, loc.getValueLength());
+        } else if (i % 2 == 0) {
+          assertEquals(i, first);
+          assertEquals(24, loc.getValueLength());
+        } else {
+          assertEquals(-i, first);
+          assertEquals(16, loc.getValueLength());
+        }
+      }
+      // The non-destructive iterator visits each key once.
+      final java.util.Set<Long> seen = new java.util.HashSet<>();
+      final BytesToBytesMap.MapIterator iter = map.iterator();
+      while (iter.hasNext()) {
+        final BytesToBytesMap.Location loc = iter.next();
+        assertTrue(seen.add(Platform.getLong(loc.getKeyBase(), loc.getKeyOffset())));
+      }
+      assertEquals(n, seen.size());
+      // So does the destructive one, also after part of the pages were spilled.
+      final java.util.Set<Long> seenDestructive = new java.util.HashSet<>();
+      final BytesToBytesMap.MapIterator diter = map.destructiveIterator();
+      for (int i = 0; i < 100; i++) {
+        final BytesToBytesMap.Location loc = diter.next();
+        assertTrue(seenDestructive.add(Platform.getLong(loc.getKeyBase(), loc.getKeyOffset())));
+      }
+      assertTrue(diter.spill(1024) >= 1024);
+      while (diter.hasNext()) {
+        final BytesToBytesMap.Location loc = diter.next();
+        assertTrue(seenDestructive.add(Platform.getLong(loc.getKeyBase(), loc.getKeyOffset())));
+      }
+      assertEquals(n, seenDestructive.size());
+    } finally {
+      map.free();
+    }
+  }
+
   @Test
   public void initialCapacityBoundsChecking() {
     assertThrows(IllegalArgumentException.class,

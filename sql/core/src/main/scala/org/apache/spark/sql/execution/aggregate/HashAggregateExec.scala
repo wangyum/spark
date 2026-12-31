@@ -327,7 +327,8 @@ case class HashAggregateExec(
         aggregateBufferAttributes ++ declFunctions.flatMap(_.inputAggBufferAttributes)),
       sortedOutput = replacingFunction.isDefined &&
         modes.forall(m => m == Partial || m == PartialMerge) &&
-        conf.getConf(SQLConf.TOP_ONE_SORTED_PARTIAL_OUTPUT),
+        conf.getConf(SQLConf.TOP_ONE_SORTED_PARTIAL_OUTPUT) &&
+        groupingKeySchema.exists(f => !UnsafeRow.isFixedLength(f.dataType)),
       boundMergeReplace = replacingFunction.map { f =>
         val attrs = aggregateBufferAttributes ++ f.inputAggBufferAttributes
         (BindReferences.bindReference(f.mergeReplaceCondition, attrs),
