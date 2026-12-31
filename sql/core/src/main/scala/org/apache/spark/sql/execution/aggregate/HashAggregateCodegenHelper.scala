@@ -47,6 +47,8 @@ import org.apache.spark.unsafe.KVIterator
  *                              aggregation buffer followed by the input aggregation buffer. Used
  *                              when the hash map has spilled and the sorted rows of a key are
  *                              merged.
+ * @param sortedOutput whether the output is sorted by grouping key even if the map did not spill,
+ *                     which compresses better in the shuffle that follows.
  * @param boundMergeReplace for a aggregate with a variable-length buffer, see
  *                          [[org.apache.spark.sql.catalyst.expressions.aggregate.ReplacingBufferAggregate]]:
  *                          the condition for the input buffer to replace the buffer when merging
@@ -58,6 +60,7 @@ private[execution] class HashAggregateCodegenHelper(
     bufferSchema: StructType,
     initialValues: Seq[Expression],
     boundMergeExpressions: Seq[Expression],
+    sortedOutput: Boolean = false,
     boundMergeReplace: Option[(Expression, Seq[Expression])] = None) extends Serializable {
 
   /**
@@ -118,16 +121,21 @@ private[execution] class HashAggregateCodegenHelper(
     // Update average hashmap probe
     avgHashProbe.set(hashMap.getAvgHashProbesPerKey)
 
-    if (sorter == null) {
+    if (sorter == null && !sortedOutput) {
       // not spilled
       return hashMap.iterator()
     }
 
     // merge the final hashMap into sorter
-    numTasksFallBacked += 1
-    sorter.merge(hashMap.destructAndCreateExternalSorter())
+    val sorter0 = if (sorter == null) {
+      hashMap.destructAndCreateExternalSorter()
+    } else {
+      numTasksFallBacked += 1
+      sorter.merge(hashMap.destructAndCreateExternalSorter())
+      sorter
+    }
     hashMap.free()
-    val sortedIter = sorter.sortedIterator()
+    val sortedIter = sorter0.sortedIterator()
 
     // Create a KVIterator based on the sorted iterator.
     new KVIterator[UnsafeRow, UnsafeRow] {
@@ -179,7 +187,7 @@ private[execution] class HashAggregateCodegenHelper(
 
           true
         } else {
-          spillSize.add(sorter.getSpillSize)
+          spillSize.add(sorter0.getSpillSize)
           false
         }
       }

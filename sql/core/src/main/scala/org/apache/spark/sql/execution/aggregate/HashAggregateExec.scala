@@ -169,6 +169,13 @@ case class HashAggregateExec(
   private val replacingFunction: Option[ReplacingBufferAggregate] =
     HashAggregateExec.replacingBufferFunction(aggregateExpressions, bufferSchema)
 
+  // The lookup of the group of a row: a replacing aggregate does not insert a group with an empty
+  // buffer, its first row inserts it.
+  private def lookupMethodName: String = {
+    if (replacingFunction.isDefined) "getAggregationBufferForReplace"
+    else "getAggregationBufferFromUnsafeRow"
+  }
+
   protected override def replacesAggregationBuffer: Boolean = replacingFunction.isDefined
 
   /**
@@ -318,6 +325,9 @@ case class HashAggregateExec(
       boundMergeExpressions = bindReferences(
         declFunctions.flatMap(_.mergeExpressions),
         aggregateBufferAttributes ++ declFunctions.flatMap(_.inputAggBufferAttributes)),
+      sortedOutput = replacingFunction.isDefined &&
+        modes.forall(m => m == Partial || m == PartialMerge) &&
+        conf.getConf(SQLConf.TOP_ONE_SORTED_PARTIAL_OUTPUT),
       boundMergeReplace = replacingFunction.map { f =>
         val attrs = aggregateBufferAttributes ++ f.inputAggBufferAttributes
         (BindReferences.bindReference(f.mergeReplaceCondition, attrs),
@@ -432,6 +442,7 @@ case class HashAggregateExec(
    */
   private def checkIfFastHashMapSupported(): Boolean = {
     val isSupported =
+      replacingFunction.isEmpty &&
       groupingExpressions.forall(e => UnsafeRowUtils.isBinaryStable(e.dataType)) &&
       groupingKeySchema.forall(!_.dataType.isInstanceOf[UserDefinedType[_]]) &&
       (groupingKeySchema ++ bufferSchema).forall(f => CodeGenerator.isPrimitiveType(f.dataType) ||
@@ -935,14 +946,15 @@ case class HashAggregateExec(
       // per regular-map row (see below); emitting it in more than one runtime branch is unsafe
       // because the projection's subexpression/writer state assigned in one branch would be read
       // stale from another (e.g. the adaptive pass-through path would reuse the last probed key).
+      val lookupMethod = lookupMethodName
       val (computeKeyHash, lookupBuffer) =
         if (UnsafeRowUtils.isBinaryStable(groupingKeySchema)) {
           val unsafeRowKeyHash = ctx.freshName("unsafeRowKeyHash")
           (s"int $unsafeRowKeyHash = ${unsafeRowKeyCode.value}.hashCode();",
-            s"$hashMapTerm.getAggregationBufferFromUnsafeRow(" +
+            s"$hashMapTerm.$lookupMethod(" +
               s"$unsafeRowKeys, $unsafeRowKeyHash)")
         } else {
-          ("", s"$hashMapTerm.getAggregationBufferFromUnsafeRow($unsafeRowKeys)")
+          ("", s"$hashMapTerm.$lookupMethod($unsafeRowKeys)")
         }
       val probeRegularMap =
         s"""
@@ -1353,7 +1365,7 @@ case class HashAggregateExec(
          |  $sorterTerm = ${classOf[HashAggregateCodegenHelper].getName}
          |    .spillHashMapToSorter($hashMapTerm, $sorterTerm);
          |  // the map is empty now, the key starts over with the buffer of an empty group
-         |  $unsafeRowBuffer = $hashMapTerm.getAggregationBufferFromUnsafeRow($unsafeRowKeys);
+         |  $unsafeRowBuffer = $hashMapTerm.$lookupMethodName($unsafeRowKeys);
          |  if ($unsafeRowBuffer == null) {
          |    throw QueryExecutionErrors.aggregateOutOfMemoryError();
          |  }

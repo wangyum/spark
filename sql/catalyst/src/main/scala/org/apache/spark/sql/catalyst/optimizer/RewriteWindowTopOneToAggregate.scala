@@ -17,10 +17,12 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, TopOne}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, TopOne}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project, Window}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{FILTER, WINDOW}
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType}
 
 /**
  * Rewrites the first row of every group, picked with `row_number()`, into an aggregation:
@@ -83,36 +85,65 @@ object RewriteWindowTopOneToAggregate extends Rule[LogicalPlan] with PredicateHe
     }
   }
 
+  /**
+   * Whether the value of a column that is a grouping key can be read back from the grouping key:
+   * the key is the value itself, unless it is normalised (floating point) or collated.
+   */
+  private def exactInGroupingKey(dataType: DataType): Boolean = {
+    UnsafeRowUtils.isBinaryStable(dataType) && !dataType.existsRecursively {
+      case _: FloatType | _: DoubleType => true
+      case _ => false
+    }
+  }
+
   /** The aggregation that outputs the same attributes as the window, with `rn` set to 1. */
-  private def toAggregate(window: Window, rn: Attribute): LogicalPlan = {
+  private def toAggregate(window: Window, rn: Attribute): Option[LogicalPlan] = {
     val child = window.child
-    val rowStruct = CreateNamedStruct(child.output.flatMap(a => Seq(Literal(a.name), a)))
+    // Columns that are grouping keys come out of the grouping key, the others from the buffer.
+    val fromKey = child.output.filter { a =>
+      exactInGroupingKey(a.dataType) && window.partitionSpec.exists(_.semanticEquals(a))
+    }
+    val payload = child.output.filterNot(a => fromKey.exists(_.exprId == a.exprId))
+    if (payload.isEmpty) return None
+    // The order keys are columns of the payload where they can, other expressions are appended.
+    val extras = scala.collection.mutable.ArrayBuffer.empty[Expression]
+    val orderOrdinals = window.orderSpec.map { o =>
+      val idx = payload.indexWhere(_.semanticEquals(o.child))
+      if (idx >= 0) {
+        idx
+      } else {
+        val e = extras.indexWhere(_.semanticEquals(o.child))
+        payload.length + (if (e >= 0) e else { extras += o.child; extras.length - 1 })
+      }
+    }
     val topOne = TopOne(
-      rowStruct,
-      window.orderSpec.map(_.child),
+      payload ++ extras,
+      orderOrdinals,
       window.orderSpec.map(_.isAscending),
-      window.orderSpec.map(_.nullOrdering == NullsFirst))
-    val payload = Alias(AggregateExpression(topOne, org.apache.spark.sql.catalyst.expressions
-      .aggregate.Complete, isDistinct = false), "top_one_row")()
-    val aggregate = Aggregate(window.partitionSpec, Seq(payload), child)
+      window.orderSpec.map(_.nullOrdering == NullsFirst),
+      payload.length)
+    val payloadAlias = Alias(AggregateExpression(topOne, Complete, isDistinct = false),
+      "top_one_row")()
+    val aggregate = Aggregate(window.partitionSpec, fromKey :+ payloadAlias, child)
     val restored = window.output.map {
       case a if a.exprId == rn.exprId => Alias(Literal(1), a.name)(a.exprId, a.qualifier)
+      case a if fromKey.exists(_.exprId == a.exprId) => a
       case a =>
-        val ordinal = child.output.indexWhere(_.exprId == a.exprId)
-        val field = GetStructField(payload.toAttribute, ordinal, Some(a.name))
+        val ordinal = payload.indexWhere(_.exprId == a.exprId)
+        val field = GetStructField(payloadAlias.toAttribute, ordinal)
         Alias(if (a.nullable) field else KnownNotNull(field), a.name)(a.exprId, a.qualifier)
     }
-    Project(restored, aggregate)
+    Some(Project(restored, aggregate))
   }
 
   private def rewrite(filter: Filter, window: Window, rn: Attribute)(
       wrap: LogicalPlan => LogicalPlan): LogicalPlan = {
-    remainingConjuncts(filter.condition, rn) match {
-      case Some(others) =>
-        val rewritten = wrap(toAggregate(window, rn))
+    remainingConjuncts(filter.condition, rn).flatMap { others =>
+      toAggregate(window, rn).map { aggregate =>
+        val rewritten = wrap(aggregate)
         if (others.isEmpty) rewritten else Filter(others.reduce(And), rewritten)
-      case None => filter
-    }
+      }
+    }.getOrElse(filter)
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = {

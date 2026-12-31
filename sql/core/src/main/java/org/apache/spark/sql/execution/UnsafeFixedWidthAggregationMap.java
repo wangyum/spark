@@ -73,6 +73,14 @@ public final class UnsafeFixedWidthAggregationMap {
   private BytesToBytesMap.Location currentLocation;
 
   /**
+   * The key of the current group if it is not in the map yet, see
+   * {@link #getAggregationBufferForReplace}.
+   */
+  private UnsafeRow pendingKey;
+
+  private final UnsafeRow emptyBufferRow;
+
+  /**
    * @return true if UnsafeFixedWidthAggregationMap supports aggregation buffers with the given
    *         schema, false otherwise.
    */
@@ -112,6 +120,9 @@ public final class UnsafeFixedWidthAggregationMap {
     // Initialize the buffer for aggregation value
     final UnsafeProjection valueProjection = UnsafeProjection.create(aggregationBufferSchema);
     this.emptyAggregationBuffer = valueProjection.apply(emptyAggregationBuffer).getBytes();
+    this.emptyBufferRow = new UnsafeRow(aggregationBufferSchema.length());
+    this.emptyBufferRow.pointTo(
+      this.emptyAggregationBuffer, Platform.BYTE_ARRAY_OFFSET, this.emptyAggregationBuffer.length);
 
     // Register a cleanup task with TaskContext to ensure that memory is guaranteed to be freed at
     // the end of the task. This is necessary to avoid memory leaks in when the downstream operator
@@ -180,6 +191,35 @@ public final class UnsafeFixedWidthAggregationMap {
   }
 
   /**
+   * Like `getAggregationBufferFromUnsafeRow`, for aggregates that replace their buffer (see
+   * {@link #replaceAggregationBuffer}): a group that is not in the map yet is not inserted with an
+   * empty buffer that the first row would replace by a record of its own, the empty buffer is
+   * returned and the group is inserted by the replacement. Hence the first row of every group
+   * must replace the empty buffer.
+   */
+  public UnsafeRow getAggregationBufferForReplace(UnsafeRow key) {
+    return getAggregationBufferForReplace(key, key.hashCode());
+  }
+
+  public UnsafeRow getAggregationBufferForReplace(UnsafeRow key, int hash) {
+    final BytesToBytesMap.Location loc = keyOperations == null ?
+      map.lookup(key.getBaseObject(), key.getBaseOffset(), key.getSizeInBytes(), hash) :
+      map.lookup(key.getBaseObject(), key.getBaseOffset(), key.getSizeInBytes());
+    currentLocation = loc;
+    if (!loc.isDefined()) {
+      pendingKey = key;
+      return emptyBufferRow;
+    }
+    pendingKey = null;
+    currentAggregationBuffer.pointTo(
+      loc.getValueBase(),
+      loc.getValueOffset(),
+      loc.getValueLength()
+    );
+    return currentAggregationBuffer;
+  }
+
+  /**
    * Replaces the aggregation buffer that the last call of one of the `getAggregationBuffer*`
    * methods returned by `newBuffer`. This is how aggregation buffers with variable-length fields
    * are updated, as such fields cannot be changed in place: the buffer is overwritten when the
@@ -191,7 +231,15 @@ public final class UnsafeFixedWidthAggregationMap {
    */
   public UnsafeRow replaceAggregationBuffer(UnsafeRow newBuffer) {
     final BytesToBytesMap.Location loc = currentLocation;
-    if (!loc.replaceValue(
+    if (pendingKey != null) {
+      final UnsafeRow key = pendingKey;
+      if (!loc.append(
+          key.getBaseObject(), key.getBaseOffset(), key.getSizeInBytes(),
+          newBuffer.getBaseObject(), newBuffer.getBaseOffset(), newBuffer.getSizeInBytes())) {
+        return null;
+      }
+      pendingKey = null;
+    } else if (!loc.replaceValue(
         newBuffer.getBaseObject(), newBuffer.getBaseOffset(), newBuffer.getSizeInBytes())) {
       return null;
     }

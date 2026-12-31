@@ -311,7 +311,7 @@ class TungstenAggregationIterator(
         val groupingKey = groupingProjection.apply(newInput)
         var buffer: UnsafeRow = null
         if (i < fallbackStartsAt._2) {
-          buffer = hashMap.getAggregationBufferFromUnsafeRow(groupingKey)
+          buffer = lookupBuffer(groupingKey)
         }
         if (buffer == null) {
           // The map is full and would normally spill. Adaptive partial aggregation may instead
@@ -333,7 +333,7 @@ class TungstenAggregationIterator(
             nextCheckRow = minRows
             checkKeys = 0L
             windowKeys = 0L
-            buffer = hashMap.getAggregationBufferFromUnsafeRow(groupingKey)
+            buffer = lookupBuffer(groupingKey)
             if (buffer == null) {
               // failed to allocate the first page
               throw QueryExecutionErrors.aggregateOutOfMemoryError()
@@ -351,7 +351,7 @@ class TungstenAggregationIterator(
             nextCheckRow = minRows
             checkKeys = 0L
             windowKeys = 0L
-            buffer = hashMap.getAggregationBufferFromUnsafeRow(groupingKey)
+            buffer = lookupBuffer(groupingKey)
             if (buffer == null || processReplacingRow(buffer, newInput, inMap = true) == null) {
               throw QueryExecutionErrors.aggregateOutOfMemoryError()
             }
@@ -379,6 +379,15 @@ class TungstenAggregationIterator(
 
         switchToSortBasedAggregation()
       }
+    }
+  }
+
+  // The buffer of a group in the hash map, see UnsafeFixedWidthAggregationMap.
+  private def lookupBuffer(groupingKey: UnsafeRow): UnsafeRow = {
+    if (replacingFunction.isEmpty) {
+      hashMap.getAggregationBufferFromUnsafeRow(groupingKey)
+    } else {
+      hashMap.getAggregationBufferForReplace(groupingKey)
     }
   }
 

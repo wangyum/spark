@@ -22,93 +22,96 @@ import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.types._
 
 /**
- * Returns `row` of the first input row of a group in the sort order given by `orderKeys`,
- * `ascending` and `nullsFirst`, i.e. the row that `row_number() OVER (PARTITION BY group ORDER BY
- * orderKeys)` numbers 1. Rows that tie on all order keys are picked arbitrarily.
+ * Returns, as a struct, the first `numOutput` of `values` of the first input row of a group in
+ * the sort order given by the `values` at `orderOrdinals`, `ascending` and `nullsFirst`, i.e. the
+ * row that `row_number() OVER (PARTITION BY group ORDER BY ...)` numbers 1. Rows that tie on all
+ * order keys are picked arbitrarily.
  *
- * It is an internal function, produced by `RewriteWindowTopOneToAggregate`.
+ * It is an internal function, produced by `RewriteWindowTopOneToAggregate`: `values` are the
+ * columns of the row to return, followed by the order key expressions that are not among them.
  *
- * The aggregation buffer holds the current best order keys, one slot each, the best `row` and a
- * flag telling whether any row has been seen.
+ * The aggregation buffer has a slot for each of `values`, holding the best row so far, and a flag
+ * telling whether any row has been seen. Neither the first row of a group nor the buffers of a
+ * partial aggregation are stored in a struct, so that nothing is stored twice.
  */
 case class TopOne(
-    row: Expression,
-    orderKeys: Seq[Expression],
+    values: Seq[Expression],
+    orderOrdinals: Seq[Int],
     ascending: Seq[Boolean],
-    nullsFirst: Seq[Boolean])
+    nullsFirst: Seq[Boolean],
+    numOutput: Int)
   extends ReplacingBufferAggregate {
-  require(orderKeys.nonEmpty && orderKeys.length == ascending.length &&
-    orderKeys.length == nullsFirst.length)
+  require(orderOrdinals.nonEmpty && orderOrdinals.length == ascending.length &&
+    orderOrdinals.length == nullsFirst.length && numOutput <= values.length)
 
-  override def children: Seq[Expression] = row +: orderKeys
+  override def children: Seq[Expression] = values
 
   override def nullable: Boolean = true
 
-  override def dataType: DataType = row.dataType
+  override def dataType: DataType = StructType(values.take(numOutput).zipWithIndex.map {
+    case (v, i) => StructField(s"c$i", v.dataType, v.nullable)
+  })
 
   override def prettyName: String = "top_one"
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    orderKeys.iterator.map(k => TypeUtils.checkForOrderingExpr(k.dataType, prettyName))
+    orderOrdinals.iterator.map(i => TypeUtils.checkForOrderingExpr(values(i).dataType, prettyName))
       .find(_.isFailure).getOrElse(TypeCheckResult.TypeCheckSuccess)
   }
 
-  private lazy val bestKeys = orderKeys.zipWithIndex.map { case (k, i) =>
-    AttributeReference(s"bestKey$i", k.dataType)()
+  private lazy val best = values.zipWithIndex.map { case (v, i) =>
+    AttributeReference(s"best$i", v.dataType, v.nullable)()
   }
-  private lazy val bestRow = AttributeReference("bestRow", row.dataType)()
   private lazy val hasRow = AttributeReference("hasRow", BooleanType, nullable = false)()
 
-  override lazy val aggBufferAttributes: Seq[AttributeReference] =
-    bestKeys ++ Seq(bestRow, hasRow)
+  override lazy val aggBufferAttributes: Seq[AttributeReference] = best :+ hasRow
 
   override lazy val initialValues: Seq[Expression] =
-    bestKeys.map(k => Literal.create(null, k.dataType)) ++
-      Seq(Literal.create(null, row.dataType), Literal(false))
+    values.map(v => Literal.create(null, v.dataType)) :+ Literal(false)
 
-  /** Whether the key vector `a` sorts strictly before the key vector `b`. */
+  /** Whether the order keys of `a` sort strictly before those of `b`, both rows of values. */
   private def before(a: Seq[Expression], b: Seq[Expression]): Expression = {
-    def lt(i: Int): Expression = {
-      val cmp = if (ascending(i)) LessThan(a(i), b(i)) else GreaterThan(a(i), b(i))
-      if (nullsFirst(i)) {
-        Or(And(IsNull(a(i)), IsNotNull(b(i))), And(And(IsNotNull(a(i)), IsNotNull(b(i))), cmp))
+    def lt(k: Int): Expression = {
+      val x = a(orderOrdinals(k))
+      val y = b(orderOrdinals(k))
+      val cmp = if (ascending(k)) LessThan(x, y) else GreaterThan(x, y)
+      val bothPresent = And(IsNotNull(x), IsNotNull(y))
+      if (nullsFirst(k)) {
+        Or(And(IsNull(x), IsNotNull(y)), And(bothPresent, cmp))
       } else {
-        Or(And(IsNotNull(a(i)), IsNull(b(i))), And(And(IsNotNull(a(i)), IsNotNull(b(i))), cmp))
+        Or(And(IsNotNull(x), IsNull(y)), And(bothPresent, cmp))
       }
     }
-    (orderKeys.indices.reverse).foldLeft[Expression](Literal(false)) { (rest, i) =>
-      if (i == orderKeys.length - 1) lt(i) else Or(lt(i), And(EqualNullSafe(a(i), b(i)), rest))
+    val last = orderOrdinals.length - 1
+    (0 until last).reverse.foldLeft(lt(last)) { (rest, k) =>
+      val x = a(orderOrdinals(k))
+      val y = b(orderOrdinals(k))
+      Or(lt(k), And(EqualNullSafe(x, y), rest))
     }
   }
 
-  private lazy val takeInput: Expression =
-    Or(Not(hasRow), before(orderKeys, bestKeys))
+  private lazy val takeInput: Expression = Or(Not(hasRow), before(values, best))
 
   override lazy val updateExpressions: Seq[Expression] =
-    bestKeys.zip(orderKeys).map { case (b, k) => If(takeInput, k, b) } ++
-      Seq(If(takeInput, row, bestRow), Or(takeInput, hasRow))
+    best.zip(values).map { case (b, v) => If(takeInput, v, b) } :+ Or(takeInput, hasRow)
 
-  private lazy val rightKeys = bestKeys.map(_.right)
-  private lazy val leftKeys = bestKeys.map(_.left)
   private lazy val takeRight: Expression =
-    And(hasRow.right, Or(Not(hasRow.left), before(rightKeys, leftKeys)))
+    And(hasRow.right, Or(Not(hasRow.left), before(best.map(_.right), best.map(_.left))))
 
   override lazy val mergeExpressions: Seq[Expression] =
-    bestKeys.map(b => If(takeRight, b.right, b.left)) ++
-      Seq(If(takeRight, bestRow.right, bestRow.left), Or(hasRow.left, hasRow.right))
+    best.map(b => If(takeRight, b.right, b.left)) :+ Or(hasRow.left, hasRow.right)
 
   override lazy val updateReplaceCondition: Expression = takeInput
 
-  override lazy val updateReplaceExpressions: Seq[Expression] =
-    orderKeys ++ Seq(row, Literal(true))
+  override lazy val updateReplaceExpressions: Seq[Expression] = values :+ Literal(true)
 
   override lazy val mergeReplaceCondition: Expression = takeRight
 
-  override lazy val mergeReplaceExpressions: Seq[Expression] =
-    rightKeys ++ Seq(bestRow.right, Literal(true))
+  override lazy val mergeReplaceExpressions: Seq[Expression] = best.map(_.right) :+ Literal(true)
 
-  override lazy val evaluateExpression: Expression = bestRow
+  override lazy val evaluateExpression: Expression = CreateNamedStruct(
+    best.take(numOutput).zipWithIndex.flatMap { case (b, i) => Seq(Literal(s"c$i"), b) })
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): TopOne =
-    copy(row = newChildren.head, orderKeys = newChildren.tail)
+    copy(values = newChildren)
 }

@@ -6425,6 +6425,15 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val TOP_ONE_SORTED_PARTIAL_OUTPUT =
+    buildConf("spark.sql.execution.topOne.sortedPartialOutput.enabled")
+      .internal()
+      .doc("When true, the partial hash aggregation of the `TopOne` aggregate emits its groups " +
+        "sorted by grouping key, which compresses better in the shuffle.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(true)
+
   val WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED =
     buildConf("spark.sql.execution.windowGroupLimitHashPartial.enabled")
       .internal()
