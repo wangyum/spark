@@ -376,9 +376,9 @@ abstract class HashWindowGroupLimitSuiteBase
 
   test("Adaptive bypass, overflow into the sorter, and early LIMIT termination") {
     withTempView("uniq_t", "thrash_t") {
-      // 50,000 unique keys: neither of the first two 10,000-row windows shows any compaction
-      // (the second does not improve on the first), so hashing is bypassed at row 20,000 and the
-      // remaining 30,000 rows are passed through.
+      // 50,000 unique keys: none of the first four 10,000-row windows shows any compaction (the
+      // fourth does not improve on the first, three windows earlier), so hashing is bypassed at
+      // row 40,000 and the remaining 10,000 rows are passed through.
       spark.range(0, 50000, 1, 1)
         .select($"id".as("k"), ($"id" * 2).as("ts"), $"id".cast("string").as("payload"))
         .createOrReplaceTempView("uniq_t")
@@ -396,8 +396,8 @@ abstract class HashWindowGroupLimitSuiteBase
       assert(partial.mode == PartialHash)
       assert(partial.metrics("numFlushes").value == 1L,
         "Expected 1 flush followed by adaptive pass-through for all-unique keys")
-      assert(partial.metrics("numPassthroughRows").value == 30000L,
-        "Expected the rows after the second ineffective window to be passed through")
+      assert(partial.metrics("numPassthroughRows").value == 10000L,
+        "Expected the rows after the fourth ineffective window to be passed through")
 
       // Overflow: the working set (20,000 keys, each seen twice) exceeds a tight maxBytes, so
       // the hash table fills up. The first table collapses almost nothing (each of its keys is
@@ -547,9 +547,9 @@ abstract class HashWindowGroupLimitSuiteBase
       // only crosses minCompaction on the third periodic check here, not the first or second
       // (worked out from the exact exponential formula: with minRows = 5000 and 200000 keys, the
       // expected new-entries-per-window at checks 1/2/3 are ~4938/4817/4703, giving ratios of
-      // ~1.013/1.038/1.063). Giving each ineffective window another chance exactly as long as it
-      // keeps measurably improving on the last one (see HashTop1LimitIterator.lastWindowRatio)
-      // lets this case reach its real, good compaction instead of bypassing before it gets there.
+      // ~1.013/1.038/1.063). Giving each ineffective window another chance exactly as long as its
+      // ratio keeps rising over the last few (see HashTop1LimitIterator.recentRatios) lets this
+      // case reach its real, good compaction instead of bypassing before it gets there.
       // minRows is large enough here that the per-window entry counts are not noticeably noisy
       // from one real xxhash64 draw to another, so the three ratios above reliably show up in
       // that same increasing order.
@@ -571,9 +571,9 @@ abstract class HashWindowGroupLimitSuiteBase
         "Expected the hash map to converge to real compaction rather than bypass")
 
       // Genuinely unbounded keys (every row distinct) must still bypass promptly: the windowed
-      // ratio is exactly 1.0 every check and never improves, so patience runs out at the second
-      // one, same as before this improving-window patience was added.
-      spark.range(0, 12000, 1, 1)
+      // ratio is exactly 1.0 every check and never rises, so patience runs out at the fourth one,
+      // the first that has a window three windows earlier to compare with (20,000 rows here).
+      spark.range(0, 30000, 1, 1)
         .select($"id".as("k"), $"id".as("ts"), $"id".cast("string").as("payload"))
         .createOrReplaceTempView("unbounded_t")
 
@@ -1005,6 +1005,44 @@ abstract class HashWindowGroupLimitSuiteBase
         assert(partials.nonEmpty && partials.forall(_.mode == Partial),
           s"Expected the sort-based Partial for:\n$q\n${df.queryExecution.executedPlan}")
       }
+    }
+  }
+
+  test("Adaptive bypass is not triggered by the noise in the ratios of a wide key space") {
+    val kAttr = AttributeReference("k", LongType)()
+    val tsAttr = AttributeReference("ts", IntegerType)()
+    val output = Seq(kAttr, tsAttr)
+    val proj = UnsafeProjection.create(Array[DataType](LongType, IntegerType))
+    // 2M possible keys, so the first windows of 10,000 rows hardly repeat a key and the ratio of
+    // a window rises by only about 0.005 from one window to the next, which the random number of
+    // new keys in a window can undo: it must not read as keys that never repeat.
+    (1 to 20).foreach { seed =>
+      val rnd = new java.util.Random(seed)
+      val rows = Seq.fill(250000) {
+        proj(InternalRow(rnd.nextInt(2000000).toLong, rnd.nextInt(1000))).copy()
+      }
+      val memMgr = new TestMemoryManager(new SparkConf())
+      val tmm = new TaskMemoryManager(memMgr, 0L)
+      val tc = new TaskContextImpl(0, 0, 0, 0L, 0, 0, tmm, new java.util.Properties(), null)
+      val passthrough = new SQLMetric("sum")
+      val iter = new HashTop1LimitIterator(
+        rows.iterator,
+        output,
+        Seq(kAttr),
+        Seq(SortOrder(tsAttr, Descending)),
+        tc,
+        maxBytes = Long.MaxValue,
+        minRows = 10000L,
+        minCompaction = 1.05,
+        numOutputRows = null,
+        numFlushes = null,
+        numPassthroughRows = passthrough,
+        peakMemory = null)
+      TaskContext.setTaskContext(tc)
+      try iter.foreach(_ => ()) finally TaskContext.unset()
+      tc.markTaskCompleted(None)
+      assert(tmm.cleanUpAllAllocatedMemory() == 0L, "Expected no leaked memory")
+      assert(passthrough.value == 0L, s"Hashing was bypassed with seed $seed")
     }
   }
 

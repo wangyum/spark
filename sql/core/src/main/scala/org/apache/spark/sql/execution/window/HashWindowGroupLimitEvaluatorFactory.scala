@@ -724,8 +724,8 @@ private[window] final class SemanticGenericTop1Map(
  *
  * Hashing is adaptive in the way `TungstenAggregationIterator` is: every `minRows` rows, the
  * compaction of the most recent `minRows`-row window (rows per new distinct key) is compared with
- * `minCompaction`. A window below it is tolerated while its ratio keeps improving on the previous
- * window's (see `lastWindowRatio`), because a key space wider than `minRows` looks ineffective
+ * `minCompaction`. A window below it is tolerated while its ratio keeps rising over the last few
+ * windows' (see `recentRatios`), because a key space wider than `minRows` looks ineffective
  * at first; otherwise the remaining rows bypass the map and are passed through, and the final
  * stage reduces them. Every `reprobeRows` pass-through rows hashing gets another chance.
  */
@@ -765,12 +765,16 @@ private[window] final class HashTop1LimitIterator(
   private var checkEntries: Long = 0L
   // The window size `reprobeRows` is derived from; at least one row when `minRows = 0`.
   private val flushCheckMinRows: Long = math.max(minRows, 1L)
-  // The ratio of the last periodic window when it fell short of `minCompaction`, else negative
-  // infinity. A window below `minCompaction` is only bypassed if it also fails to improve on the
-  // previous one: for a key space wider than `minRows` the first windows look as ineffective as
-  // unbounded keys would, but their ratio keeps rising (the rate of new keys declines as more of
-  // the space is seen), while for unbounded keys it stays flat.
-  private var lastWindowRatio: Double = Double.NegativeInfinity
+  // The ratios of the last periodic windows that fell short of `minCompaction`, in a ring of
+  // `RATIO_LAG` slots, and how many such windows there have been in a row. A window below
+  // `minCompaction` is only bypassed if its ratio also fails to rise over that of the window
+  // `RATIO_LAG` windows earlier: for a key space wider than `minRows` the first windows look as
+  // ineffective as unbounded keys would, but their ratio keeps rising (the rate of new keys
+  // declines as more of the space is seen), while for unbounded keys it stays flat. It is not
+  // compared with the previous window, as the number of new keys in a window is random and the
+  // rise from one window to the next can be smaller than that noise on a wide key space.
+  private val recentRatios = new Array[Double](RATIO_LAG)
+  private var numRecentRatios: Int = 0
 
   // Resets the epoch-scoped counters above, both when the map fills up and a new epoch starts and
   // when a re-probe gives hashing another chance. `bypass` and `passthroughRowsSinceProbe` are
@@ -779,7 +783,7 @@ private[window] final class HashTop1LimitIterator(
     processedRows = 0L
     nextCheckRow = minRows
     checkEntries = 0L
-    lastWindowRatio = Double.NegativeInfinity
+    numRecentRatios = 0
   }
 
   // Rows retained per entry over the window being judged; `Double.PositiveInfinity` when the
@@ -1036,12 +1040,21 @@ private[window] final class HashTop1LimitIterator(
       }
       processedRows += 1L
       // Periodic check: if the hash map is not collapsing enough rows over the most recent
-      // `minRows`-row window, and that window's own ratio isn't at least an improvement on the
-      // last ineffective window's (see `lastWindowRatio`), bypass it for the rest of the input.
+      // `minRows`-row window, and that window's own ratio isn't at least an improvement on that
+      // of the ineffective window `RATIO_LAG` windows earlier (see `recentRatios`), bypass it for
+      // the rest of the input.
       if (input.hasNext && processedRows == nextCheckRow) {
         val ratio = windowRatio(minRows, map.numEntries - checkEntries)
-        if (ratio >= minCompaction || ratio > lastWindowRatio) {
-          lastWindowRatio = if (ratio >= minCompaction) Double.NegativeInfinity else ratio
+        val effective = ratio >= minCompaction
+        val slot = numRecentRatios % RATIO_LAG
+        val improving = numRecentRatios < RATIO_LAG || ratio > recentRatios(slot)
+        if (effective) {
+          numRecentRatios = 0
+        } else {
+          recentRatios(slot) = ratio
+          numRecentRatios += 1
+        }
+        if (effective || improving) {
           nextCheckRow += minRows
           checkEntries = map.numEntries
         } else {
@@ -1099,6 +1112,8 @@ private[window] object HashTop1LimitIterator {
   // Enough for the sorter's pointer array and a first page of a few MB; it makes do with a
   // partial page, and spills itself when it later needs more than the table leaves it.
   private val SORTER_RESERVE_BYTES: Long = 5L << 20
+  // How many windows earlier the window that fell short of `minCompaction` is compared with.
+  private val RATIO_LAG: Int = 3
   // Rows per entry a full map must have collapsed for the next epoch to keep hashing.
   private val OVERFLOW_MIN_RATIO: Double = 2.0
   // Bounded so `newCap * longsPerSlot` stays within Int.MaxValue / 8 bytes.

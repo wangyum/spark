@@ -6449,8 +6449,9 @@ object SQLConf {
         "periodic evaluation. The compaction ratio is the rows processed over the evaluated " +
         "window divided by the new distinct partition keys added over that same window. A " +
         "window below this value does not by itself bypass hashing: it is tolerated as long " +
-        "as it improves on the previous such window, and only bypasses once a window neither " +
-        "clears this value nor improves on the last one that didn't. Bypassed rows are passed " +
+        "as its ratio keeps rising over the last few such windows, and only bypasses once a " +
+        "window neither clears this value nor rises over the one a few windows earlier. " +
+        "Bypassed rows are passed " +
         "through and hashing is periodically re-probed. A larger value bypasses more " +
         "aggressively.")
       .version("4.5.0")
