@@ -197,7 +197,6 @@ abstract class HashWindowGroupLimitSuiteBase
     val expected = withSQLConf(hashConf -> "false") { sql(q).collect().toSeq }
     withSQLConf(
         hashConf -> "true",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.SHUFFLE_PARTITIONS.key -> "1",
         testMaxBytesKey -> "256k") {
@@ -207,13 +206,13 @@ abstract class HashWindowGroupLimitSuiteBase
       val limits = collectLimits(plan)
       assert(limits.exists(_.mode == PartialHash) && limits.exists(_.mode == FinalHash),
         plan.toString)
-      assert(limits.forall(_.metrics("numTasksFallBacked").value == 0L),
+      assert(limits.forall(_.metrics("numTasksSpilled").value == 0L),
         s"Expected arena compaction to avoid spilling, got metrics: " +
-          limits.map(l => s"${l.mode}: ${l.metrics("numTasksFallBacked").value}").mkString(", "))
+          limits.map(l => s"${l.mode}: ${l.metrics("numTasksSpilled").value}").mkString(", "))
     }
   }
 
-  test("spill and sort-merge fallback for both PartialHash and FinalHash") {
+  test("spill and Grace-Hash / sort fallback for both PartialHash and FinalHash") {
     val q =
       """SELECT * FROM (
         |  SELECT id % 3000 AS k, (id * 7919) % 100003 AS v, repeat(cast(id AS string), 8) AS s,
@@ -223,7 +222,6 @@ abstract class HashWindowGroupLimitSuiteBase
     val expected = withSQLConf(hashConf -> "false") { sql(q).collect().toSeq }
     withSQLConf(
         hashConf -> "true",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.SHUFFLE_PARTITIONS.key -> "1",
         testMaxBytesKey -> "192k") {
@@ -232,11 +230,11 @@ abstract class HashWindowGroupLimitSuiteBase
       val limits = collectLimits(df.queryExecution.executedPlan)
       val partial = limits.find(_.mode == PartialHash).get
       val finalOp = limits.find(_.mode == FinalHash).get
-      assert(partial.metrics("numTasksFallBacked").value > 0L)
-      assert(finalOp.metrics("numTasksFallBacked").value > 0L)
+      assert(partial.metrics("numTasksSpilled").value > 0L)
+      assert(finalOp.metrics("numTasksSpilled").value > 0L)
     }
 
-    // Fixed-width schema spill exercises inline BytesToBytesMap + UnsafeKVExternalSorter merge.
+    // Fixed-width schema spill exercises inline BytesToBytesMap + Grace-Hash spill.
     val fixedWidthSpillQuery =
       """SELECT k, v, w FROM (
         |  SELECT id % 4000 AS k, (id * 7919) % 100003 AS v, id AS w,
@@ -248,17 +246,16 @@ abstract class HashWindowGroupLimitSuiteBase
     }
     withSQLConf(
         hashConf -> "true",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.SHUFFLE_PARTITIONS.key -> "1",
         testMaxBytesKey -> "192k") {
       val df = sql(fixedWidthSpillQuery)
       checkAnswer(df, fixedExpected)
       val limits = collectLimits(df.queryExecution.executedPlan)
-      assert(limits.forall(_.metrics("numTasksFallBacked").value > 0L))
+      assert(limits.forall(_.metrics("numTasksSpilled").value > 0L))
     }
 
-    // Single row larger than testMaxBytes falls back directly to external sorter.
+    // Single row larger than testMaxBytes and single-key skew jump directly to external sort.
     val bigRowQuery =
       """SELECT k, substr(s, 1, 5) FROM (
         |  SELECT id % 5 AS k, id AS v, repeat(cast(id % 10 AS string), 100000) AS s,
@@ -268,14 +265,30 @@ abstract class HashWindowGroupLimitSuiteBase
     val bigExpected = withSQLConf(hashConf -> "false") { sql(bigRowQuery).collect().toSeq }
     withSQLConf(
         hashConf -> "true",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.SHUFFLE_PARTITIONS.key -> "2",
         testMaxBytesKey -> "64k") {
       val df = sql(bigRowQuery)
       checkAnswer(df, bigExpected)
       val limits = collectLimits(df.queryExecution.executedPlan)
-      assert(limits.forall(_.metrics("numTasksFallBacked").value > 0L))
+      assert(limits.forall(_.metrics("numTasksSpilled").value > 0L))
+    }
+
+    // Single-key skew with limit = 10 wide rows exceeding memory exercises zero-progress fallback.
+    val skewKeyQuery =
+      """SELECT k, v, length(s), rn FROM (
+        |  SELECT 1L AS k, id AS v, repeat('a', 16000) AS s,
+        |    row_number() OVER (PARTITION BY 1L ORDER BY id DESC) rn
+        |  FROM range(30)
+        |) WHERE rn <= 10""".stripMargin
+    val skewExpected = withSQLConf(hashConf -> "false") { sql(skewKeyQuery).collect().toSeq }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        testMaxBytesKey -> "64k") {
+      val df = sql(skewKeyQuery)
+      checkAnswer(df, skewExpected)
     }
   }
 }
@@ -300,7 +313,6 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
     Seq("", "96k").foreach { cap =>
       withSQLConf(
           hashConf -> "true",
-          SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
           testMaxBytesKey -> cap) {
         val df = sql(q)
@@ -372,13 +384,12 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
     val expectedSpillK = withSQLConf(hashConf -> "false") { sql(spillK).collect().toSeq }
     withSQLConf(
         hashConf -> "true",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         testMaxBytesKey -> "192k") {
       val df = sql(spillK)
       checkAnswer(df, expectedSpillK)
       val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
-      assert(partial.metrics("numTasksFallBacked").value > 0L)
+      assert(partial.metrics("numTasksSpilled").value > 0L)
       assert(partial.metrics("spillSize").value > 0L)
     }
   }
@@ -471,9 +482,8 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
     }
   }
 
-  test("adaptive partial bypass fires independently of aggregate adaptive conf") {
+  test("adaptive partial bypass fires accurately for K=1 and K>1 using surviving row ratio") {
     val minRows = SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key
-    val adaptiveConf = SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key
     val uniqueQuery =
       """SELECT k, v FROM (
         |  SELECT id AS k, id * 3 AS v,
@@ -486,6 +496,14 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         |    row_number() OVER (PARTITION BY id % 20 ORDER BY id * 3 DESC) rn
         |  FROM (SELECT /*+ REPARTITION(4) */ * FROM range(20000))
         |) WHERE rn = 1""".stripMargin
+    // limit = 50 with only 10 rows per group -> 0 rows eliminated (true compaction 1.0x), so
+    // adaptive partial bypass MUST fire even though processedRows / numKeys = 10 >> 1.02.
+    val topKNoReductionQuery =
+      """SELECT k, v, rn FROM (
+        |  SELECT id % 2000 AS k, id * 3 AS v,
+        |    row_number() OVER (PARTITION BY id % 2000 ORDER BY id * 3 DESC) rn
+        |  FROM (SELECT /*+ REPARTITION(2) */ * FROM range(20000))
+        |) WHERE rn <= 50""".stripMargin
 
     withSQLConf(
         hashConf -> "true",
@@ -504,17 +522,15 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         collectLimits(lowDf.queryExecution.executedPlan).find(_.mode == PartialHash).get
       assert(lowPartial.metrics("numPassthroughRows").value == 0L)
 
-      withSQLConf(adaptiveConf -> "false") {
-        val noBypassDf = sql(uniqueQuery)
-        assert(noBypassDf.collect().length == 20000)
-        val noBypassPartial =
-          collectLimits(noBypassDf.queryExecution.executedPlan).find(_.mode == PartialHash).get
-        assert(noBypassPartial.metrics("numPassthroughRows").value == 0L)
-      }
+      val topKDf = sql(topKNoReductionQuery)
+      assert(topKDf.collect().length == 20000)
+      val topKPartial =
+        collectLimits(topKDf.queryExecution.executedPlan).find(_.mode == PartialHash).get
+      assert(topKPartial.metrics("numPassthroughRows").value > 0L)
     }
   }
 
-  test("exhausted TaskMemoryManager Grace-Hash spills cleanly for K=1 and K=5 without leaks") {
+  test("exhausted TaskMemoryManager Grace-Hash spills cleanly for K=1, K=5, and K=50 heap") {
     val kAttr = AttributeReference("k", LongType, nullable = false)()
     val vAttr = AttributeReference("v", LongType, nullable = false)()
     val sAttr = AttributeReference("s", StringType, nullable = false)()
@@ -532,7 +548,7 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
       rowProj.apply(r).copy()
     }
 
-    Seq((1, false), (1, true), (5, false)).foreach { case (limitK, isPartial) =>
+    Seq((1, false), (1, true), (5, false), (50, false)).foreach { case (limitK, isPartial) =>
       val expected = inputRows.groupBy(_.getLong(0)).map { case (k, rs) =>
         k -> rs.sortBy(r => -r.getLong(1)).take(limitK)
           .map(r => (r.getLong(0), r.getLong(1), r.getUTF8String(2).toString)).toSet
@@ -557,13 +573,12 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         val numOut = SQLMetrics.createMetric(sparkContext, "out")
         val peak = SQLMetrics.createSizeMetric(sparkContext, "peak")
         val spill = SQLMetrics.createSizeMetric(sparkContext, "spill")
-        val fallback = SQLMetrics.createMetric(sparkContext, "fallback")
+        val spilledTasks = SQLMetrics.createMetric(sparkContext, "spilledTasks")
         val pass = SQLMetrics.createMetric(sparkContext, "pass")
-        val helper = new HashTopNCodegenHelper(
-          layout, limitK, isPartial = isPartial, adaptivePartialEnabled = false,
-          minRows = 100000L, testMaxBytes = Long.MaxValue)
+        val cfg = HashTopNConfig(
+          layout, limitK, isPartial = isPartial, minRows = 1000000L, testMaxBytes = Long.MaxValue)
         val iter = new HashTopNLimitIterator(
-          inputRows.iterator, helper, tc, numOut, peak, spill, fallback, pass)
+          inputRows.iterator, cfg, tc, numOut, peak, spill, spilledTasks, pass)
         val got = iter.map { r =>
           (r.getLong(0), r.getLong(1), r.getUTF8String(2).toString)
         }.toVector.groupBy(_._1).map { case (k, rs) => k -> rs.toSet }
@@ -571,7 +586,7 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         got.foreach { case (k, rs) =>
           assert(expected(k) == rs, s"Mismatch for k=$k limit=$limitK")
         }
-        assert(fallback.value == 1L)
+        assert(spilledTasks.value == 1L)
         assert(spill.value > 0L)
         assert(tmm.cleanUpAllAllocatedMemory() == 0L)
       } finally {
@@ -701,6 +716,142 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         val limits = collectLimits(df.queryExecution.executedPlan)
         assert(limits.exists(_.mode == PartialGrouped), df.queryExecution.executedPlan.toString)
       }
+    }
+
+    // 4. DESC and permuted key orderings use FinalGrouped + streaming LIMIT stops early.
+    val descGrouped =
+      """SELECT k, v, s FROM (
+        |  SELECT k, v, s, row_number() OVER (PARTITION BY k ORDER BY v DESC, s ASC) rn
+        |  FROM (
+        |    SELECT /*+ REPARTITION(4, k) */ id % 50 AS k, (id * 7919) % 10007 AS v,
+        |      concat('p-', cast(id AS string)) AS s
+        |    FROM range(3000)
+        |    SORT BY k DESC
+        |  )
+        |) WHERE rn = 1""".stripMargin
+    val descExpected = withSQLConf(hashConf -> "false") { sql(descGrouped).collect().toSeq }
+    withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = sql(descGrouped)
+      assert(df.collect().sortBy(_.getLong(0)).toSeq == descExpected.sortBy(_.getLong(0)))
+      val limits = collectLimits(df.queryExecution.executedPlan)
+      assert(limits.size == 1 && limits.head.mode == FinalGrouped,
+        df.queryExecution.executedPlan.toString)
+    }
+
+    val permutedGrouped =
+      """SELECT k1, k2, v FROM (
+        |  SELECT k1, k2, v, row_number() OVER (PARTITION BY k1, k2 ORDER BY v DESC) rn
+        |  FROM (
+        |    SELECT /*+ REPARTITION(4, k1, k2) */ id % 10 AS k1, (id div 10) % 10 AS k2,
+        |      (id * 7919) % 10007 AS v
+        |    FROM range(3000)
+        |    SORT BY k2 DESC, k1 ASC
+        |  )
+        |) WHERE rn = 1""".stripMargin
+    val permExpected = withSQLConf(hashConf -> "false") { sql(permutedGrouped).collect().toSeq }
+    withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = sql(permutedGrouped)
+      assert(df.collect().sortBy(r => (r.getLong(0), r.getLong(1))).toSeq ==
+        permExpected.sortBy(r => (r.getLong(0), r.getLong(1))))
+      val limits = collectLimits(df.queryExecution.executedPlan)
+      assert(limits.size == 1 && limits.head.mode == FinalGrouped,
+        df.queryExecution.executedPlan.toString)
+    }
+
+    // Streaming LIMIT above FinalGrouped stops reading early instead of scanning all rows.
+    withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val limited = sql(
+        """SELECT k, v FROM (
+          |  SELECT id AS k, xxhash64(id) AS v,
+          |    row_number() OVER (PARTITION BY id ORDER BY xxhash64(id) DESC) rn
+          |  FROM range(0, 50000, 1, 1)
+          |) WHERE rn = 1 LIMIT 5""".stripMargin)
+      assert(limited.collect().length == 5)
+      val grouped = collectLimits(limited.queryExecution.executedPlan).find(_.mode == FinalGrouped)
+      assert(grouped.isDefined)
+      assert(grouped.get.metrics("numOutputRows").value <= 5L)
+    }
+  }
+
+  test("exact-prefix tie handling across nullable Long boundary values, Double, and Decimal") {
+    val minLong = java.lang.Long.valueOf(Long.MinValue)
+    val maxLong = java.lang.Long.valueOf(Long.MaxValue)
+    val rows = Seq[(Int, java.lang.Long, java.lang.Double, BigDecimal, String)](
+      (1, null, null, null, "null-1"),
+      (1, minLong, Double.NegativeInfinity, BigDecimal("-99.99"), "a"),
+      (1, minLong, Double.NegativeInfinity, BigDecimal("-99.99"), "b"),
+      (1, maxLong, Double.PositiveInfinity, BigDecimal("99.99"), "c"),
+      (1, maxLong, Double.NaN, BigDecimal("99.99"), "d"),
+      (1, java.lang.Long.valueOf(0L), -0.0d, BigDecimal("0.00"), "e"),
+      (1, java.lang.Long.valueOf(0L), 0.0d, BigDecimal("0.00"), "f"),
+      (2, java.lang.Long.valueOf(42L), Double.NaN, BigDecimal("1.23"), "g"),
+      (2, java.lang.Long.valueOf(42L), Double.NaN, BigDecimal("1.23"), "h"),
+      (2, null, null, null, "null-2")
+    )
+    rows.toDF("k", "lv", "dv", "decv", "tag").repartition(2).createOrReplaceTempView("ties_t")
+
+    Seq("lv ASC NULLS FIRST", "lv ASC NULLS LAST", "lv DESC NULLS FIRST", "lv DESC NULLS LAST",
+      "dv ASC NULLS FIRST", "dv DESC NULLS LAST", "decv DESC NULLS LAST").foreach { ord =>
+      Seq(1, 3).foreach { k =>
+        // Compare projected order column (deterministic even across ties) for K=1 and K=3.
+        val col = ord.split(" ").head
+        val q =
+          s"""SELECT k, $col FROM (
+             |  SELECT k, $col, row_number() OVER (PARTITION BY k ORDER BY $ord) rn
+             |  FROM ties_t
+             |) WHERE rn <= $k""".stripMargin
+        val expected = withSQLConf(hashConf -> "false") { sql(q).collect().toSeq }
+        withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+          checkAnswer(sql(q), expected)
+        }
+      }
+    }
+  }
+
+  test("AQE SMJ-to-SHJ conversion stays FinalHash while kept SMJ upgrades to FinalGrouped") {
+    val left = spark.range(0, 2000, 1, 4).selectExpr("id % 200 AS k", "id AS lv")
+    val right = spark.range(0, 2000, 1, 4).selectExpr("id % 200 AS k", "(id * 17) % 997 AS rv")
+    left.createOrReplaceTempView("aqe_l")
+    right.createOrReplaceTempView("aqe_r")
+
+    // 1. Forced SortMergeJoin preserves k ASC -> upgrades to FinalGrouped with no extra sort.
+    val smjQ =
+      """SELECT k, lv, rv FROM (
+        |  SELECT /*+ MERGE(r) */ l.k, l.lv, r.rv,
+        |    row_number() OVER (PARTITION BY l.k ORDER BY r.rv DESC, l.lv DESC) rn
+        |  FROM aqe_l l JOIN aqe_r r ON l.k = r.k
+        |) WHERE rn = 1""".stripMargin
+    val smjExpected = withSQLConf(hashConf -> "false") { sql(smjQ).collect().toSeq }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      val df = sql(smjQ)
+      checkAnswer(df, smjExpected)
+      val limits = collectLimits(df.queryExecution.executedPlan)
+      assert(limits.exists(_.mode == FinalGrouped), df.queryExecution.executedPlan.toString)
+    }
+
+    // 2. AQE ConvertSortMergeJoinToShuffledHashJoin drops SMJ ordering -> stays FinalHash with
+    // ZERO SortExecs inserted!
+    val shjQ =
+      """SELECT k, lv, rv FROM (
+        |  SELECT l.k, l.lv, r.rv,
+        |    row_number() OVER (PARTITION BY l.k ORDER BY r.rv DESC, l.lv DESC) rn
+        |  FROM aqe_l l JOIN aqe_r r ON l.k = r.k
+        |) WHERE rn = 1""".stripMargin
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_MAX_SHUFFLE_HASH_JOIN_LOCAL_MAP_THRESHOLD.key -> "64m",
+        SQLConf.PREFER_SORTMERGEJOIN.key -> "false") {
+      val df = sql(shjQ)
+      checkAnswer(df, smjExpected)
+      val plan = df.queryExecution.executedPlan
+      val limits = collectLimits(plan)
+      assert(limits.exists(_.mode == FinalHash), plan.toString)
+      assert(collectSorts(plan).isEmpty, plan.toString)
     }
   }
 }

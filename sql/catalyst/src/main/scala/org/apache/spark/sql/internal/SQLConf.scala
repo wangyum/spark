@@ -6522,22 +6522,12 @@ object SQLConf {
     buildConf("spark.sql.execution.windowGroupLimitHash.enabled")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("When true, use hash-based execution for `WindowGroupLimitExec` with `RowNumber` " +
-        "(`limit >= 1`) over non-empty partition keys, avoiding local sorts when child output is " +
-        "not already ordered.")
+      .doc("When true, use hash-based and streaming grouped execution for " +
+        "`WindowGroupLimitExec` with `RowNumber` (`limit >= 1`) over non-empty partition keys, " +
+        "avoiding local sorts when child output is not already ordered.")
       .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
-
-  val WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED =
-    buildConf("spark.sql.execution.windowGroupLimitHash.adaptivePartial.enabled")
-      .internal()
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("When true, hash-based partial `WindowGroupLimitExec` adaptively bypasses hashing " +
-        "and streams remaining input rows through when the compaction ratio is too low.")
-      .version("4.5.0")
-      .booleanConf
-      .createWithDefault(true)
 
   val COLLAPSE_WINDOW_WITH_EMPTY_ORDER_SPEC_IN_CHILD =
     buildConf("spark.sql.optimizer.collapseWindowWithEmptyOrderSpecInChild")
@@ -12557,9 +12547,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def windowGroupLimitThreshold: Int = getConf(WINDOW_GROUP_LIMIT_THRESHOLD)
 
   def windowGroupLimitHashEnabled: Boolean = getConf(WINDOW_GROUP_LIMIT_HASH_ENABLED)
-
-  def windowGroupLimitHashAdaptivePartialEnabled: Boolean =
-    getConf(WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED)
 
   def windowMonotonicDequeEnabled: Boolean = getConf(WINDOW_MONOTONIC_DEQUE_ENABLED)
 

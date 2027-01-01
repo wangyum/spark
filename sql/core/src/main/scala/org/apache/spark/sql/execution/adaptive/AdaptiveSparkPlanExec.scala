@@ -202,6 +202,10 @@ case class AdaptiveSparkPlanExec(
       RemoveRedundantWindowGroupLimits,
       DisableUnnecessaryBucketedScan,
       OptimizeSkewedJoin(ensureRequirements),
+      // Mirrors `ReplaceHashWithSortAgg`: must run after `ConvertSortMergeJoinToShuffledHashJoin`,
+      // `DisableUnnecessaryBucketedScan`, and `OptimizeSkewedJoin` finalize child orderings, and
+      // before `RemoveRedundantSorts`.
+      ReplaceHashWithStreamingWindowGroupLimit,
       // `RemoveRedundantSorts` runs after `OptimizeSkewedJoin` so that it can also clean up the
       // local sort left dangling right below the extra shuffle that skew join optimization may
       // insert between two joins.

@@ -20,10 +20,10 @@ package org.apache.spark.sql.execution.window
 import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSet, BindReferences, BoundReference, Expression, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSet, BindReferences, BoundReference, Expression, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, GenerateOrdering, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, Partitioning}
-import org.apache.spark.sql.execution.{BlockingOperatorWithCodegen, CodegenSupport, SortPrefixUtils, SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.execution.{BlockingOperatorWithCodegen, CodegenSupport, SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 sealed trait WindowGroupLimitMode {
@@ -91,13 +91,17 @@ case class WindowGroupLimitExec(
 
   override def requiredChildOrdering: Seq[Seq[SortOrder]] = mode match {
     case PartialHash | FinalHash => Seq(Nil)
-    case PartialGrouped | FinalGrouped => Seq(partitionSpec.map(SortOrder(_, Ascending)))
+    case PartialGrouped | FinalGrouped =>
+      Seq(WindowGroupLimitExec.groupedPrefixOrdering(partitionSpec, child.outputOrdering)
+        .getOrElse(partitionSpec.map(SortOrder(_, Ascending))))
     case Partial | Final => Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
   }
 
   override def outputOrdering: Seq[SortOrder] = mode match {
     case PartialHash | FinalHash => Nil
-    case PartialGrouped | FinalGrouped => partitionSpec.map(SortOrder(_, Ascending))
+    case PartialGrouped | FinalGrouped =>
+      WindowGroupLimitExec.groupedPrefixOrdering(partitionSpec, child.outputOrdering)
+        .getOrElse(Nil)
     case Partial | Final => child.outputOrdering
   }
 
@@ -110,28 +114,23 @@ case class WindowGroupLimitExec(
         Map(
           "peakMemory" -> SQLMetrics.createSizeMetric(sparkContext, "peak memory"),
           "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "spill size"),
-          "numTasksFallBacked" ->
-            SQLMetrics.createMetric(sparkContext, "number of sort fallback tasks"),
+          "numTasksSpilled" -> SQLMetrics.createMetric(sparkContext, "number of spilled tasks"),
           "numPassthroughRows" ->
             SQLMetrics.createMetric(sparkContext, "number of pass-through rows"))
       case FinalHash =>
         Map(
           "peakMemory" -> SQLMetrics.createSizeMetric(sparkContext, "peak memory"),
           "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "spill size"),
-          "numTasksFallBacked" ->
-            SQLMetrics.createMetric(sparkContext, "number of sort fallback tasks"))
+          "numTasksSpilled" -> SQLMetrics.createMetric(sparkContext, "number of spilled tasks"))
       case _ => Map.empty
     })
 
-  // Test-only memory cap (not a SQLConf) to trigger compaction or sort fallback cleanly in tests.
+  // Test-only memory cap (not a SQLConf) to trigger compaction or spill cleanly in tests.
   private val testMaxBytes: Long = {
     Option(session).flatMap { s =>
       Option(s.conf.get(WindowGroupLimitExec.HASH_TEST_MAX_BYTES_KEY, null))
     }.filter(_.nonEmpty).map(JavaUtils.byteStringAsBytes).getOrElse(Long.MaxValue)
   }
-
-  private def isAdaptivePartial: Boolean =
-    mode == PartialHash && conf.windowGroupLimitHashAdaptivePartialEnabled
 
   override def supportCodegen: Boolean = mode.isHash || mode.isGrouped
 
@@ -147,12 +146,15 @@ case class WindowGroupLimitExec(
     super.usedInputs
   }
 
-  override def needStopCheck: Boolean = isAdaptivePartial || mode.isGrouped
+  override def needStopCheck: Boolean = mode == PartialHash || mode.isGrouped
+
+  override def limitNotReachedChecks: Seq[String] =
+    if (mode.isGrouped) parent.limitNotReachedChecks else Nil
 
   override def needCopyResult: Boolean = {
     if (mode.isGrouped && limit > 1) {
       true
-    } else if (isAdaptivePartial || mode.isGrouped) {
+    } else if (mode == PartialHash || mode.isGrouped) {
       child match {
         case c: CodegenSupport => c.needCopyResult
         case _ => false
@@ -165,42 +167,25 @@ case class WindowGroupLimitExec(
   private var driverTerm: String = _
   private var emitRowFuncName: String = _
 
-  private def createCodegenHelper(): HashTopNCodegenHelper = {
-    new HashTopNCodegenHelper(
+  private def createHashConfig(): HashTopNConfig = {
+    HashTopNConfig(
       new KeyPayloadLayout(partitionSpec, orderSpec, child.output),
       limit,
       mode == PartialHash,
-      conf.windowGroupLimitHashAdaptivePartialEnabled,
       conf.adaptivePartialAggregationMinRows,
       testMaxBytes)
   }
 
-  private def createGroupedHelper(): GroupedTopNCodegenHelper = {
-    new GroupedTopNCodegenHelper(partitionSpec, orderSpec, child.output, limit)
-  }
+  private def createGroupedConfig(): GroupedTopNConfig =
+    GroupedTopNConfig(partitionSpec, orderSpec, child.output, limit)
 
-  override protected def doProduce(ctx: CodegenContext): String = {
-    if (mode.isGrouped) {
-      doProduceGrouped(ctx)
-    } else {
-      doProduceHash(ctx)
-    }
-  }
-
-  private def doProduceGrouped(ctx: CodegenContext): String = {
-    val helperObj = ctx.addReferenceObj("groupedTopNHelper", createGroupedHelper())
+  private def addEmitAndProduceFuncs(
+      ctx: CodegenContext,
+      emitPrefix: String,
+      consumePrefix: String): String = {
     val numOutputRows = metricTerm(ctx, "numOutputRows")
-
-    driverTerm = ctx.addMutableState(
-      classOf[GroupedTopNDriver].getName,
-      "groupedTopNDriver",
-      v => s"$v = $helperObj.createDriver();",
-      forceInline = true)
-    val childrenConsumed = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "groupedConsumed")
-    val lastEmitted = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "groupedLastEmitted")
-
     val rowArg = ctx.freshName("outRow")
-    val emitName = ctx.freshName("emitGroupedRow")
+    val emitName = ctx.freshName(emitPrefix)
     emitRowFuncName = ctx.addNewFunction(emitName,
       s"""
          |private void $emitName(UnsafeRow $rowArg) throws java.io.IOException {
@@ -209,13 +194,70 @@ case class WindowGroupLimitExec(
          |}
        """.stripMargin)
 
-    val streamName = ctx.freshName("streamGroupedTopN")
-    val streamFunc = ctx.addNewFunction(streamName,
+    val consumeName = ctx.freshName(consumePrefix)
+    ctx.addNewFunction(consumeName,
       s"""
-         |private void $streamName(int partitionIndex) throws java.io.IOException {
+         |private void $consumeName(int partitionIndex) throws java.io.IOException {
          |  ${child.asInstanceOf[CodegenSupport].produce(ctx, this)}
          |}
        """.stripMargin)
+  }
+
+  private def genOrderPrefixCode(
+      ctx: CodegenContext,
+      input: Seq[ExprCode],
+      prefixVar: String,
+      declareVar: Boolean): String = {
+    val orderPrefix = new OrderPrefixSpec(orderSpec, child.output)
+    val lhs = if (declareVar) s"long $prefixVar" else prefixVar
+    if (orderPrefix.hasPrefix) {
+      ctx.INPUT_ROW = null
+      ctx.currentVars = input
+      val ev = orderPrefix.expr.genCode(ctx)
+      s"""
+         |${ev.code}
+         |$lhs = ${ev.isNull} ? ${orderPrefix.nullValue}L : ${ev.value};
+       """.stripMargin
+    } else if (declareVar) {
+      s"long $prefixVar = 0L;"
+    } else {
+      ""
+    }
+  }
+
+  private def genFullRowProjection(
+      ctx: CodegenContext,
+      input: Seq[ExprCode],
+      row: ExprCode): (String, String) = {
+    if (row.code.isEmpty) {
+      ("", s"(UnsafeRow)${row.value}")
+    } else {
+      ctx.INPUT_ROW = null
+      ctx.currentVars = input
+      val fullEv = GenerateUnsafeProjection.createCode(
+        ctx,
+        child.output.zipWithIndex.map { case (a, i) =>
+          BoundReference(i, a.dataType, a.nullable)
+        },
+        useSubexprElimination = false)
+      (fullEv.code.toString, fullEv.value.toString)
+    }
+  }
+
+  override protected def doProduce(ctx: CodegenContext): String = {
+    if (mode.isGrouped) doProduceGrouped(ctx) else doProduceHash(ctx)
+  }
+
+  private def doProduceGrouped(ctx: CodegenContext): String = {
+    val cfgObj = ctx.addReferenceObj("groupedTopNConfig", createGroupedConfig())
+    driverTerm = ctx.addMutableState(
+      classOf[GroupedTopNDriver].getName,
+      "groupedTopNDriver",
+      v => s"$v = $cfgObj.createDriver();",
+      forceInline = true)
+    val childrenConsumed = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "groupedConsumed")
+    val lastEmitted = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "groupedLastEmitted")
+    val streamFunc = addEmitAndProduceFuncs(ctx, "emitGroupedRow", "streamGroupedTopN")
 
     val lastCount = ctx.freshName("lastCount")
     val idx = ctx.freshName("i")
@@ -225,7 +267,7 @@ case class WindowGroupLimitExec(
        |  if (shouldStop()) return;
        |  $childrenConsumed = true;
        |}
-       |if (!$lastEmitted) {
+       |if ($limitNotReachedCond !$lastEmitted) {
        |  $lastEmitted = true;
        |  int $lastCount = $driverTerm.finishLastGroup();
        |  for (int $idx = 0; $idx < $lastCount; $idx++) {
@@ -236,37 +278,19 @@ case class WindowGroupLimitExec(
   }
 
   private def doProduceHash(ctx: CodegenContext): String = {
-    val helperObj = ctx.addReferenceObj("topNHelper", createCodegenHelper())
+    val cfgObj = ctx.addReferenceObj("topNConfig", createHashConfig())
     val peakMemory = metricTerm(ctx, "peakMemory")
     val spillSize = metricTerm(ctx, "spillSize")
-    val numTasksFallBacked = metricTerm(ctx, "numTasksFallBacked")
-    val numOutputRows = metricTerm(ctx, "numOutputRows")
+    val numTasksSpilled = metricTerm(ctx, "numTasksSpilled")
 
     driverTerm = ctx.addMutableState(
       classOf[HashTopNDriver].getName,
       "topNDriver",
-      v => s"$v = $helperObj.createDriver($peakMemory, $spillSize, $numTasksFallBacked);",
+      v => s"$v = $cfgObj.createDriver($peakMemory, $spillSize, $numTasksSpilled);",
       forceInline = true)
     val childrenConsumed = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "childrenConsumed")
     val finished = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "topNFinished")
-
-    val rowArg = ctx.freshName("outRow")
-    val emitName = ctx.freshName("emitTopNRow")
-    emitRowFuncName = ctx.addNewFunction(emitName,
-      s"""
-         |private void $emitName(UnsafeRow $rowArg) throws java.io.IOException {
-         |  $numOutputRows.add(1L);
-         |  ${consume(ctx, null, rowArg)}
-         |}
-       """.stripMargin)
-
-    val buildName = ctx.freshName("buildTopN")
-    val buildFunc = ctx.addNewFunction(buildName,
-      s"""
-         |private void $buildName(int partitionIndex) throws java.io.IOException {
-         |  ${child.asInstanceOf[CodegenSupport].produce(ctx, this)}
-         |}
-       """.stripMargin)
+    val buildFunc = addEmitAndProduceFuncs(ctx, "emitTopNRow", "buildTopN")
 
     val outRow1 = ctx.freshName("outRow")
     val outRow2 = ctx.freshName("outRow")
@@ -294,11 +318,7 @@ case class WindowGroupLimitExec(
   }
 
   override def doConsume(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
-    if (mode.isGrouped) {
-      doConsumeGrouped(ctx, input, row)
-    } else {
-      doConsumeHash(ctx, input, row)
-    }
+    if (mode.isGrouped) doConsumeGrouped(ctx, input, row) else doConsumeHash(ctx, input, row)
   }
 
   private def doConsumeGrouped(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
@@ -306,37 +326,10 @@ case class WindowGroupLimitExec(
     ctx.currentVars = input
     val keyCode = GenerateUnsafeProjection.createCode(
       ctx, BindReferences.bindReferences(partitionSpec, child.output))
-
-    val firstOrder = BindReferences.bindReference(orderSpec.head, child.output)
-    val hasPrefix = SortPrefixUtils.getPrefixComparator(firstOrder).compare(0L, 1L) != 0
     val prefixVar = ctx.freshName("orderPrefix")
-    val prefixSetup = if (hasPrefix) {
-      val prefixExpr = SortPrefix(firstOrder)
-      ctx.INPUT_ROW = null
-      ctx.currentVars = input
-      val ev = prefixExpr.genCode(ctx)
-      s"""
-         |${ev.code}
-         |long $prefixVar = ${ev.isNull} ? ${prefixExpr.nullValue}L : ${ev.value};
-       """.stripMargin
-    } else {
-      s"long $prefixVar = 0L;"
-    }
-
-    val (materializeRowCode, rowVal) = if (row.code.isEmpty) {
-      ("", s"(UnsafeRow)${row.value}")
-    } else {
-      val evalPayload = evaluateVariables(input)
-      ctx.INPUT_ROW = null
-      ctx.currentVars = input
-      val fullEv = GenerateUnsafeProjection.createCode(
-        ctx,
-        child.output.zipWithIndex.map { case (a, i) =>
-          BoundReference(i, a.dataType, a.nullable)
-        },
-        useSubexprElimination = false)
-      (s"$evalPayload\n${fullEv.code}", fullEv.value.toString)
-    }
+    val prefixSetup = genOrderPrefixCode(ctx, input, prefixVar, declareVar = true)
+    val evalRemaining = if (row.code.isEmpty) "" else evaluateVariables(input)
+    val (fullRowCode, rowVal) = genFullRowProjection(ctx, input, row)
 
     val action = ctx.freshName("groupedAction")
     val emitCount = ctx.freshName("emitCount")
@@ -346,7 +339,8 @@ case class WindowGroupLimitExec(
        |$prefixSetup
        |int $action = $driverTerm.probe(${keyCode.value}, $prefixVar);
        |if ($action != ${GroupedTopNDriver.GROUPED_REJECT}) {
-       |  $materializeRowCode
+       |  $evalRemaining
+       |  $fullRowCode
        |  if ($action == ${GroupedTopNDriver.GROUPED_NEW_GROUP}) {
        |    int $emitCount = $driverTerm.startNewGroup(${keyCode.value}, $rowVal, $prefixVar);
        |    for (int $idx = 0; $idx < $emitCount; $idx++) {
@@ -361,6 +355,7 @@ case class WindowGroupLimitExec(
   }
 
   private def doConsumeHash(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
+    val isPartial = mode == PartialHash
     val layout = new KeyPayloadLayout(partitionSpec, orderSpec, child.output)
     ctx.INPUT_ROW = null
     ctx.currentVars = input
@@ -368,26 +363,10 @@ case class WindowGroupLimitExec(
       ctx, BindReferences.bindReferences(partitionSpec, child.output))
     val keyHashExpr = if (layout.binaryStableKey) s"${keyCode.value}.hashCode()" else "0"
 
-    val firstOrder = BindReferences.bindReference(orderSpec.head, child.output)
-    val hasPrefix = SortPrefixUtils.getPrefixComparator(firstOrder).compare(0L, 1L) != 0
     val prefixVar = ctx.freshName("orderPrefix")
-    val prefixAssign = if (hasPrefix) {
-      val prefixExpr = SortPrefix(firstOrder)
-      ctx.INPUT_ROW = null
-      ctx.currentVars = input
-      val ev = prefixExpr.genCode(ctx)
-      s"""
-         |${ev.code}
-         |$prefixVar = ${ev.isNull} ? ${prefixExpr.nullValue}L : ${ev.value};
-       """.stripMargin
-    } else {
-      ""
-    }
-
-    // Lazily evaluate remaining payload variables ONLY when a row is not rejected by prefix.
+    val prefixAssign = genOrderPrefixCode(ctx, input, prefixVar, declareVar = false)
     val evalRemaining = if (row.code.isEmpty) "" else evaluateVariables(input)
 
-    // Payload projection stores only non-key columns (zero duplicate partition key storage).
     ctx.INPUT_ROW = null
     ctx.currentVars = input
     val payloadEv = GenerateUnsafeProjection.createCode(
@@ -395,21 +374,10 @@ case class WindowGroupLimitExec(
       BindReferences.bindReferences(layout.payloadAttrs, child.output),
       useSubexprElimination = false)
 
-    // Full output row projection for bypassed pass-through rows (zero copy when child gave a row).
-    val (passthroughRowCode, passthroughRowVal) = if (!isAdaptivePartial) {
+    val (passthroughRowCode, passthroughRowVal) = if (!isPartial) {
       ("", "")
-    } else if (row.code.isEmpty) {
-      ("", s"(UnsafeRow)${row.value}")
     } else {
-      ctx.INPUT_ROW = null
-      ctx.currentVars = input
-      val fullEv = GenerateUnsafeProjection.createCode(
-        ctx,
-        child.output.zipWithIndex.map { case (a, i) =>
-          BoundReference(i, a.dataType, a.nullable)
-        },
-        useSubexprElimination = false)
-      (fullEv.code.toString, fullEv.value.toString)
+      genFullRowProjection(ctx, input, row)
     }
 
     val keyVar = ctx.freshName("topNKey")
@@ -421,7 +389,7 @@ case class WindowGroupLimitExec(
          |$prefixAssign
          |$action = $driverTerm.probe($keyVar, $keyHashExpr, $prefixVar);
        """.stripMargin
-    val dispatchProbe = if (isAdaptivePartial) {
+    val dispatchProbe = if (isPartial) {
       s"""
          |if ($driverTerm.isBypassed()) {
          |  $action = ${HashTopNDriver.ACTION_PASSTHROUGH};
@@ -433,7 +401,7 @@ case class WindowGroupLimitExec(
       probeBlock
     }
 
-    val emitDirectPassthrough = if (isAdaptivePartial) {
+    val emitDirectPassthrough = if (isPartial) {
       val numPassthroughRows = metricTerm(ctx, "numPassthroughRows")
       s"""
          |$passthroughRowCode
@@ -443,7 +411,7 @@ case class WindowGroupLimitExec(
     } else {
       ""
     }
-    val emitSpillBypass = if (isAdaptivePartial) {
+    val emitSpillBypass = if (isPartial) {
       val numPassthroughRows = metricTerm(ctx, "numPassthroughRows")
       s"""
          |$numPassthroughRows.add(1L);
@@ -478,17 +446,16 @@ case class WindowGroupLimitExec(
   protected override def doExecute(): RDD[InternalRow] = {
     val evaluatorFactory = mode match {
       case PartialHash | FinalHash =>
-        val isPartial = mode == PartialHash
         new HashWindowGroupLimitEvaluatorFactory(
-          createCodegenHelper(),
+          createHashConfig(),
           longMetric("numOutputRows"),
           longMetric("peakMemory"),
           longMetric("spillSize"),
-          longMetric("numTasksFallBacked"),
-          if (isPartial) longMetric("numPassthroughRows") else null)
+          longMetric("numTasksSpilled"),
+          if (mode == PartialHash) longMetric("numPassthroughRows") else null)
       case PartialGrouped | FinalGrouped =>
         new GroupedWindowGroupLimitEvaluatorFactory(
-          createGroupedHelper(),
+          createGroupedConfig(),
           longMetric("numOutputRows"))
       case Partial | Final =>
         new WindowGroupLimitEvaluatorFactory(
@@ -516,6 +483,31 @@ case class WindowGroupLimitExec(
 
 object WindowGroupLimitExec {
   private[window] val HASH_TEST_MAX_BYTES_KEY = "spark.sql.windowGroupLimitHash.testMaxBytes"
+
+  /**
+   * Returns the shortest prefix of `childOrdering` that guarantees rows with equal `partitionSpec`
+   * keys arrive contiguously (in any sort direction, null ordering, or key permutation, including
+   * `sameOrderExpressions` aliases), or `None` if `childOrdering` does not group `partitionSpec`.
+   */
+  private[execution] def groupedPrefixOrdering(
+      partitionSpec: Seq[Expression],
+      childOrdering: Seq[SortOrder]): Option[Seq[SortOrder]] = {
+    if (partitionSpec.isEmpty || childOrdering.isEmpty) {
+      return None
+    }
+    var remaining = partitionSpec
+    var i = 0
+    while (i < childOrdering.length && remaining.nonEmpty) {
+      val so = childOrdering(i)
+      val nextRemaining = remaining.filterNot(k => so.children.exists(k.semanticEquals))
+      if (nextRemaining.length == remaining.length) {
+        return None
+      }
+      remaining = nextRemaining
+      i += 1
+    }
+    if (remaining.isEmpty) Some(childOrdering.take(i)) else None
+  }
 }
 
 abstract class BaseLimitIterator extends Iterator[InternalRow] {

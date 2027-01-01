@@ -994,6 +994,10 @@ object QueryExecution {
       // guarantee the same number of partitions when instantiating PartitioningCollection.
       RemoveRedundantWindowGroupLimits,
       DisableUnnecessaryBucketedScan,
+      // Mirrors `ReplaceHashWithSortAgg`: must run after `DisableUnnecessaryBucketedScan` (which
+      // may drop a bucketed scan's output ordering) and before `RemoveRedundantSorts` (which can
+      // remove downstream sorts satisfied by an upgraded `FinalGrouped`/`Final`).
+      ReplaceHashWithStreamingWindowGroupLimit,
       // `RemoveRedundantSorts` also needs to run after `EnsureRequirements` for the same reason.
       // It must run after `DisableUnnecessaryBucketedScan`: disabling a bucketed scan drops its
       // output ordering, so running sort-removal first could strip a sort that the scan appeared

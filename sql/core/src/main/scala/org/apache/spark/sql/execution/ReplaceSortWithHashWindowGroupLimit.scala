@@ -23,17 +23,19 @@ import org.apache.spark.sql.catalyst.util.UnsafeRowKeyOperations
 import org.apache.spark.sql.execution.window.{Final, FinalGrouped, FinalHash, Partial, PartialGrouped, PartialHash, WindowExecBase, WindowGroupLimitExec}
 
 /**
- * Rewrites eligible sort-based [[WindowGroupLimitExec]] nodes (`RowNumber`, `limit >= 1`,
- * non-empty deterministic `partitionSpec` with supported key types, deterministic `orderSpec`)
- * using a 3-tier ordering hierarchy before
- * [[org.apache.spark.sql.execution.exchange.EnsureRequirements]]:
- *  1. Child already satisfies `partitionSpec ++ orderSpec` -> keep streaming sort-based
- *     `Partial` / `Final`.
- *  2. Child already satisfies `partitionSpec` ordering (e.g. `RangeExec`, `SortMergeJoinExec`,
- *     sorted scans) -> switch to O(K)-memory streaming `PartialGrouped` / `FinalGrouped`
- *     (zero local sort, zero hash table, zero spill).
- *  3. Otherwise -> switch to hash-based `PartialHash` / `FinalHash` (keeping `Final` sort-based
- *     when directly wrapped by a kept [[WindowExecBase]] to share its sort).
+ * Phase 1 (before [[org.apache.spark.sql.execution.exchange.EnsureRequirements]]):
+ * Rewrites eligible [[WindowGroupLimitExec]] nodes (`RowNumber`, `limit >= 1`, non-empty
+ * deterministic `partitionSpec` with supported key types, deterministic `orderSpec`) to
+ * hash-based [[PartialHash]] / [[FinalHash]] modes so `EnsureRequirements` omits local `SortExec`s
+ * and AQE rules such as `ConvertSortMergeJoinToShuffledHashJoin` are not constrained by grouping
+ * sort requirements. Keeps `Final` sort-based when directly wrapped by a kept [[WindowExecBase]]
+ * so both share one sort.
+ *
+ * Paired with [[ReplaceHashWithStreamingWindowGroupLimit]] (which runs after
+ * `DisableUnnecessaryBucketedScan` and before `RemoveRedundantSorts`, mirroring
+ * [[ReplaceHashWithSortAgg]]) to upgrade hash modes whose final child ordering already satisfies
+ * `partitionSpec ++ orderSpec` or `partitionSpec` into streaming `Partial`/`Final` or O(K)-memory
+ * `PartialGrouped`/`FinalGrouped`.
  */
 object ReplaceSortWithHashWindowGroupLimit extends Rule[SparkPlan] {
 
@@ -59,35 +61,53 @@ object ReplaceSortWithHashWindowGroupLimit extends Rule[SparkPlan] {
 
     case w: WindowGroupLimitExec if isEligible(w) =>
       val newChild = rewrite(w.child, keepFinalSort = false)
-      val groupingOrdering = w.partitionSpec.map(SortOrder(_, Ascending))
-      val fullOrdering = groupingOrdering ++ w.orderSpec
-      w.mode match {
-        case Partial =>
-          if (SortOrder.orderingSatisfies(newChild.outputOrdering, fullOrdering)) {
-            w.withNewChildren(Seq(newChild))
-          } else if (SortOrder.orderingSatisfies(newChild.outputOrdering, groupingOrdering)) {
-            w.copy(mode = PartialGrouped, child = newChild)
-          } else {
-            w.copy(mode = PartialHash, child = newChild)
-          }
-        case Final =>
-          val distSatisfied =
-            newChild.outputPartitioning.satisfies(w.requiredChildDistribution.head)
-          if (keepFinalSort ||
-              (distSatisfied &&
-                SortOrder.orderingSatisfies(newChild.outputOrdering, fullOrdering))) {
-            w.withNewChildren(Seq(newChild))
-          } else if (distSatisfied &&
-              SortOrder.orderingSatisfies(newChild.outputOrdering, groupingOrdering)) {
-            w.copy(mode = FinalGrouped, child = newChild)
-          } else {
-            w.copy(mode = FinalHash, child = newChild)
-          }
-        case _ =>
-          w.withNewChildren(Seq(newChild))
+      val targetMode = if (w.mode.isPartial) {
+        PartialHash
+      } else if (keepFinalSort) {
+        Final
+      } else {
+        FinalHash
+      }
+      if (w.mode == targetMode) {
+        w.withNewChildren(Seq(newChild))
+      } else {
+        w.copy(mode = targetMode, child = newChild)
       }
 
     case other =>
       other.mapChildren(rewrite(_, keepFinalSort = false))
+  }
+}
+
+/**
+ * Phase 2 (after `DisableUnnecessaryBucketedScan` and before `RemoveRedundantSorts`, mirroring
+ * [[ReplaceHashWithSortAgg]]):
+ * Upgrades [[PartialHash]] and [[FinalHash]] `WindowGroupLimitExec` nodes when their final child
+ * output ordering already eliminates the need for a hash table:
+ *  1. Child satisfies `partitionSpec ASC ++ orderSpec` -> streaming sort-based `Partial`/`Final`.
+ *  2. Child groups `partitionSpec` contiguously in any direction/permutation (e.g. `RangeExec`,
+ *     `SortMergeJoinExec`, `SortAggregateExec`, key-sorted scans) -> O(K)-memory streaming
+ *     `PartialGrouped`/`FinalGrouped`.
+ *  3. Otherwise -> keep `PartialHash`/`FinalHash`.
+ */
+object ReplaceHashWithStreamingWindowGroupLimit extends Rule[SparkPlan] {
+
+  override def apply(plan: SparkPlan): SparkPlan = {
+    if (!conf.windowGroupLimitHashEnabled) {
+      return plan
+    }
+    plan.transformUp {
+      case w: WindowGroupLimitExec if w.mode.isHash =>
+        val childOrdering = w.child.outputOrdering
+        val fullOrdering = w.partitionSpec.map(SortOrder(_, Ascending)) ++ w.orderSpec
+        if (SortOrder.orderingSatisfies(childOrdering, fullOrdering)) {
+          w.copy(mode = if (w.mode == PartialHash) Partial else Final)
+        } else if (WindowGroupLimitExec.groupedPrefixOrdering(
+            w.partitionSpec, childOrdering).isDefined) {
+          w.copy(mode = if (w.mode == PartialHash) PartialGrouped else FinalGrouped)
+        } else {
+          w
+        }
+    }
   }
 }
