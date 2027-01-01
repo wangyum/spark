@@ -141,7 +141,8 @@ private[execution] class HashAggregateCodegenHelper(
     // Update average hashmap probe
     avgHashProbe.set(hashMap.getAvgHashProbesPerKey)
 
-    if (sorter == null && !sortedOutput && !(sortedOutputUnlessBypassed && !bypassed)) {
+    val sortsNarrowRows = sortedOutputUnlessBypassed && !bypassed
+    if (sorter == null && !sortedOutput && !sortsNarrowRows) {
       // not spilled
       return hashMap.iterator()
     }

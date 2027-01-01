@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.aggregate
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.SparkPlan
@@ -143,7 +144,10 @@ object AggUtils {
         Aggregate.supportsReplacingBufferHashAggregate(aggregateExpressions, groupingExpressions)) {
       aggregateExpressions.map { ae =>
         ae.aggregateFunction match {
-          case t: TopOne => ae.copy(aggregateFunction = t.withoutEmptyBuffer)
+          // a fixed-width buffer is updated in place, which needs the flag and is faster
+          case t: TopOne if !Aggregate.isAggregateBufferMutable(
+              DataTypeUtils.fromAttributes(t.withoutEmptyBuffer.aggBufferAttributes)) =>
+            ae.copy(aggregateFunction = t.withoutEmptyBuffer)
           case _ => ae
         }
       }

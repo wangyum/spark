@@ -329,7 +329,8 @@ case class HashAggregateExec(
    */
   // The partial output of a replacing aggregate is sorted by grouping key, which compresses better
   // in the shuffle. With a variable-length key it always pays, otherwise only if the task did not
-  // stream rows through.
+  // stream rows through and the rows are narrow: for a wide row the sorter copies much more than
+  // the order of the keys gains (measured: 22 columns, the same bytes, more CPU).
   private def sortsPartialOutput: Boolean = replacingFunction.isDefined &&
     modes.forall(m => m == Partial || m == PartialMerge) &&
     conf.getConf(SQLConf.TOP_ONE_SORTED_PARTIAL_OUTPUT)
@@ -346,7 +347,8 @@ case class HashAggregateExec(
         declFunctions.flatMap(_.mergeExpressions),
         aggregateBufferAttributes ++ declFunctions.flatMap(_.inputAggBufferAttributes)),
       sortedOutput = sortsPartialOutput && hasVariableLengthKey,
-      sortedOutputUnlessBypassed = sortsPartialOutput && !hasVariableLengthKey,
+      sortedOutputUnlessBypassed = sortsPartialOutput && !hasVariableLengthKey &&
+        groupingKeySchema.length + bufferSchema.length <= HashAggregateExec.MAX_SORTED_FIELDS,
       boundMergeReplace = replacingFunction.map { f =>
         val attrs = aggregateBufferAttributes ++ f.inputAggBufferAttributes
         (BindReferences.bindReference(f.mergeReplaceCondition, attrs),
@@ -1459,6 +1461,9 @@ case class HashAggregateExec(
 }
 
 object HashAggregateExec {
+  /** The most fields (keys and buffer) of a row whose fixed-length key is sorted, see above. */
+  val MAX_SORTED_FIELDS = 8
+
   /**
    * The function of an aggregate that replaces its buffer instead of updating it in place, if
    * `HashAggregateExec` has to keep its variable-length buffer in the hash map this way: the
