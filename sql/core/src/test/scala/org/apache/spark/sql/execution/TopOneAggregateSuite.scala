@@ -17,7 +17,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.aggregate.TopOne
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial, TopOne}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Window => LogicalWindow}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -186,6 +186,56 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
       val df = sql(q)
       assert(hasTopOne(df))
       checkAnswer(df.selectExpr("id"), Seq(Row(3), Row(4), Row(5)))
+    }
+  }
+
+  /** Pass-through rows of the partial hash aggregate, None when it is not adaptive. */
+  private def passthroughRows(df: DataFrame): Option[Long] = {
+    df.collect()
+    val partial = collect(df.queryExecution.executedPlan) {
+      case h: HashAggregateExec if h.aggregateExpressions.exists(_.mode == Partial) => h
+    }
+    assert(partial.size == 1, df.queryExecution.executedPlan.toString)
+    partial.head.metrics.get("numPassthroughRows").map(_.value)
+  }
+
+  test("the TopOne partial aggregation is adaptive on its own; other aggregates are unchanged") {
+    val globalConf = SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key
+    val minRows = SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key
+    val topOneAdaptive = SQLConf.TOP_ONE_ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key
+    // unique keys: nothing to compact, the partial aggregation must be bypassed
+    val topOne = "select k, v from (select id as k, id * 3 as v, " +
+      "row_number() over (partition by id order by id * 3 desc) rn from " +
+      "(select /*+ REPARTITION(4) */ * from range(20000))) where rn = 1"
+    val plain = "select id as k, max(id * 3) as v from " +
+      "(select /*+ REPARTITION(4) */ * from range(20000)) group by id"
+    withSQLConf(minRows -> "1000", "spark.sql.shuffle.partitions" -> "2",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      // only the rewrite conf is on, the global adaptive conf keeps its default (off)
+      withSQLConf(topOneConf -> "true") {
+        assert(!spark.conf.get(SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED))
+        val df = sql(topOne)
+        assert(hasTopOne(df))
+        assert(passthroughRows(df).exists(_ > 0))
+        assert(df.count() == 20000)
+      }
+      withSQLConf(topOneConf -> "true", topOneAdaptive -> "false") {
+        assert(passthroughRows(sql(topOne)).isEmpty)
+      }
+      // a plain aggregate follows the global conf only
+      withSQLConf(topOneConf -> "true") {
+        assert(passthroughRows(sql(plain)).isEmpty)
+        withSQLConf(topOneAdaptive -> "false") {
+          assert(passthroughRows(sql(plain)).isEmpty)
+        }
+      }
+      withSQLConf(globalConf -> "true") {
+        assert(passthroughRows(sql(plain)).exists(_ > 0))
+        // the TopOne switch does not turn a plain aggregate adaptive off
+        withSQLConf(topOneAdaptive -> "false") {
+          assert(passthroughRows(sql(plain)).exists(_ > 0))
+        }
+      }
     }
   }
 }

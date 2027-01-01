@@ -6425,6 +6425,39 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val TOP_ONE_ADAPTIVE_PARTIAL_AGGREGATION_ENABLED =
+    buildConf("spark.sql.execution.topOne.adaptivePartialAggregation.enabled")
+      .internal()
+      .doc("When true, the partial hash aggregation of the `TopOne` aggregate adaptively " +
+        "bypasses the reduction when it does not pay off, whatever the value of " +
+        s"'${ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key}', which only applies to other aggregates.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(true)
+
+  val TOP_ONE_ADAPTIVE_MIN_COMPACTION =
+    buildConf("spark.sql.execution.topOne.adaptivePartialAggregation.minCompaction")
+      .internal()
+      .doc("The compaction ratio (rows per group) of the rows processed since the map was last " +
+        "emptied, below which the partial aggregation of `TopOne` is bypassed, checked every " +
+        s"'${ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key}' rows. Close to 1.0 on purpose: a key " +
+        "space of K keys has a ratio of about 1 + rows / (2 * K) after `rows` rows, so the " +
+        "first checks of a table that compacts well are close to 1 as well, and a threshold " +
+        "near them makes the decision random, while keys that never repeat stay at 1.0.")
+      .version("5.0.0")
+      .doubleConf
+      .checkValue(v => v >= 1.0 && v.isFinite, "The compaction ratio must be at least 1.0.")
+      .createWithDefault(1.02)
+
+  val TOP_ONE_ADAPTIVE_MIN_COMPACTION_TO_SPILL =
+    buildConf("spark.sql.execution.topOne.adaptivePartialAggregation.minCompactionToSpill")
+      .internal()
+      .doc("Like the minimum compaction, for the recent rows when the map is about to spill.")
+      .version("5.0.0")
+      .doubleConf
+      .checkValue(v => v >= 1.0 && v.isFinite, "The compaction ratio must be at least 1.0.")
+      .createWithDefault(1.1)
+
   val TOP_ONE_SORTED_PARTIAL_OUTPUT =
     buildConf("spark.sql.execution.topOne.sortedPartialOutput.enabled")
       .internal()
@@ -12335,6 +12368,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def windowExecBufferSpillSizeThreshold: Long = getConf(WINDOW_EXEC_BUFFER_SIZE_SPILL_THRESHOLD)
 
   def windowGroupLimitThreshold: Int = getConf(WINDOW_GROUP_LIMIT_THRESHOLD)
+
+  def topOneAdaptivePartialAggregationEnabled: Boolean =
+    getConf(TOP_ONE_ADAPTIVE_PARTIAL_AGGREGATION_ENABLED)
 
   def windowTopOneToAggregateEnabled: Boolean = getConf(WINDOW_TOP_ONE_TO_AGGREGATE_ENABLED)
 

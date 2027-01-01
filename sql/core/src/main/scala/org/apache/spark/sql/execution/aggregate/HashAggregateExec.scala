@@ -178,6 +178,10 @@ case class HashAggregateExec(
 
   protected override def replacesAggregationBuffer: Boolean = replacingFunction.isDefined
 
+  // The `TopOne` aggregate is adaptive by itself, with thresholds of its own, see the confs.
+  private val isTopOne: Boolean =
+    aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[TopOne])
+
   /**
    * Whether adaptive partial aggregation applies to this operator. When it does, the aggregation
    * may bypass partial aggregation at runtime and pass the remaining input rows through as
@@ -217,7 +221,8 @@ case class HashAggregateExec(
    *     streaming and `session_window` groupings.
    */
   private val adaptivePartialAggEnabled: Boolean = {
-    conf.adaptivePartialAggregationEnabled &&
+    (if (isTopOne) conf.topOneAdaptivePartialAggregationEnabled
+      else conf.adaptivePartialAggregationEnabled) &&
       groupingExpressions.nonEmpty &&
       !isStreaming &&
       !groupingExpressions.exists(_.metadata.contains(SessionWindow.marker)) &&
@@ -232,9 +237,14 @@ case class HashAggregateExec(
   // input through spills, so the spill check never demands less compaction than the periodic one.
   // Only read when the feature applies.
   private val adaptiveMinRows: Long = conf.adaptivePartialAggregationMinRows
-  private val adaptiveMinCompaction: Double = conf.adaptivePartialAggregationMinCompaction
-  private val adaptiveMinCompactionToSpill: Double =
-    math.max(adaptiveMinCompaction, conf.adaptivePartialAggregationMinCompactionToSpill)
+  private val adaptiveMinCompaction: Double = if (isTopOne) {
+    conf.getConf(SQLConf.TOP_ONE_ADAPTIVE_MIN_COMPACTION)
+  } else {
+    conf.adaptivePartialAggregationMinCompaction
+  }
+  private val adaptiveMinCompactionToSpill: Double = math.max(adaptiveMinCompaction,
+    if (isTopOne) conf.getConf(SQLConf.TOP_ONE_ADAPTIVE_MIN_COMPACTION_TO_SPILL)
+    else conf.adaptivePartialAggregationMinCompactionToSpill)
 
   // The name for Fast HashMap
   private var fastHashMapTerm: String = _
