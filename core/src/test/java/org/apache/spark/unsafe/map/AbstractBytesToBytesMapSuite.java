@@ -907,6 +907,193 @@ public abstract class AbstractBytesToBytesMapSuite {
   }
 
   @Test
+  public void replaceValueRejectsLocationsThatAreNotPositionedByLookup() {
+    BytesToBytesMap map = new BytesToBytesMap(
+      taskMemoryManager, blockManager, serializerManager, 16, 0.5, 1024);
+    try {
+      final long[] k = new long[]{7};
+      final long[] v = new long[]{7};
+      final long[] larger = new long[]{7, 7};
+      BytesToBytesMap.Location loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+      assertTrue(loc.append(k, Platform.LONG_ARRAY_OFFSET, 8, v, Platform.LONG_ARRAY_OFFSET, 8));
+      // The location of an iterator has no table position.
+      final BytesToBytesMap.Location iterLoc = map.iterator().next();
+      assertThrows(IllegalStateException.class,
+        () -> iterLoc.replaceValue(larger, Platform.LONG_ARRAY_OFFSET, 16));
+      // A key with two values cannot be replaced.
+      loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+      assertTrue(loc.append(k, Platform.LONG_ARRAY_OFFSET, 8, v, Platform.LONG_ARRAY_OFFSET, 8));
+      final BytesToBytesMap.Location twoValues = loc;
+      assertThrows(IllegalStateException.class,
+        () -> twoValues.replaceValue(larger, Platform.LONG_ARRAY_OFFSET, 16));
+    } finally {
+      map.free();
+    }
+  }
+
+  @Test
+  public void replaceValueFailingUnderMemoryLimitKeepsTheMapUsable() {
+    BytesToBytesMap map = new BytesToBytesMap(
+      taskMemoryManager, blockManager, serializerManager, 16, 0.5, 1024);
+    try {
+      appendThenReplace(map, 5, 2);
+      appendThenReplace(map, 6, 2);
+      memoryManager.limit(0);
+      final long[] k = new long[]{5};
+      final BytesToBytesMap.Location loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+      assertTrue(loc.isDefined());
+      final long deadBefore = map.getDeadRecordBytes();
+      final long[] huge = new long[120];
+      assertFalse(loc.replaceValue(huge, Platform.LONG_ARRAY_OFFSET, 8 * huge.length));
+      // the old value is intact, nothing was marked dead
+      assertEquals(16, loc.getValueLength());
+      assertEquals(50L, Platform.getLong(loc.getValueBase(), loc.getValueOffset()));
+      assertEquals(deadBefore, map.getDeadRecordBytes());
+      assertEquals(2, map.numKeys());
+      // lookups and same-size replacements keep working, and so do larger ones when memory is back
+      final BytesToBytesMap.Location loc6 =
+        map.lookup(new long[]{6}, Platform.LONG_ARRAY_OFFSET, 8);
+      assertTrue(loc6.isDefined());
+      assertTrue(loc6.replaceValue(new long[]{1, 2}, Platform.LONG_ARRAY_OFFSET, 16));
+      memoryManager.limit(PAGE_SIZE_BYTES);
+      final BytesToBytesMap.Location again = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+      assertTrue(again.replaceValue(huge, Platform.LONG_ARRAY_OFFSET, 8 * huge.length));
+      assertEquals(8 * huge.length, again.getValueLength());
+    } finally {
+      map.free();
+    }
+  }
+
+  @Test
+  public void resetAfterDeadRecords() {
+    BytesToBytesMap map = new BytesToBytesMap(
+      taskMemoryManager, blockManager, serializerManager, 1, 0.5, 1024);
+    try {
+      for (int i = 0; i < 200; i++) {
+        appendThenReplace(map, i, 4);
+      }
+      assertTrue(map.getDeadRecordBytes() > 0);
+      map.reset();
+      assertEquals(0, map.getDeadRecordBytes());
+      assertEquals(0, map.numKeys());
+      assertEquals(0, map.numValues());
+      assertFalse(map.iterator().hasNext());
+      for (int i = 0; i < 50; i++) {
+        appendThenReplace(map, i, 3);
+      }
+      assertEquals(50, map.numKeys());
+      final java.util.Set<Long> seen = new java.util.HashSet<>();
+      final BytesToBytesMap.MapIterator iter = map.iterator();
+      while (iter.hasNext()) {
+        final BytesToBytesMap.Location loc = iter.next();
+        assertTrue(seen.add(Platform.getLong(loc.getKeyBase(), loc.getKeyOffset())));
+      }
+      assertEquals(50, seen.size());
+    } finally {
+      map.free();
+    }
+  }
+
+  @Test
+  public void replaceValueWithAlignedOffsetsOfFourAndEight() throws IOException {
+    try {
+      for (int uao : new int[]{4, 8}) {
+        UnsafeAlignedOffset.setUaoSize(uao);
+        BytesToBytesMap map = mapWithDeadPages(30);
+        try {
+          final BytesToBytesMap.MapIterator diter = map.destructiveIterator();
+          assertTrue(diter.spill(Long.MAX_VALUE) > 0);
+          int n = 0;
+          while (diter.hasNext()) {
+            diter.next();
+            n++;
+          }
+          assertEquals(2, n);
+        } finally {
+          map.free();
+        }
+      }
+    } finally {
+      UnsafeAlignedOffset.setUaoSize(0);
+    }
+  }
+
+  @Test
+  public void replaceValueWithSemanticKeyOperations() {
+    BytesToBytesMap.KeyOperationsFactory factory = () -> new BytesToBytesMap.KeyOperations() {
+      @Override
+      public int hash(Object base, long offset, int length) {
+        return 0;
+      }
+
+      @Override
+      public boolean equals(Object lb, long lo, int ll, Object rb, long ro, int rl) {
+        return Character.toLowerCase(Platform.getByte(lb, lo)) ==
+          Character.toLowerCase(Platform.getByte(rb, ro));
+      }
+    };
+    BytesToBytesMap map = new BytesToBytesMap(taskMemoryManager, 1, 1024, factory);
+    try {
+      // 26 keys that all collide, with a map that grows from one slot
+      for (int c = 0; c < 26; c++) {
+        final byte[] key = new byte[8];
+        key[0] = (byte) ('A' + c);
+        final byte[] value = new byte[8];
+        Platform.putLong(value, Platform.BYTE_ARRAY_OFFSET, c);
+        BytesToBytesMap.Location loc = map.lookup(key, Platform.BYTE_ARRAY_OFFSET, 8);
+        assertFalse(loc.isDefined());
+        assertTrue(loc.append(key, Platform.BYTE_ARRAY_OFFSET, 8,
+          value, Platform.BYTE_ARRAY_OFFSET, 8));
+        final byte[] larger = new byte[16];
+        Platform.putLong(larger, Platform.BYTE_ARRAY_OFFSET, 100 + c);
+        assertTrue(loc.replaceValue(larger, Platform.BYTE_ARRAY_OFFSET, 16));
+      }
+      for (int c = 0; c < 26; c++) {
+        // an equivalent spelling of the key finds the replaced value
+        final byte[] key = new byte[8];
+        key[0] = (byte) ('a' + c);
+        final BytesToBytesMap.Location loc = map.lookup(key, Platform.BYTE_ARRAY_OFFSET, 8);
+        assertTrue(loc.isDefined());
+        assertEquals(16, loc.getValueLength());
+        assertEquals(100L + c, Platform.getLong(loc.getValueBase(), loc.getValueOffset()));
+      }
+      assertEquals(26, map.numKeys());
+    } finally {
+      map.free();
+    }
+  }
+
+  @Test
+  public void replaceValueWithZeroLengthAndOversizedValues() throws IOException {
+    BytesToBytesMap map = new BytesToBytesMap(
+      taskMemoryManager, blockManager, serializerManager, 1, 0.5, 1024);
+    try {
+      final long[] k = new long[]{1};
+      final long[] empty = new long[0];
+      BytesToBytesMap.Location loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+      assertTrue(loc.append(k, Platform.LONG_ARRAY_OFFSET, 8, empty, Platform.LONG_ARRAY_OFFSET, 0));
+      assertEquals(0, loc.getValueLength());
+      final long[] oversized = new long[600];  // 4800 bytes, more than a page
+      java.util.Arrays.fill(oversized, 9);
+      assertTrue(loc.replaceValue(oversized, Platform.LONG_ARRAY_OFFSET, 8 * oversized.length));
+      assertEquals(4800, loc.getValueLength());
+      assertTrue(loc.replaceValue(empty, Platform.LONG_ARRAY_OFFSET, 0));
+      assertEquals(0, loc.getValueLength());
+      assertTrue(loc.replaceValue(oversized, Platform.LONG_ARRAY_OFFSET, 8 * oversized.length));
+      loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+      assertEquals(4800, loc.getValueLength());
+      assertEquals(9L, Platform.getLong(loc.getValueBase(), loc.getValueOffset() + 4792));
+      final BytesToBytesMap.MapIterator diter = map.destructiveIterator();
+      assertTrue(diter.hasNext());
+      final BytesToBytesMap.Location l = diter.next();
+      assertEquals(4800, l.getValueLength());
+      assertFalse(diter.hasNext());
+    } finally {
+      map.free();
+    }
+  }
+
+  @Test
   public void initialCapacityBoundsChecking() {
     assertThrows(IllegalArgumentException.class,
       () -> new BytesToBytesMap(taskMemoryManager, 0, PAGE_SIZE_BYTES));

@@ -893,6 +893,9 @@ public final class BytesToBytesMap extends MemoryConsumer {
     private int pos;
     /** True if this location points to a position where a key is defined, false otherwise */
     private boolean isDefined;
+
+    /** Whether `pos` is valid: the location was set by a lookup or an append, not an iterator. */
+    private boolean positionedInTable;
     /** The hash code used by the most recent lookup. */
     private int keyHashcode;
     private Object baseObject;  // the base object for key and value
@@ -937,6 +940,7 @@ public final class BytesToBytesMap extends MemoryConsumer {
     private Location with(int pos, int keyHashcode, boolean isDefined) {
       assert(longArray != null);
       this.pos = pos;
+      this.positionedInTable = true;
       this.isDefined = isDefined;
       this.keyHashcode = keyHashcode;
       if (isDefined) {
@@ -947,6 +951,7 @@ public final class BytesToBytesMap extends MemoryConsumer {
     }
 
     private Location with(MemoryBlock page, long offsetInPage) {
+      this.positionedInTable = false;
       this.isDefined = true;
       this.memoryPage = page;
       updateAddressesAndSizes(page.getBaseObject(), offsetInPage);
@@ -957,6 +962,7 @@ public final class BytesToBytesMap extends MemoryConsumer {
      * This is only used for spilling
      */
     private Location with(Object base, long offset, int length) {
+      this.positionedInTable = false;
       this.isDefined = true;
       this.memoryPage = null;
       baseObject = base;
@@ -1097,13 +1103,18 @@ public final class BytesToBytesMap extends MemoryConsumer {
       final int uaoSize = UnsafeAlignedOffset.getUaoSize();
       final int klen = keyLength;
       final long recordLength = (2L * uaoSize) + klen + vlen + 8;
+      if (!positionedInTable) {
+        throw new IllegalStateException(
+          "replaceValue needs a location that lookup or append returned");
+      }
       // The old record, remembered because acquiring a page does not move it but we re-point
       // this location afterwards.
       final Object oldBase = baseObject;
       final long oldRecordOffset = keyOffset - 2L * uaoSize;
       final int oldTotalLength = klen + valueLength + uaoSize;
-      assert (Platform.getLong(oldBase, valueOffset + valueLength) == 0) :
-        "replaceValue does not support keys with several values";
+      if (Platform.getLong(oldBase, valueOffset + valueLength) != 0) {
+        throw new IllegalStateException("replaceValue does not support keys with several values");
+      }
       if (currentPage == null || currentPage.size() - pageCursor < recordLength) {
         if (!acquireNewPage(recordLength + uaoSize)) {
           return false;
