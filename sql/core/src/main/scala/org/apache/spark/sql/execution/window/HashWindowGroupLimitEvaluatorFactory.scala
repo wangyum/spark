@@ -17,32 +17,107 @@
 
 package org.apache.spark.sql.execution.window
 
+import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream, File, FileInputStream, FileOutputStream}
+
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, SparkEnv, TaskContext}
-import org.apache.spark.internal.config
 import org.apache.spark.memory.{MemoryConsumer, SparkOutOfMemoryError, TaskMemoryManager}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, BindReferences, BoundReference, Expression, RowOrdering, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, BindReferences, BoundReference, Expression, JoinedRow, RowOrdering, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateOrdering
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{UnsafeRowKeyOperations, UnsafeRowUtils}
-import org.apache.spark.sql.execution.{SortPrefixUtils, UnsafeExternalRowSorter, UnsafeKVExternalSorter}
+import org.apache.spark.sql.execution.{SortPrefixUtils, UnsafeExternalRowSorter}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, DayTimeIntervalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StructField, StructType, TimestampNTZType, TimestampType, TimeType, YearMonthIntervalType}
-import org.apache.spark.unsafe.{KVIterator, Platform}
+import org.apache.spark.storage.{BlockId, BlockManager}
+import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.array.ByteArrayMethods
+import org.apache.spark.unsafe.hash.Murmur3_x86_32
 import org.apache.spark.unsafe.map.BytesToBytesMap
 import org.apache.spark.unsafe.memory.MemoryBlock
+import org.apache.spark.util.collection.unsafe.sort.PrefixComparator
 import org.apache.spark.util.collection.unsafe.sort.PrefixComparators.DoublePrefixComparator
 
 /**
- * Partition evaluator factory for the non-codegen fallback path of [[PartialHash]] and
- * [[FinalHash]] top-1 [[WindowGroupLimitExec]]. Delegates execution to [[HashTop1Driver]],
- * sharing the exact same map, arena, compaction, spill, and bypass logic as WholeStageCodegen.
+ * Separates `child.output` into columns readable directly from the grouping key (`partitionSpec`,
+ * when equal values are guaranteed binary-identical) and the remaining `payloadAttrs`, so partition
+ * keys are never stored twice in the hash map or arena.
+ */
+private[window] final class KeyPayloadLayout(
+    val partitionSpec: Seq[Expression],
+    val orderSpec: Seq[SortOrder],
+    val output: Seq[Attribute]) extends Serializable {
+
+  val keySchema: StructType = StructType(partitionSpec.zipWithIndex.map { case (e, i) =>
+    StructField(s"k$i", e.dataType, e.nullable)
+  })
+  val binaryStableKey: Boolean = UnsafeRowUtils.isBinaryStable(keySchema)
+
+  // Output attributes that match a partitionSpec expression and can be read back from keyRow.
+  private val keyOrdinalByExprId: Map[org.apache.spark.sql.catalyst.expressions.ExprId, Int] = {
+    output.flatMap { a =>
+      if (UnsafeRowUtils.equalValuesStoredAlike(a.dataType)) {
+        val idx = partitionSpec.indexWhere(_.semanticEquals(a))
+        if (idx >= 0) Some(a.exprId -> idx) else None
+      } else {
+        None
+      }
+    }.toMap
+  }
+
+  val payloadAttrs: Seq[Attribute] = output.filterNot(a => keyOrdinalByExprId.contains(a.exprId))
+  val payloadSchema: StructType = DataTypeUtils.fromAttributes(payloadAttrs)
+  val isFixedPayload: Boolean = payloadAttrs.forall(a => UnsafeRow.isFixedLength(a.dataType))
+
+  private val payloadOrdinalByExprId: Map[org.apache.spark.sql.catalyst.expressions.ExprId, Int] =
+    payloadAttrs.zipWithIndex.map { case (a, i) => a.exprId -> i }.toMap
+
+  // Expressions bound to JoinedRow(keyRow, payloadRow) that reconstruct `output` in order.
+  val reconstructExprs: Seq[BoundReference] = output.map { a =>
+    keyOrdinalByExprId.get(a.exprId) match {
+      case Some(kIdx) =>
+        val keyExpr = partitionSpec(kIdx)
+        BoundReference(kIdx, a.dataType, a.nullable || keyExpr.nullable)
+      case None =>
+        BoundReference(partitionSpec.length + payloadOrdinalByExprId(a.exprId),
+          a.dataType, a.nullable)
+    }
+  }
+
+  val orderReferencesKey: Boolean = {
+    val payloadIds = payloadOrdinalByExprId.keySet
+    orderSpec.exists(_.references.exists(a => !payloadIds.contains(a.exprId)))
+  }
+
+  private val keySyntheticAttrs: Seq[AttributeReference] = partitionSpec.zipWithIndex.map {
+    case (e, i) => AttributeReference(s"_k$i", e.dataType, e.nullable)()
+  }
+
+  // `orderSpec` rewritten to reference `keySyntheticAttrs ++ payloadAttrs` when it uses key cols,
+  // or directly `payloadAttrs` otherwise.
+  val orderCompareAttrs: Seq[Attribute] =
+    if (orderReferencesKey) keySyntheticAttrs ++ payloadAttrs else payloadAttrs
+
+  val remappedOrderSpec: Seq[SortOrder] = if (!orderReferencesKey) {
+    orderSpec
+  } else {
+    orderSpec.map { so =>
+      so.transform {
+        case a: Attribute if keyOrdinalByExprId.contains(a.exprId) =>
+          keySyntheticAttrs(keyOrdinalByExprId(a.exprId))
+      }.asInstanceOf[SortOrder]
+    }
+  }
+}
+
+/**
+ * Partition evaluator factory for the non-codegen fallback path of hash-based [[PartialHash]] and
+ * [[FinalHash]] [[WindowGroupLimitExec]] (`RowNumber`, `limit >= 1`).
  */
 private[window] class HashWindowGroupLimitEvaluatorFactory(
-    helper: HashTop1CodegenHelper,
+    helper: HashTopNCodegenHelper,
     numOutputRows: SQLMetric,
     peakMemory: SQLMetric,
     spillSize: SQLMetric,
@@ -56,8 +131,8 @@ private[window] class HashWindowGroupLimitEvaluatorFactory(
           partitionIndex: Int,
           inputs: Iterator[InternalRow]*): Iterator[InternalRow] = {
         val tc = TaskContext.get()
-        assert(tc != null, "TaskContext must be set when executing HashTop1LimitIterator")
-        new HashTop1LimitIterator(
+        assert(tc != null, "TaskContext must be set when executing HashTopNLimitIterator")
+        new HashTopNLimitIterator(
           inputs.head, helper, tc, numOutputRows, peakMemory, spillSize, numTasksFallBacked,
           numPassthroughRows)
       }
@@ -66,13 +141,12 @@ private[window] class HashWindowGroupLimitEvaluatorFactory(
 }
 
 /**
- * Serializable factory held by WholeStageCodegen generated code (without referencing the
- * [[org.apache.spark.sql.execution.SparkPlan]] tree) to create a per-task [[HashTop1Driver]].
+ * Serializable factory held by WholeStageCodegen generated code without referencing the
+ * [[org.apache.spark.sql.execution.SparkPlan]] tree.
  */
-private[window] final class HashTop1CodegenHelper(
-    val partitionSpec: Seq[Expression],
-    val orderSpec: Seq[SortOrder],
-    val output: Seq[Attribute],
+private[window] final class HashTopNCodegenHelper(
+    val layout: KeyPayloadLayout,
+    val limit: Int,
     val isPartial: Boolean,
     val adaptivePartialEnabled: Boolean,
     val minRows: Long,
@@ -81,39 +155,192 @@ private[window] final class HashTop1CodegenHelper(
   def createDriver(
       peakMemory: SQLMetric,
       spillSize: SQLMetric,
-      numTasksFallBacked: SQLMetric): HashTop1Driver = {
+      numTasksFallBacked: SQLMetric): HashTopNDriver = {
     val tc = TaskContext.get()
-    assert(tc != null, "TaskContext must be set when executing HashTop1Driver")
-    new HashTop1Driver(
-      output, partitionSpec, orderSpec, isPartial, adaptivePartialEnabled, minRows, testMaxBytes,
+    assert(tc != null, "TaskContext must be set when executing HashTopNDriver")
+    new HashTopNDriver(
+      layout, limit, isPartial, adaptivePartialEnabled, minRows, testMaxBytes,
       tc, peakMemory, spillSize, numTasksFallBacked)
   }
 }
 
+private[window] final case class SpillPartition(
+    blockId: BlockId,
+    file: File,
+    depth: Int,
+    numRecords: Long)
+
 /**
- * Paged Tungsten [[MemoryConsumer]] arena storing surviving winner [[UnsafeRow]]s for
- * [[HashTop1Map]]. Supports ON_HEAP and OFF_HEAP modes with zero per-row heap allocation.
- *
- * Page layout:
- *  - Leading 8 bytes of each page are unused so `encodePageNumberAndOffset` is never `0L`.
- *  - Each record is 8-byte aligned: `[4B allocSize][4B rowSize][rowBytes (padded to 8B)]`.
- *  - `updateRow` overwrites in place whenever `newRowSize <= allocSize`; otherwise appends a new
- *    record and tracks the replaced record in `deadBytes`.
- *  - `compact` migrates live rows into fresh pages and frees old pages to avoid spilling on
- *    monotonic worst-case inputs.
- *  - Holds a proportional reserve (`reservePages`) released right before sort fallback so the
- *    external sorter always has memory even when the table exhausted task execution memory.
+ * Grace-Hash (radix-partitioned) spill writer/reader backed by Spark's [[BlockManager]] and
+ * [[org.apache.spark.serializer.SerializerManager]]. Routes spilled `(key, payload, prefix)`
+ * records into `numPartitions` sequential temp files using level-salted hashing, eliminating
+ * external sorting, double merge iterators, and large memory reserves on spill.
+ */
+private[window] final class GracePartitionSpill(
+    numPartitions: Int,
+    depth: Int,
+    keyOperations: UnsafeRowKeyOperations) {
+
+  import GracePartitionSpill._
+
+  private val env = SparkEnv.get
+  private val blockManager: BlockManager = env.blockManager
+  private val serializerManager = env.serializerManager
+  private val seed: Int = 42 + depth * 0x9e3779b9
+  private val mask: Int = numPartitions - 1
+
+  private val blockIds = new Array[BlockId](numPartitions)
+  private val files = new Array[File](numPartitions)
+  private val streams = new Array[DataOutputStream](numPartitions)
+  private val counts = new Array[Long](numPartitions)
+  private var copyBuf = new Array[Byte](4096)
+
+  private def partitionFor(key: UnsafeRow): Int = {
+    val h = if (keyOperations == null) {
+      Murmur3_x86_32.hashUnsafeBytes2(
+        key.getBaseObject, key.getBaseOffset, key.getSizeInBytes, seed)
+    } else {
+      mix(keyOperations.hash(key), seed)
+    }
+    h & mask
+  }
+
+  private def ensureStream(p: Int): DataOutputStream = {
+    var out = streams(p)
+    if (out == null) {
+      val (bid, file) = blockManager.diskBlockManager.createTempLocalBlock()
+      blockIds(p) = bid
+      files(p) = file
+      val bos = new BufferedOutputStream(new FileOutputStream(file), WRITE_BUFFER_BYTES)
+      out = new DataOutputStream(serializerManager.wrapStream(bid, bos))
+      streams(p) = out
+    }
+    out
+  }
+
+  private def writeUnsafeRow(out: DataOutputStream, row: UnsafeRow): Unit = {
+    val len = row.getSizeInBytes
+    if (len > 0) {
+      if (copyBuf.length < len) {
+        copyBuf = new Array[Byte](math.max(len, copyBuf.length * 2))
+      }
+      Platform.copyMemory(row.getBaseObject, row.getBaseOffset,
+        copyBuf, Platform.BYTE_ARRAY_OFFSET, len)
+      out.write(copyBuf, 0, len)
+    }
+  }
+
+  def write(key: UnsafeRow, payload: UnsafeRow, prefix: Long): Unit = {
+    val p = partitionFor(key)
+    val out = ensureStream(p)
+    out.writeInt(key.getSizeInBytes)
+    out.writeInt(payload.getSizeInBytes)
+    out.writeLong(prefix)
+    writeUnsafeRow(out, key)
+    writeUnsafeRow(out, payload)
+    counts(p) += 1L
+  }
+
+  /** Closes open partition streams and returns non-empty partitions plus total bytes spilled. */
+  def finish(): (Seq[SpillPartition], Long) = {
+    val result = new ArrayBuffer[SpillPartition]()
+    var bytesSpilled = 0L
+    var p = 0
+    while (p < numPartitions) {
+      val out = streams(p)
+      if (out != null) {
+        out.writeInt(-1) // EOF sentinel
+        out.close()
+        streams(p) = null
+        val len = files(p).length()
+        bytesSpilled += len
+        result += SpillPartition(blockIds(p), files(p), depth + 1, counts(p))
+      }
+      p += 1
+    }
+    (result.toSeq, bytesSpilled)
+  }
+
+  def abort(): Unit = {
+    var p = 0
+    while (p < numPartitions) {
+      if (streams(p) != null) {
+        try { streams(p).close() } catch { case _: Throwable => }
+        streams(p) = null
+      }
+      if (files(p) != null) {
+        files(p).delete()
+        files(p) = null
+      }
+      p += 1
+    }
+  }
+}
+
+private[window] object GracePartitionSpill {
+  private val WRITE_BUFFER_BYTES: Int = 8 * 1024
+  private val READ_BUFFER_BYTES: Int = 32 * 1024
+
+  private def mix(h0: Int, seed: Int): Int = {
+    var h = h0 ^ seed
+    h ^= (h >>> 16)
+    h *= 0x85ebca6b
+    h ^= (h >>> 13)
+    h *= 0xc2b2ae35
+    h ^ (h >>> 16)
+  }
+
+  def readPartition(
+      part: SpillPartition,
+      numKeyFields: Int,
+      numPayloadFields: Int)(
+      consume: (UnsafeRow, UnsafeRow, Long) => Unit): Unit = {
+    val sm = SparkEnv.get.serializerManager
+    val bis = new BufferedInputStream(new FileInputStream(part.file), READ_BUFFER_BYTES)
+    val in = new DataInputStream(sm.wrapStream(part.blockId, bis))
+    var keyBuf = new Array[Byte](256)
+    var payloadBuf = new Array[Byte](512)
+    val keyRow = new UnsafeRow(numKeyFields)
+    val payloadRow = new UnsafeRow(numPayloadFields)
+    try {
+      var kLen = in.readInt()
+      while (kLen >= 0) {
+        val pLen = in.readInt()
+        val prefix = in.readLong()
+        if (keyBuf.length < kLen) {
+          keyBuf = new Array[Byte](math.max(kLen, keyBuf.length * 2))
+        }
+        if (payloadBuf.length < pLen) {
+          payloadBuf = new Array[Byte](math.max(pLen, payloadBuf.length * 2))
+        }
+        if (kLen > 0) in.readFully(keyBuf, 0, kLen)
+        if (pLen > 0) in.readFully(payloadBuf, 0, pLen)
+        keyRow.pointTo(keyBuf, Platform.BYTE_ARRAY_OFFSET, kLen)
+        payloadRow.pointTo(payloadBuf, Platform.BYTE_ARRAY_OFFSET, pLen)
+        consume(keyRow, payloadRow, prefix)
+        kLen = in.readInt()
+      }
+    } finally {
+      try { in.close() } catch { case _: Throwable => }
+      part.file.delete()
+    }
+  }
+}
+
+/**
+ * Paged Tungsten [[MemoryConsumer]] arena storing variable-length payload rows (and all payload
+ * rows for `limit > 1`). Supports ON_HEAP and OFF_HEAP modes, in-place updates when
+ * `newSize <= allocSize`, and crash-safe in-memory compaction to reclaim dead rows without spill.
  */
 private[window] final class RowArena(
     tmm: TaskMemoryManager,
     maxBytes: Long,
-    mapBytesUsed: () => Long)
+    externalBytesUsed: () => Long)
   extends MemoryConsumer(tmm, tmm.getTungstenMemoryMode) {
 
   import RowArena._
 
   private val dataPages = new ArrayBuffer[MemoryBlock]()
-  private val reservePages = new ArrayBuffer[MemoryBlock]()
   private val maxDataPageSize: Long =
     math.min(maxBytes, math.min(MAX_DATA_PAGE_SIZE, tmm.pageSizeBytes()))
   private val initialPageSize: Long = if (maxBytes == Long.MaxValue) {
@@ -128,9 +355,6 @@ private[window] final class RowArena(
   private var currentPage: MemoryBlock = _
   private var pageCursor: Long = 0L
   private var pageEnd: Long = 0L
-  private var reservedBytes: Long = 0L
-  private var reserveActive: Boolean = maxBytes == Long.MaxValue
-
   private var liveBytes: Long = 0L
   private var deadBytes: Long = 0L
   private var peakBytes: Long = 0L
@@ -144,15 +368,6 @@ private[window] final class RowArena(
   def shouldProactivelyCompact: Boolean =
     deadBytes >= proactiveCompactMinDeadBytes && deadBytes >= liveBytes
 
-  def releaseReserve(): Long = {
-    val freed = reservedBytes
-    reservePages.foreach(freePage)
-    reservePages.clear()
-    reservedBytes = 0L
-    reserveActive = false
-    freed
-  }
-
   def appendRow(row: UnsafeRow): Long = {
     val rowSize = row.getSizeInBytes
     val allocSize = ByteArrayMethods.roundNumberOfBytesToNearestWord(rowSize)
@@ -160,8 +375,8 @@ private[window] final class RowArena(
     if (currentPage == null || pageCursor + recordBytes > pageEnd) {
       val minReq = 8L + recordBytes
       val page = allocBlock(
-        math.max(minReq, nextDataPageSize), minReq, dataPages.length + reservePages.length,
-        getUsed + mapBytesUsed())
+        math.max(minReq, nextDataPageSize), minReq, dataPages.length,
+        getUsed + externalBytesUsed())
       if (page == null) {
         return 0L
       }
@@ -170,7 +385,6 @@ private[window] final class RowArena(
       pageCursor = page.getBaseOffset + 8L
       pageEnd = page.getBaseOffset + page.size()
       nextDataPageSize = math.min(maxDataPageSize, nextDataPageSize * 2L)
-      maybeGrowReserve()
     }
     val addr = writeRecord(
       currentPage, pageCursor, row.getBaseObject, row.getBaseOffset, rowSize, allocSize)
@@ -186,7 +400,9 @@ private[window] final class RowArena(
     val rowSize = row.getSizeInBytes
     if (rowSize <= oldAllocSize) {
       Platform.putInt(oldBase, oldOff + 4L, rowSize)
-      Platform.copyMemory(row.getBaseObject, row.getBaseOffset, oldBase, oldOff + 8L, rowSize)
+      if (rowSize > 0) {
+        Platform.copyMemory(row.getBaseObject, row.getBaseOffset, oldBase, oldOff + 8L, rowSize)
+      }
       oldAddr
     } else {
       val newAddr = appendRow(row)
@@ -211,7 +427,12 @@ private[window] final class RowArena(
     target.pointTo(base, off + 8L, Platform.getInt(base, off + 4L))
   }
 
-  def compact(map: BytesToBytesMap): Boolean = {
+  /**
+   * Migrates every live address visited by `visitLive` into fresh pages and frees old pages.
+   * `visitLive` invokes its callback `(oldAddr, updateAddr)` for each live slot. Retains both old
+   * and new pages on mid-compaction OOM so every slot remains valid.
+   */
+  def compact(visitLive: ((Long, Long => Unit) => Boolean) => Unit): Boolean = {
     if (deadBytes == 0L || dataPages.isEmpty) {
       return false
     }
@@ -224,13 +445,9 @@ private[window] final class RowArena(
     var newAllocBytes = 0L
     var newLiveBytes = 0L
     var migratedOldBytes = 0L
+    var aborted = false
 
-    val iter = map.iterator()
-    while (iter.hasNext) {
-      val loc = iter.next()
-      val valBase = loc.getValueBase
-      val valOff = loc.getValueOffset
-      val oldAddr = Platform.getLong(valBase, valOff)
+    visitLive { (oldAddr, updateAddr) =>
       val oldBase = tmm.getPage(oldAddr)
       val oldOff = tmm.getOffsetInPage(oldAddr)
       val oldAllocSize = Platform.getInt(oldBase, oldOff)
@@ -241,33 +458,45 @@ private[window] final class RowArena(
       if (curPage == null || curCursor + recordBytes > curEnd) {
         val minReq = 8L + recordBytes
         val page = allocBlock(
-          math.max(minReq, nextSize), minReq,
-          oldPages.length + newPages.length + reservePages.length,
-          mapBytesUsed() + newAllocBytes)
+          math.max(minReq, nextSize), minReq, oldPages.length + newPages.length,
+          externalBytesUsed() + newAllocBytes)
         if (page == null) {
-          dataPages ++= newPages
-          if (curPage != null) {
-            currentPage = curPage
-            pageCursor = curCursor
-            pageEnd = curEnd
-          }
-          liveBytes = liveBytes - migratedOldBytes + newLiveBytes
-          deadBytes += migratedOldBytes
-          return false
+          aborted = true
+          false
+        } else {
+          newPages += page
+          newAllocBytes += page.size()
+          curPage = page
+          curCursor = page.getBaseOffset + 8L
+          curEnd = page.getBaseOffset + page.size()
+          nextSize = math.min(maxDataPageSize, nextSize * 2L)
+          val newAddr = writeRecord(curPage, curCursor, oldBase, oldOff + 8L, rowSize, allocSize)
+          curCursor += recordBytes
+          updateAddr(newAddr)
+          newLiveBytes += recordBytes
+          migratedOldBytes += 8L + oldAllocSize
+          true
         }
-        newPages += page
-        newAllocBytes += page.size()
-        curPage = page
-        curCursor = page.getBaseOffset + 8L
-        curEnd = page.getBaseOffset + page.size()
-        nextSize = math.min(maxDataPageSize, nextSize * 2L)
+      } else {
+        val newAddr = writeRecord(curPage, curCursor, oldBase, oldOff + 8L, rowSize, allocSize)
+        curCursor += recordBytes
+        updateAddr(newAddr)
+        newLiveBytes += recordBytes
+        migratedOldBytes += 8L + oldAllocSize
+        true
       }
+    }
 
-      val newAddr = writeRecord(curPage, curCursor, oldBase, oldOff + 8L, rowSize, allocSize)
-      curCursor += recordBytes
-      Platform.putLong(valBase, valOff, newAddr)
-      newLiveBytes += recordBytes
-      migratedOldBytes += 8L + oldAllocSize
+    if (aborted) {
+      dataPages ++= newPages
+      if (curPage != null) {
+        currentPage = curPage
+        pageCursor = curCursor
+        pageEnd = curEnd
+      }
+      liveBytes = liveBytes - migratedOldBytes + newLiveBytes
+      deadBytes += migratedOldBytes
+      return false
     }
 
     oldPages.foreach(freePage)
@@ -283,7 +512,6 @@ private[window] final class RowArena(
   }
 
   def freeAll(): Unit = {
-    releaseReserve()
     dataPages.foreach(freePage)
     dataPages.clear()
     currentPage = null
@@ -303,27 +531,10 @@ private[window] final class RowArena(
     val dstBase = dstPage.getBaseObject
     Platform.putInt(dstBase, dstOff, allocSize)
     Platform.putInt(dstBase, dstOff + 4L, rowSize)
-    Platform.copyMemory(srcBase, srcOff, dstBase, dstOff + 8L, rowSize)
+    if (rowSize > 0) {
+      Platform.copyMemory(srcBase, srcOff, dstBase, dstOff + 8L, rowSize)
+    }
     tmm.encodePageNumberAndOffset(dstPage, dstOff)
-  }
-
-  private def maybeGrowReserve(): Unit = {
-    if (!reserveActive) {
-      return
-    }
-    val tableBytes = (getUsed - reservedBytes) + mapBytesUsed()
-    val target = math.max(INITIAL_RESERVE_BYTES, tableBytes / RESERVE_FRACTION)
-    val needed = target - reservedBytes
-    if (needed >= RESERVE_STEP_BYTES || (reservedBytes == 0L && needed > 0L)) {
-      val desired = math.min(needed, maxDataPageSize)
-      val minReq = math.min(desired, INITIAL_RESERVE_BYTES)
-      val page = allocBlock(
-        desired, minReq, dataPages.length + reservePages.length, getUsed + mapBytesUsed())
-      if (page != null) {
-        reservePages += page
-        reservedBytes += page.size()
-      }
-    }
   }
 
   private def allocBlock(
@@ -355,69 +566,140 @@ private[window] object RowArena {
   private val MAX_DATA_PAGE_SIZE: Long = 4L * 1024L * 1024L
   private val MAX_DATA_PAGES: Int = 1024
   private val PROACTIVE_COMPACT_MIN_DEAD_BYTES: Long = 1024L * 1024L
-  private val INITIAL_RESERVE_BYTES: Long = 256L * 1024L
-  private val RESERVE_STEP_BYTES: Long = 1024L * 1024L
-  private val RESERVE_FRACTION: Long = 8L
 }
 
 /**
- * Top-1 map built directly on an unmodified [[BytesToBytesMap]].
- *  - When all output columns are fixed-length (`isFixedWidth == true`), the winning [[UnsafeRow]]
- *    is stored inline as the map value itself (no [[RowArena]], no pointer indirection, in-place
- *    overwrite, and zero-copy spill via [[UnsafeKVExternalSorter]]).
- *  - Otherwise, the map holds a fixed-width 16-byte value `[valAddr: Long, orderPrefix: Long]`
- *    pointing into a compactable [[RowArena]].
+ * Lazy-grown max-heap holding up to `limit` surviving payload addresses per group for `limit > 1`.
+ * The root (`index = 0`) is always the worst (largest under `orderSpec`) element so incoming rows
+ * worse than `prefixes(0)` are rejected in O(1) without touching [[RowArena]].
  */
-private[window] final class HashTop1Map(
+private[window] final class TopKHeap(initialCap: Int) {
+  var addrs: Array[Long] = new Array[Long](initialCap)
+  var prefixes: Array[Long] = new Array[Long](initialCap)
+  var size: Int = 0
+
+  def ensureCapacity(needed: Int, maxCap: Int): Long = {
+    if (addrs.length >= needed) {
+      0L
+    } else {
+      val newCap = math.min(maxCap, math.max(needed, addrs.length * 2))
+      val delta = (newCap - addrs.length).toLong * 16L
+      addrs = java.util.Arrays.copyOf(addrs, newCap)
+      prefixes = java.util.Arrays.copyOf(prefixes, newCap)
+      delta
+    }
+  }
+
+  def push(
+      addr: Long,
+      prefix: Long,
+      cmpSlots: (Long, Long, Long, Long) => Int): Unit = {
+    var i = size
+    size += 1
+    while (i > 0) {
+      val parent = (i - 1) >>> 1
+      if (cmpSlots(prefix, addr, prefixes(parent), addrs(parent)) > 0) {
+        addrs(i) = addrs(parent)
+        prefixes(i) = prefixes(parent)
+        i = parent
+      } else {
+        addrs(i) = addr
+        prefixes(i) = prefix
+        return
+      }
+    }
+    addrs(0) = addr
+    prefixes(0) = prefix
+  }
+
+  def replaceRoot(
+      addr: Long,
+      prefix: Long,
+      cmpSlots: (Long, Long, Long, Long) => Int): Unit = {
+    var i = 0
+    val half = size >>> 1
+    while (i < half) {
+      var child = (i << 1) + 1
+      val right = child + 1
+      if (right < size &&
+          cmpSlots(prefixes(right), addrs(right), prefixes(child), addrs(child)) > 0) {
+        child = right
+      }
+      if (cmpSlots(prefixes(child), addrs(child), prefix, addr) > 0) {
+        addrs(i) = addrs(child)
+        prefixes(i) = prefixes(child)
+        i = child
+      } else {
+        addrs(i) = addr
+        prefixes(i) = prefix
+        return
+      }
+    }
+    addrs(i) = addr
+    prefixes(i) = prefix
+  }
+}
+
+/**
+ * Grouped Top-K map built on an unmodified [[BytesToBytesMap]] with Key/Payload separation:
+ *  - `limit == 1` + fixed-length payload: stores `payloadRow` inline inside `BytesToBytesMap`
+ *    (zero [[RowArena]], zero indirection, single cache line with key).
+ *  - `limit == 1` + variable-length payload: stores `[payloadAddr: Long, orderPrefix: Long]` (16B)
+ *    pointing into a compactable [[RowArena]].
+ *  - `limit > 1`: stores `[heapId: Int, count: Int, worstPrefix: Long]` (16B) backed by lazy-grown
+ *    [[TopKHeap]]s and a compactable [[RowArena]].
+ */
+private[window] final class HashTopNMap(
     tmm: TaskMemoryManager,
-    keySchema: StructType,
-    output: Seq[Attribute],
-    orderSpec: Seq[SortOrder],
+    layout: KeyPayloadLayout,
+    val limit: Int,
     keyOperations: UnsafeRowKeyOperations,
     ordering: Ordering[InternalRow],
     maxBytes: Long) {
 
-  import HashTop1Map._
+  import HashTopNMap._
 
-  val isFixedWidth: Boolean = output.forall(a => UnsafeRow.isFixedLength(a.dataType))
-  private val outputSchema: StructType = DataTypeUtils.fromAttributes(output)
+  private val inlineFixedTop1: Boolean = limit == 1 && layout.isFixedPayload
+  private val numKeyFields: Int = layout.partitionSpec.length
+  private val numPayloadFields: Int = layout.payloadAttrs.length
 
-  private val firstOrder = BindReferences.bindReference(orderSpec.head, output)
-  private val prefixComparator = SortPrefixUtils.getPrefixComparator(firstOrder)
-  private val hasPrefix = prefixComparator.compare(0L, 1L) != 0
-  private val prefixExpr = SortPrefix(firstOrder)
-  private val prefixNullVal = prefixExpr.nullValue
-  private lazy val bestPrefixProj = UnsafeProjection.create(Seq(prefixExpr))
+  private val firstOrder = BindReferences.bindReference(
+    layout.remappedOrderSpec.head, layout.orderCompareAttrs)
+  private val prefixComparator: PrefixComparator = SortPrefixUtils.getPrefixComparator(firstOrder)
+  private val hasPrefix: Boolean = prefixComparator.compare(0L, 1L) != 0
+  private val prefixExpr: SortPrefix = SortPrefix(firstOrder)
+  private val prefixNullVal: Long = prefixExpr.nullValue
+  private lazy val bestPrefixProj: UnsafeProjection = UnsafeProjection.create(Seq(prefixExpr))
 
-  // Fast direct prefix reader for L1-hot inline fixed-width rows stored inside BytesToBytesMap.
-  private val fixedPrefixReader: UnsafeRow => Long = if (!isFixedWidth || !hasPrefix) {
-    null
-  } else {
-    firstOrder.child match {
-      case BoundReference(ord, dt, nullable) =>
-        dt match {
-          case BooleanType => (r: UnsafeRow) =>
-            if (nullable && r.isNullAt(ord)) prefixNullVal else if (r.getBoolean(ord)) 1L else 0L
-          case ByteType => (r: UnsafeRow) =>
-            if (nullable && r.isNullAt(ord)) prefixNullVal else r.getByte(ord).toLong
-          case ShortType => (r: UnsafeRow) =>
-            if (nullable && r.isNullAt(ord)) prefixNullVal else r.getShort(ord).toLong
-          case IntegerType | DateType | _: YearMonthIntervalType => (r: UnsafeRow) =>
-            if (nullable && r.isNullAt(ord)) prefixNullVal else r.getInt(ord).toLong
-          case LongType | TimestampType | TimestampNTZType | _: TimeType |
-              _: DayTimeIntervalType => (r: UnsafeRow) =>
-            if (nullable && r.isNullAt(ord)) prefixNullVal else r.getLong(ord)
-          case FloatType => (r: UnsafeRow) =>
-            if (nullable && r.isNullAt(ord)) prefixNullVal
-            else DoublePrefixComparator.computePrefix(r.getFloat(ord).toDouble)
-          case DoubleType => (r: UnsafeRow) =>
-            if (nullable && r.isNullAt(ord)) prefixNullVal
-            else DoublePrefixComparator.computePrefix(r.getDouble(ord))
-          case _ => null
-        }
-      case _ => null
+  private val inlinePrefixReader: UnsafeRow => Long =
+    if (!inlineFixedTop1 || !hasPrefix || layout.orderReferencesKey) {
+      null
+    } else {
+      firstOrder.child match {
+        case BoundReference(ord, dt, nullable) =>
+          dt match {
+            case BooleanType => (r: UnsafeRow) =>
+              if (nullable && r.isNullAt(ord)) prefixNullVal else if (r.getBoolean(ord)) 1L else 0L
+            case ByteType => (r: UnsafeRow) =>
+              if (nullable && r.isNullAt(ord)) prefixNullVal else r.getByte(ord).toLong
+            case ShortType => (r: UnsafeRow) =>
+              if (nullable && r.isNullAt(ord)) prefixNullVal else r.getShort(ord).toLong
+            case IntegerType | DateType | _: YearMonthIntervalType => (r: UnsafeRow) =>
+              if (nullable && r.isNullAt(ord)) prefixNullVal else r.getInt(ord).toLong
+            case LongType | TimestampType | TimestampNTZType | _: TimeType |
+                _: DayTimeIntervalType => (r: UnsafeRow) =>
+              if (nullable && r.isNullAt(ord)) prefixNullVal else r.getLong(ord)
+            case FloatType => (r: UnsafeRow) =>
+              if (nullable && r.isNullAt(ord)) prefixNullVal
+              else DoublePrefixComparator.computePrefix(r.getFloat(ord).toDouble)
+            case DoubleType => (r: UnsafeRow) =>
+              if (nullable && r.isNullAt(ord)) prefixNullVal
+              else DoublePrefixComparator.computePrefix(r.getDouble(ord))
+            case _ => null
+          }
+        case _ => null
+      }
     }
-  }
 
   private val initialCapacity: Int = {
     val cap = if (maxBytes == Long.MaxValue) 16384 else math.min(4096, (maxBytes / 256L).toInt)
@@ -435,59 +717,108 @@ private[window] final class HashTop1Map(
     new BytesToBytesMap(tmm, initialCapacity, pageSize, keyOperations)
   }
 
-  private val arena: RowArena =
-    if (isFixedWidth) null else new RowArena(tmm, maxBytes, () => map.getTotalMemoryConsumption)
-  private val valueBuf = if (isFixedWidth) null else new Array[Long](2)
-  private val bestRow = new UnsafeRow(output.length)
+  private val heaps: ArrayBuffer[TopKHeap] =
+    if (limit > 1) new ArrayBuffer[TopKHeap]() else null
+  private var heapBytesUsed: Long = 0L
+
+  private val arena: RowArena = if (inlineFixedTop1) {
+    null
+  } else {
+    new RowArena(tmm, maxBytes, () => map.getTotalMemoryConsumption + heapBytesUsed)
+  }
+
+  private val valueBuf = if (inlineFixedTop1) null else new Array[Long](2)
+  private val cmpRowA = new UnsafeRow(numPayloadFields)
+  private val cmpRowB = new UnsafeRow(numPayloadFields)
+  private val joinedA = if (layout.orderReferencesKey) new JoinedRow else null
+  private val joinedB = if (layout.orderReferencesKey) new JoinedRow else null
   private var lastLoc: BytesToBytesMap#Location = _
+  private var activeKey: UnsafeRow = _
   private var peakBytes: Long = totalMemoryUsed
 
   def numKeys: Int = map.numKeys()
 
   def totalMemoryUsed: Long =
-    map.getTotalMemoryConsumption + (if (arena == null) 0L else arena.getUsed)
+    map.getTotalMemoryConsumption + heapBytesUsed + (if (arena == null) 0L else arena.getUsed)
 
   def peakMemoryUsed: Long = {
     peakBytes = math.max(peakBytes, totalMemoryUsed)
     math.max(
       peakBytes,
-      map.getPeakMemoryUsedBytes + (if (arena == null) 0L else arena.getPeakBytes))
+      map.getPeakMemoryUsedBytes + heapBytesUsed + (if (arena == null) 0L else arena.getPeakBytes))
   }
 
-  def releaseSorterReserve(): Long = if (arena == null) 0L else arena.releaseReserve()
-
-  /**
-   * Zero-copy in-place spill for fixed-width rows: reuses `map.getArray()` inside
-   * [[UnsafeKVExternalSorter]] and resets `map` for the next epoch.
-   */
-  def destructAndCreateKVSorter(): UnsafeKVExternalSorter = {
-    assert(isFixedWidth)
-    peakBytes = math.max(peakBytes, totalMemoryUsed)
-    val conf = SparkEnv.get.conf
-    new UnsafeKVExternalSorter(
-      keySchema,
-      outputSchema,
-      SparkEnv.get.blockManager,
-      SparkEnv.get.serializerManager,
-      map.getPageSizeBytes,
-      conf.get(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD),
-      conf.get(config.SHUFFLE_SPILL_MAX_SIZE_FORCE_SPILL_THRESHOLD),
-      map)
-  }
-
-  private def readInlineBestPrefix(valBase: Object, valOff: Long, valLen: Int): Long = {
-    bestRow.pointTo(valBase, valOff, valLen)
-    if (fixedPrefixReader != null) {
-      fixedPrefixReader(bestRow)
+  private def comparePayloads(key: UnsafeRow, a: UnsafeRow, b: UnsafeRow): Int = {
+    if (layout.orderReferencesKey) {
+      ordering.compare(joinedA(key, a), joinedB(key, b))
     } else {
-      val p = bestPrefixProj.apply(bestRow)
+      ordering.compare(a, b)
+    }
+  }
+
+  private val cmpHeapSlots: (Long, Long, Long, Long) => Int =
+    (pA: Long, addrA: Long, pB: Long, addrB: Long) => {
+      val c = if (hasPrefix) prefixComparator.compare(pA, pB) else 0
+      if (c != 0) {
+        c
+      } else {
+        arena.pointToRow(addrA, cmpRowA)
+        arena.pointToRow(addrB, cmpRowB)
+        comparePayloads(activeKey, cmpRowA, cmpRowB)
+      }
+    }
+
+  private def readInlineBestPrefix(key: UnsafeRow, valBase: Object, valOff: Long, valLen: Int):
+      Long = {
+    cmpRowB.pointTo(valBase, valOff, valLen)
+    if (inlinePrefixReader != null) {
+      inlinePrefixReader(cmpRowB)
+    } else {
+      val rowForProj: InternalRow =
+        if (layout.orderReferencesKey) joinedB(key, cmpRowB) else cmpRowB
+      val p = bestPrefixProj.apply(rowForProj)
       if (p.isNullAt(0)) prefixNullVal else p.getLong(0)
     }
   }
 
+  private def compactArena(): Boolean = {
+    arena.compact { visit =>
+      if (limit == 1) {
+        val iter = map.iterator()
+        var cont = true
+        while (cont && iter.hasNext) {
+          val loc = iter.next()
+          val vb = loc.getValueBase
+          val vo = loc.getValueOffset
+          cont = visit(Platform.getLong(vb, vo), newAddr => Platform.putLong(vb, vo, newAddr))
+        }
+      } else {
+        var hIdx = 0
+        var cont = true
+        while (cont && hIdx < heaps.length) {
+          val h = heaps(hIdx)
+          var j = 0
+          while (cont && j < h.size) {
+            val slot = j
+            cont = visit(h.addrs(slot), newAddr => h.addrs(slot) = newAddr)
+            j += 1
+          }
+          hIdx += 1
+        }
+      }
+    }
+  }
+
+  private def appendToArena(payload: UnsafeRow): Long = {
+    var addr = arena.appendRow(payload)
+    if (addr == 0L && arena.shouldCompact && compactArena()) {
+      addr = arena.appendRow(payload)
+    }
+    addr
+  }
+
   /**
-   * Probes using only `key` and `newPrefix` without materializing payload columns. Returns
-   * [[PROBE_REJECT]] when an existing group already holds a strictly better prefix.
+   * Probes using only `key` and `newPrefix` before payload columns are evaluated/materialized.
    */
   def probeKey(key: UnsafeRow, hash: Int, newPrefix: Long): Int = {
     val loc = if (keyOperations == null) {
@@ -498,11 +829,13 @@ private[window] final class HashTop1Map(
     lastLoc = loc
     if (!loc.isDefined) {
       PROBE_ACCEPT
+    } else if (limit > 1 && Platform.getInt(loc.getValueBase, loc.getValueOffset + 4L) < limit) {
+      PROBE_ACCEPT
     } else if (!hasPrefix) {
       PROBE_NEED_FULL_CMP
     } else {
-      val bestPrefix = if (isFixedWidth) {
-        readInlineBestPrefix(loc.getValueBase, loc.getValueOffset, loc.getValueLength)
+      val bestPrefix = if (inlineFixedTop1) {
+        readInlineBestPrefix(key, loc.getValueBase, loc.getValueOffset, loc.getValueLength)
       } else {
         Platform.getLong(loc.getValueBase, loc.getValueOffset + 8L)
       }
@@ -514,99 +847,232 @@ private[window] final class HashTop1Map(
   }
 
   /**
-   * Completes an insert or update for the key just probed by [[probeKey]]. Returns `false` if
-   * memory could not be acquired (after attempting arena compaction for variable-length rows).
+   * Completes an insert/update for the key just probed by [[probeKey]]. Returns `false` if memory
+   * is exhausted (after attempting arena compaction).
    */
   def applyProbed(
       key: UnsafeRow,
-      row: UnsafeRow,
+      payload: UnsafeRow,
       newPrefix: Long,
       needFullCmp: Boolean): Boolean = {
     val loc = lastLoc
-    if (isFixedWidth) {
+    if (inlineFixedTop1) {
       if (!loc.isDefined) {
         if (maxBytes != Long.MaxValue && totalMemoryUsed > maxBytes) {
           return false
         }
         if (!loc.append(
             key.getBaseObject, key.getBaseOffset, key.getSizeInBytes,
-            row.getBaseObject, row.getBaseOffset, row.getSizeInBytes)) {
+            payload.getBaseObject, payload.getBaseOffset, payload.getSizeInBytes)) {
           return false
         }
       } else {
-        val valBase = loc.getValueBase
-        val valOff = loc.getValueOffset
-        val valLen = loc.getValueLength
+        val vb = loc.getValueBase
+        val vo = loc.getValueOffset
+        val vl = loc.getValueLength
         if (needFullCmp) {
-          bestRow.pointTo(valBase, valOff, valLen)
-          if (ordering.compare(row, bestRow) >= 0) {
+          cmpRowB.pointTo(vb, vo, vl)
+          if (comparePayloads(key, payload, cmpRowB) >= 0) {
             return true
           }
         }
-        Platform.copyMemory(row.getBaseObject, row.getBaseOffset, valBase, valOff, valLen)
-      }
-    } else if (!loc.isDefined) {
-      if (maxBytes != Long.MaxValue && totalMemoryUsed > maxBytes) {
-        if (!arena.shouldCompact || !arena.compact(map) || totalMemoryUsed > maxBytes) {
-          return false
+        if (vl > 0) {
+          Platform.copyMemory(payload.getBaseObject, payload.getBaseOffset, vb, vo, vl)
         }
       }
-      var valAddr = arena.appendRow(row)
-      if (valAddr == 0L && arena.shouldCompact && arena.compact(map)) {
-        valAddr = arena.appendRow(row)
-      }
-      if (valAddr == 0L) {
-        return false
-      }
-      valueBuf(0) = valAddr
-      valueBuf(1) = newPrefix
-      if (!loc.append(
-          key.getBaseObject, key.getBaseOffset, key.getSizeInBytes,
-          valueBuf, Platform.LONG_ARRAY_OFFSET, 16)) {
-        arena.markDead(valAddr)
+    } else if (limit == 1) {
+      if (!applyVarLenTop1(loc, key, payload, newPrefix, needFullCmp)) {
         return false
       }
     } else {
-      val valBase = loc.getValueBase
-      val valOff = loc.getValueOffset
-      val oldAddr = Platform.getLong(valBase, valOff)
-      if (needFullCmp) {
-        arena.pointToRow(oldAddr, bestRow)
-        if (ordering.compare(row, bestRow) >= 0) {
-          return true
-        }
-      }
-      var newAddr = arena.updateRow(oldAddr, row)
-      if (newAddr == 0L && arena.shouldCompact && arena.compact(map)) {
-        newAddr = arena.updateRow(Platform.getLong(valBase, valOff), row)
-      }
-      if (newAddr == 0L) {
+      if (!applyTopK(loc, key, payload, newPrefix, needFullCmp)) {
         return false
-      }
-      Platform.putLong(valBase, valOff, newAddr)
-      Platform.putLong(valBase, valOff + 8L, newPrefix)
-      if (arena.shouldProactivelyCompact) {
-        arena.compact(map)
       }
     }
     peakBytes = math.max(peakBytes, totalMemoryUsed)
     true
   }
 
-  def destructiveRowIterator(): Iterator[UnsafeRow] = {
+  private def applyVarLenTop1(
+      loc: BytesToBytesMap#Location,
+      key: UnsafeRow,
+      payload: UnsafeRow,
+      newPrefix: Long,
+      needFullCmp: Boolean): Boolean = {
+    if (!loc.isDefined) {
+      if (maxBytes != Long.MaxValue && totalMemoryUsed > maxBytes) {
+        if (!arena.shouldCompact || !compactArena() || totalMemoryUsed > maxBytes) {
+          return false
+        }
+      }
+      val addr = appendToArena(payload)
+      if (addr == 0L) {
+        return false
+      }
+      valueBuf(0) = addr
+      valueBuf(1) = newPrefix
+      if (!loc.append(
+          key.getBaseObject, key.getBaseOffset, key.getSizeInBytes,
+          valueBuf, Platform.LONG_ARRAY_OFFSET, 16)) {
+        arena.markDead(addr)
+        return false
+      }
+    } else {
+      val vb = loc.getValueBase
+      val vo = loc.getValueOffset
+      val oldAddr = Platform.getLong(vb, vo)
+      if (needFullCmp) {
+        arena.pointToRow(oldAddr, cmpRowB)
+        if (comparePayloads(key, payload, cmpRowB) >= 0) {
+          return true
+        }
+      }
+      var newAddr = arena.updateRow(oldAddr, payload)
+      if (newAddr == 0L && arena.shouldCompact && compactArena()) {
+        newAddr = arena.updateRow(Platform.getLong(vb, vo), payload)
+      }
+      if (newAddr == 0L) {
+        return false
+      }
+      Platform.putLong(vb, vo, newAddr)
+      Platform.putLong(vb, vo + 8L, newPrefix)
+      if (arena.shouldProactivelyCompact) {
+        compactArena()
+      }
+    }
+    true
+  }
+
+  private def applyTopK(
+      loc: BytesToBytesMap#Location,
+      key: UnsafeRow,
+      payload: UnsafeRow,
+      newPrefix: Long,
+      needFullCmp: Boolean): Boolean = {
+    activeKey = key
+    if (!loc.isDefined) {
+      if (maxBytes != Long.MaxValue && totalMemoryUsed > maxBytes) {
+        if (!arena.shouldCompact || !compactArena() || totalMemoryUsed > maxBytes) {
+          return false
+        }
+      }
+      val addr = appendToArena(payload)
+      if (addr == 0L) {
+        return false
+      }
+      val heapId = heaps.length
+      val initCap = math.min(limit, 4)
+      val heap = new TopKHeap(initCap)
+      heap.push(addr, newPrefix, cmpHeapSlots)
+      // Pack (heapId: Int, count = 1: Int) into first 8 bytes, worstPrefix into second 8 bytes.
+      valueBuf(0) = (heapId.toLong & 0xffffffffL) | (1L << 32)
+      valueBuf(1) = newPrefix
+      if (!loc.append(
+          key.getBaseObject, key.getBaseOffset, key.getSizeInBytes,
+          valueBuf, Platform.LONG_ARRAY_OFFSET, 16)) {
+        arena.markDead(addr)
+        return false
+      }
+      heaps += heap
+      heapBytesUsed += initCap.toLong * 16L + 48L
+    } else {
+      val vb = loc.getValueBase
+      val vo = loc.getValueOffset
+      val heapId = Platform.getInt(vb, vo)
+      val heap = heaps(heapId)
+      if (heap.size < limit) {
+        if (maxBytes != Long.MaxValue && totalMemoryUsed > maxBytes) {
+          if (!arena.shouldCompact || !compactArena() || totalMemoryUsed > maxBytes) {
+            return false
+          }
+        }
+        val addr = appendToArena(payload)
+        if (addr == 0L) {
+          return false
+        }
+        heapBytesUsed += heap.ensureCapacity(heap.size + 1, limit)
+        heap.push(addr, newPrefix, cmpHeapSlots)
+        Platform.putInt(vb, vo + 4L, heap.size)
+        Platform.putLong(vb, vo + 8L, heap.prefixes(0))
+      } else {
+        if (needFullCmp) {
+          arena.pointToRow(heap.addrs(0), cmpRowB)
+          if (comparePayloads(key, payload, cmpRowB) >= 0) {
+            return true
+          }
+        }
+        var newAddr = arena.updateRow(heap.addrs(0), payload)
+        if (newAddr == 0L && arena.shouldCompact && compactArena()) {
+          newAddr = arena.updateRow(heap.addrs(0), payload)
+        }
+        if (newAddr == 0L) {
+          return false
+        }
+        heap.replaceRoot(newAddr, newPrefix, cmpHeapSlots)
+        Platform.putLong(vb, vo + 8L, heap.prefixes(0))
+        if (arena.shouldProactivelyCompact) {
+          compactArena()
+        }
+      }
+    }
+    true
+  }
+
+  /**
+   * Visits every surviving `(keyRow, payloadRow, prefix)` in the map destructively, freeing the
+   * map's pointer array immediately and releasing map pages as consumed.
+   */
+  def destructiveEntryIterator(): Iterator[(UnsafeRow, UnsafeRow, Long)] = {
     peakBytes = math.max(peakBytes, totalMemoryUsed)
     val iter = map.destructiveIterator()
-    val emitRow = new UnsafeRow(output.length)
-    new Iterator[UnsafeRow] {
-      override def hasNext: Boolean = iter.hasNext
-      override def next(): UnsafeRow = {
-        val loc = iter.next()
-        if (isFixedWidth) {
-          emitRow.pointTo(loc.getValueBase, loc.getValueOffset, loc.getValueLength)
-        } else {
-          arena.pointToRow(Platform.getLong(loc.getValueBase, loc.getValueOffset), emitRow)
+    val emitKey = new UnsafeRow(numKeyFields)
+    val emitPayload = new UnsafeRow(numPayloadFields)
+    if (limit == 1) {
+      new Iterator[(UnsafeRow, UnsafeRow, Long)] {
+        override def hasNext: Boolean = iter.hasNext
+        override def next(): (UnsafeRow, UnsafeRow, Long) = {
+          val loc = iter.next()
+          emitKey.pointTo(loc.getKeyBase, loc.getKeyOffset, loc.getKeyLength)
+          val prefix = if (inlineFixedTop1) {
+            emitPayload.pointTo(loc.getValueBase, loc.getValueOffset, loc.getValueLength)
+            if (hasPrefix) {
+              readInlineBestPrefix(emitKey, loc.getValueBase, loc.getValueOffset,
+                loc.getValueLength)
+            } else {
+              0L
+            }
+          } else {
+            arena.pointToRow(Platform.getLong(loc.getValueBase, loc.getValueOffset), emitPayload)
+            Platform.getLong(loc.getValueBase, loc.getValueOffset + 8L)
+          }
+          (emitKey, emitPayload, prefix)
         }
-        emitRow
+      }
+    } else {
+      new Iterator[(UnsafeRow, UnsafeRow, Long)] {
+        private var curHeap: TopKHeap = _
+        private var idx: Int = 0
+        private def advance(): Boolean = {
+          while (curHeap == null || idx >= curHeap.size) {
+            if (!iter.hasNext) {
+              curHeap = null
+              return false
+            }
+            val loc = iter.next()
+            emitKey.pointTo(loc.getKeyBase, loc.getKeyOffset, loc.getKeyLength)
+            curHeap = heaps(Platform.getInt(loc.getValueBase, loc.getValueOffset))
+            idx = 0
+          }
+          true
+        }
+        override def hasNext: Boolean = advance()
+        override def next(): (UnsafeRow, UnsafeRow, Long) = {
+          if (!hasNext) throw new NoSuchElementException
+          arena.pointToRow(curHeap.addrs(idx), emitPayload)
+          val p = curHeap.prefixes(idx)
+          idx += 1
+          (emitKey, emitPayload, p)
+        }
       }
     }
   }
@@ -617,131 +1083,27 @@ private[window] final class HashTop1Map(
     if (arena != null) {
       arena.freeAll()
     }
+    if (heaps != null) {
+      heaps.clear()
+      heapBytesUsed = 0L
+    }
   }
 }
 
-private[window] object HashTop1Map {
+private[window] object HashTopNMap {
   final val PROBE_REJECT: Int = 0
   final val PROBE_NEED_FULL_CMP: Int = 1
   final val PROBE_ACCEPT: Int = 2
 }
 
 /**
- * Emits the first row of each semantic partition group from a stream already sorted by
- * `partitionSpec ++ orderSpec`, supporting [[UnsafeRowKeyOperations]] without per-row copies.
+ * Per-task driver for hash-based [[PartialHash]] and [[FinalHash]] `WindowGroupLimitExec`
+ * (`RowNumber`, `limit >= 1`). Uses Grace-Hash radix partitioning for O(N) spill without sorting,
+ * falling back to single-partition external sort only if recursion reaches `MAX_SPILL_DEPTH`.
  */
-private[window] final class Top1SortedMergeIterator(
-    sortedInput: Iterator[InternalRow],
-    output: Seq[Attribute],
-    partitionSpec: Seq[Expression],
-    keyOperations: UnsafeRowKeyOperations)
-  extends Iterator[InternalRow] {
-
-  private val grouping = UnsafeProjection.create(partitionSpec, output)
-  private var currentGroup: UnsafeRow = _
-  private var nextRow: UnsafeRow = _
-  private var rowReady: Boolean = false
-
-  override def hasNext: Boolean = {
-    while (!rowReady && sortedInput.hasNext) {
-      val row = sortedInput.next().asInstanceOf[UnsafeRow]
-      val group = grouping.apply(row)
-      val same = currentGroup != null &&
-        (if (keyOperations == null) {
-          group == currentGroup
-        } else {
-          keyOperations.areEqual(group, currentGroup)
-        })
-      if (!same) {
-        currentGroup = group.copy()
-        nextRow = row
-        rowReady = true
-      }
-    }
-    rowReady
-  }
-
-  override def next(): InternalRow = {
-    if (!hasNext) {
-      throw new NoSuchElementException
-    }
-    rowReady = false
-    nextRow
-  }
-}
-
-/**
- * Merges rows grouped by partition key from an [[UnsafeKVExternalSorter]] iterator, emitting the
- * best row per semantic group under `ordering`.
- */
-private[window] final class Top1KVMergeIterator(
-    kvIter: KVIterator[UnsafeRow, UnsafeRow],
-    ordering: Ordering[InternalRow],
-    keyOperations: UnsafeRowKeyOperations)
-  extends Iterator[InternalRow] {
-
-  private var nextKey: UnsafeRow = _
-  private var nextVal: UnsafeRow = _
-  private var hasBuffered: Boolean = false
-  private var bestRow: UnsafeRow = _
-  private var ready: Boolean = false
-
-  private def keysEqual(a: UnsafeRow, b: UnsafeRow): Boolean = {
-    if (keyOperations == null) a == b else keyOperations.areEqual(a, b)
-  }
-
-  private def advanceGroup(): Boolean = {
-    if (!hasBuffered) {
-      if (!kvIter.next()) {
-        return false
-      }
-      nextKey = kvIter.getKey
-      nextVal = kvIter.getValue
-    }
-    hasBuffered = false
-    val groupKey = nextKey.copy()
-    bestRow = nextVal.copy()
-    var more = kvIter.next()
-    while (more && keysEqual(kvIter.getKey, groupKey)) {
-      val candidate = kvIter.getValue
-      if (ordering.compare(candidate, bestRow) < 0) {
-        bestRow = candidate.copy()
-      }
-      more = kvIter.next()
-    }
-    if (more) {
-      nextKey = kvIter.getKey
-      nextVal = kvIter.getValue
-      hasBuffered = true
-    }
-    true
-  }
-
-  override def hasNext: Boolean = {
-    if (!ready) {
-      ready = advanceGroup()
-    }
-    ready
-  }
-
-  override def next(): InternalRow = {
-    if (!hasNext) {
-      throw new NoSuchElementException
-    }
-    ready = false
-    bestRow
-  }
-}
-
-/**
- * Per-task driver for hash-based [[PartialHash]] and [[FinalHash]] top-1 `WindowGroupLimitExec`,
- * shared by both WholeStageCodegen (enabling late payload materialization via [[probe]] /
- * [[acceptRow]]) and the interpreted [[HashTop1LimitIterator]] fallback.
- */
-private[window] final class HashTop1Driver(
-    output: Seq[Attribute],
-    partitionSpec: Seq[Expression],
-    orderSpec: Seq[SortOrder],
+private[window] final class HashTopNDriver(
+    layout: KeyPayloadLayout,
+    limit: Int,
     isPartial: Boolean,
     adaptivePartialEnabled: Boolean,
     minRows: Long,
@@ -751,29 +1113,29 @@ private[window] final class HashTop1Driver(
     spillSize: SQLMetric,
     numTasksFallBacked: SQLMetric) {
 
-  import HashTop1Driver._
-  import HashTop1Map._
+  import HashTopNDriver._
+  import HashTopNMap._
 
   private val tmm = taskContext.taskMemoryManager()
-  private val keySchema = StructType(partitionSpec.zipWithIndex.map { case (e, i) =>
-    StructField(s"k$i", e.dataType, e.nullable)
-  })
   private val keyOperations: UnsafeRowKeyOperations =
-    if (UnsafeRowUtils.isBinaryStable(keySchema)) null else new UnsafeRowKeyOperations(keySchema)
-  private val ordering = GenerateOrdering.generate(orderSpec, output)
+    if (layout.binaryStableKey) null else new UnsafeRowKeyOperations(layout.keySchema)
+  private val ordering =
+    GenerateOrdering.generate(layout.remappedOrderSpec, layout.orderCompareAttrs)
   private val adaptive = isPartial && adaptivePartialEnabled
+  private val reconstructProj = UnsafeProjection.create(layout.reconstructExprs)
+  private val reconstructJoin = new JoinedRow
 
-  private var currentMap: HashTop1Map = _
-  private var sorter: UnsafeExternalRowSorter = _
-  private var kvSorter: UnsafeKVExternalSorter = _
-  private var drainIter: Iterator[InternalRow] = _
+  private var currentMap: HashTopNMap = _
+  private var activeSpill: GracePartitionSpill = _
+  private val pendingPartitions = new ArrayBuffer[SpillPartition]()
+  private var drainIter: Iterator[UnsafeRow] = _
+  private var fallbackSorter: UnsafeExternalRowSorter = _
 
   private var processedRows = 0L
   private var nextCheckRow = minRows
   private var checkKeys = 0L
   private var windowKeys = 0L
   private var bypassed = false
-  private var directToSorter = false
   private var spilled = false
   private var buildFinished = false
   private var closed = false
@@ -784,38 +1146,11 @@ private[window] final class HashTop1Driver(
 
   def isBypassed: Boolean = bypassed
 
-  private def createMap(): HashTop1Map =
-    new HashTop1Map(tmm, keySchema, output, orderSpec, keyOperations, ordering, testMaxBytes)
+  def reconstructRow(key: UnsafeRow, payload: UnsafeRow): UnsafeRow =
+    reconstructProj.apply(reconstructJoin(key, payload))
 
-  private def ensureSorter(releasedReserveBytes: Long = 0L): UnsafeExternalRowSorter = {
-    if (sorter == null) {
-      val sortOrder = partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec
-      val sortOrdering = RowOrdering.create(sortOrder, output)
-      val boundFirst = BindReferences.bindReference(sortOrder.head, output)
-      val prefixCmp = SortPrefixUtils.getPrefixComparator(boundFirst)
-      val prefixExpr = SortPrefix(boundFirst)
-      val prefixProj = UnsafeProjection.create(Seq(prefixExpr))
-      val prefixComputer = new UnsafeExternalRowSorter.PrefixComputer {
-        private val result = new UnsafeExternalRowSorter.PrefixComputer.Prefix
-        override def computePrefix(row: InternalRow):
-            UnsafeExternalRowSorter.PrefixComputer.Prefix = {
-          val prefix = prefixProj.apply(row)
-          result.isNull = prefix.isNullAt(0)
-          result.value = if (result.isNull) prefixExpr.nullValue else prefix.getLong(0)
-          result
-        }
-      }
-      val pageSize = if (releasedReserveBytes > 0L) {
-        math.min(tmm.pageSizeBytes(), math.max(64L * 1024L, releasedReserveBytes / 2L))
-      } else {
-        tmm.pageSizeBytes()
-      }
-      sorter = UnsafeExternalRowSorter.create(
-        DataTypeUtils.fromAttributes(output), sortOrdering, prefixCmp, prefixComputer, pageSize,
-        false)
-    }
-    sorter
-  }
+  private def createMap(): HashTopNMap =
+    new HashTopNMap(tmm, layout, limit, keyOperations, ordering, testMaxBytes)
 
   private def freeCurrentMap(): Unit = {
     if (currentMap != null) {
@@ -825,33 +1160,12 @@ private[window] final class HashTop1Driver(
     }
   }
 
-  private def cleanupSorter(): Unit = {
-    if (sorter != null) {
-      peakMemoryBytes = math.max(peakMemoryBytes, sorter.getPeakMemoryUsage)
-      accSpillSize += sorter.getSpillSize
-      sorter.cleanupResources()
-      sorter = null
-    }
-    if (kvSorter != null) {
-      peakMemoryBytes = math.max(peakMemoryBytes, kvSorter.getPeakMemoryUsedBytes)
-      accSpillSize += kvSorter.getSpillSize
-      kvSorter.cleanupResources()
-      kvSorter = null
-    }
-  }
-
-  private def drainMapToSorter(): Unit = {
-    if (currentMap != null) {
-      peakMemoryBytes = math.max(peakMemoryBytes, currentMap.peakMemoryUsed)
-      val released = currentMap.releaseSorterReserve()
-      if (currentMap.numKeys > 0) {
-        val iter = currentMap.destructiveRowIterator()
-        val s = ensureSorter(released)
-        while (iter.hasNext) {
-          s.insertRow(iter.next())
-        }
-      }
-      freeCurrentMap()
+  private def cleanupFallbackSorter(): Unit = {
+    if (fallbackSorter != null) {
+      peakMemoryBytes = math.max(peakMemoryBytes, fallbackSorter.getPeakMemoryUsage)
+      accSpillSize += fallbackSorter.getSpillSize
+      fallbackSorter.cleanupResources()
+      fallbackSorter = null
     }
   }
 
@@ -880,46 +1194,55 @@ private[window] final class HashTop1Driver(
 
   private def freezeForBypass(): Unit = {
     bypassed = true
-    val parts = new ArrayBuffer[Iterator[InternalRow]]()
-    if (kvSorter != null) {
-      parts += new Top1KVMergeIterator(kvSorter.sortedIterator(), ordering, keyOperations)
-    }
-    if (sorter != null) {
-      parts += new Top1SortedMergeIterator(sorter.sort(), output, partitionSpec, keyOperations)
-    }
     if (currentMap != null && currentMap.numKeys > 0) {
-      parts += currentMap.destructiveRowIterator()
+      drainIter = mapToOutputIter(currentMap)
     } else {
       freeCurrentMap()
+      drainIter = null
     }
-    drainIter = if (parts.nonEmpty) parts.iterator.flatten else null
   }
 
-  private def fallbackDirectToSorter(row: UnsafeRow): Unit = {
-    freeCurrentMap()
+  private def mapToOutputIter(mapToDrain: HashTopNMap): Iterator[UnsafeRow] = {
+    val iter = mapToDrain.destructiveEntryIterator()
+    new Iterator[UnsafeRow] {
+      override def hasNext: Boolean = iter.hasNext
+      override def next(): UnsafeRow = {
+        val (k, p, _) = iter.next()
+        reconstructRow(k, p)
+      }
+    }
+  }
+
+  private def spillCurrentMapToPartitions(depth: Int): GracePartitionSpill = {
     spilled = true
-    ensureSorter().insertRow(row)
-    directToSorter = true
+    val spill = new GracePartitionSpill(NUM_SPILL_PARTITIONS, depth, keyOperations)
+    if (currentMap != null) {
+      peakMemoryBytes = math.max(peakMemoryBytes, currentMap.peakMemoryUsed)
+      val iter = currentMap.destructiveEntryIterator()
+      while (iter.hasNext) {
+        val (k, p, prefix) = iter.next()
+        spill.write(k, p, prefix)
+      }
+      freeCurrentMap()
+    }
+    spill
   }
 
-  /**
-   * Fast probe using only partition key and 64-bit sort prefix. Called from WholeStageCodegen
-   * before evaluating/materializing payload columns.
-   */
+  /** Fast probe called by WholeStageCodegen before evaluating/materializing payload columns. */
   def probe(key: UnsafeRow, hash: Int, prefix: Long): Int = {
     if (bypassed) {
       return ACTION_PASSTHROUGH
     }
-    if (directToSorter) {
-      return ACTION_SORTER
+    if (activeSpill != null) {
+      return ACTION_SPILL
     }
     if (currentMap == null) {
       try {
         currentMap = createMap()
       } catch {
         case _: SparkOutOfMemoryError =>
-          directToSorter = true
-          return ACTION_SORTER
+          activeSpill = spillCurrentMapToPartitions(depth = 0)
+          return ACTION_SPILL
       }
     }
     currentMap.probeKey(key, hash, prefix) match {
@@ -934,88 +1257,44 @@ private[window] final class HashTop1Driver(
   }
 
   /**
-   * Applies a materialized row after [[probe]] returned [[ACTION_ACCEPT]] or [[ACTION_FULL_CMP]].
-   * Returns `true` iff spill-check bypass fired on this row so the caller must emit it directly.
+   * Applies a materialized `(key, payload)` after [[probe]] returned [[ACTION_ACCEPT]] or
+   * [[ACTION_FULL_CMP]]. Returns `true` iff spill-check bypass fired on this row.
    */
-  def acceptRow(key: UnsafeRow, row: UnsafeRow, prefix: Long, needFullCmp: Boolean): Boolean = {
-    if (currentMap.applyProbed(key, row, prefix, needFullCmp)) {
+  def acceptRow(
+      key: UnsafeRow,
+      payload: UnsafeRow,
+      prefix: Long,
+      needFullCmp: Boolean): Boolean = {
+    if (currentMap.applyProbed(key, payload, prefix, needFullCmp)) {
       checkPeriodicBypass()
       false
     } else if (shouldBypassAtSpill()) {
       freezeForBypass()
       true
     } else {
-      spilled = true
-      val hadEntries = currentMap.numKeys > 0
-      if (hadEntries && currentMap.isFixedWidth && sorter == null) {
-        // Zero-copy in-place spill via UnsafeKVExternalSorter (reuses map's array & resets map).
-        val s = currentMap.destructAndCreateKVSorter()
-        if (kvSorter == null) kvSorter = s else kvSorter.merge(s)
-        processedRows = 0L
-        nextCheckRow = minRows
-        checkKeys = 0L
-        windowKeys = 0L
-        val hash = if (keyOperations == null) key.hashCode() else 0
-        currentMap.probeKey(key, hash, prefix)
-        if (currentMap.applyProbed(key, row, prefix, needFullCmp = false)) {
-          processedRows = 1L
-        } else {
-          fallbackDirectToSorter(row)
-        }
-      } else {
-        drainMapToSorter()
-        if (!hadEntries) {
-          fallbackDirectToSorter(row)
-        } else {
-          processedRows = 0L
-          nextCheckRow = minRows
-          checkKeys = 0L
-          windowKeys = 0L
-          try {
-            currentMap = createMap()
-            val hash = if (keyOperations == null) key.hashCode() else 0
-            currentMap.probeKey(key, hash, prefix)
-            if (currentMap.applyProbed(key, row, prefix, needFullCmp = false)) {
-              processedRows = 1L
-            } else {
-              fallbackDirectToSorter(row)
-            }
-          } catch {
-            case _: SparkOutOfMemoryError => fallbackDirectToSorter(row)
-          }
-        }
-      }
+      activeSpill = spillCurrentMapToPartitions(depth = 0)
+      activeSpill.write(key, payload, prefix)
       false
     }
   }
 
-  def insertToSorter(row: UnsafeRow): Unit = {
-    spilled = true
-    ensureSorter().insertRow(row)
+  def writeToSpill(key: UnsafeRow, payload: UnsafeRow, prefix: Long): Unit = {
+    activeSpill.write(key, payload, prefix)
   }
 
-  /** Finalizes the build once all child input rows have been consumed. */
+  /** Finalizes the initial build pass once all child input rows have been consumed. */
   def finishBuild(): Unit = {
     buildFinished = true
-    if (drainIter == null && !bypassed) {
-      if (kvSorter != null && sorter == null) {
-        if (currentMap != null && currentMap.numKeys > 0) {
-          kvSorter.merge(currentMap.destructAndCreateKVSorter())
-        }
-        freeCurrentMap()
-        drainIter = new Top1KVMergeIterator(kvSorter.sortedIterator(), ordering, keyOperations)
-      } else if (sorter != null) {
-        if (kvSorter != null) {
-          val kvIter = kvSorter.sortedIterator()
-          while (kvIter.next()) {
-            ensureSorter().insertRow(kvIter.getValue)
-          }
-          cleanupKvSorterOnly()
-        }
-        drainMapToSorter()
-        drainIter = new Top1SortedMergeIterator(sorter.sort(), output, partitionSpec, keyOperations)
-      } else if (currentMap != null && currentMap.numKeys > 0) {
-        drainIter = currentMap.destructiveRowIterator()
+    if (activeSpill != null) {
+      val (parts, bytes) = activeSpill.finish()
+      accSpillSize += bytes
+      taskContext.taskMetrics().incDiskBytesSpilled(bytes)
+      activeSpill = null
+      pendingPartitions ++= parts.reverse
+      loadNextPartition()
+    } else if (drainIter == null && !bypassed) {
+      if (currentMap != null && currentMap.numKeys > 0) {
+        drainIter = mapToOutputIter(currentMap)
       } else {
         close()
       }
@@ -1024,39 +1303,153 @@ private[window] final class HashTop1Driver(
     }
   }
 
-  private def cleanupKvSorterOnly(): Unit = {
-    if (kvSorter != null) {
-      peakMemoryBytes = math.max(peakMemoryBytes, kvSorter.getPeakMemoryUsedBytes)
-      accSpillSize += kvSorter.getSpillSize
-      kvSorter.cleanupResources()
-      kvSorter = null
+  /**
+   * Recursively loads the next Grace-Hash spill partition into a fresh in-memory [[HashTopNMap]],
+   * re-partitioning if it still exceeds memory (up to [[MAX_SPILL_DEPTH]], where a single-partition
+   * external sort serves as the bounded safety net).
+   */
+  private def loadNextPartition(): Unit = {
+    cleanupFallbackSorter()
+    freeCurrentMap()
+    drainIter = null
+    while (drainIter == null && pendingPartitions.nonEmpty) {
+      val part = pendingPartitions.remove(pendingPartitions.length - 1)
+      if (part.depth >= MAX_SPILL_DEPTH) {
+        drainIter = sortFallbackPartition(part)
+      } else {
+        var subSpill: GracePartitionSpill = null
+        try {
+          currentMap = createMap()
+        } catch {
+          case _: SparkOutOfMemoryError =>
+            subSpill = spillCurrentMapToPartitions(part.depth)
+        }
+        GracePartitionSpill.readPartition(
+            part, layout.partitionSpec.length, layout.payloadAttrs.length) { (k, p, prefix) =>
+          if (subSpill != null) {
+            subSpill.write(k, p, prefix)
+          } else {
+            val hash = if (keyOperations == null) k.hashCode() else 0
+            val verdict = currentMap.probeKey(k, hash, prefix)
+            if (verdict != PROBE_REJECT &&
+                !currentMap.applyProbed(k, p, prefix, verdict == PROBE_NEED_FULL_CMP)) {
+              subSpill = spillCurrentMapToPartitions(part.depth)
+              subSpill.write(k, p, prefix)
+            }
+          }
+        }
+        if (subSpill != null) {
+          val (subParts, bytes) = subSpill.finish()
+          accSpillSize += bytes
+          taskContext.taskMetrics().incDiskBytesSpilled(bytes)
+          pendingPartitions ++= subParts.reverse
+        } else if (currentMap != null && currentMap.numKeys > 0) {
+          drainIter = mapToOutputIter(currentMap)
+        } else {
+          freeCurrentMap()
+        }
+      }
+    }
+    if (drainIter == null) {
+      close()
+    }
+  }
+
+  private def sortFallbackPartition(part: SpillPartition): Iterator[UnsafeRow] = {
+    val sortOrder = layout.partitionSpec.map(SortOrder(_, Ascending)) ++ layout.orderSpec
+    val sortOrdering = RowOrdering.create(sortOrder, layout.output)
+    val boundFirst = BindReferences.bindReference(sortOrder.head, layout.output)
+    val prefixCmp = SortPrefixUtils.getPrefixComparator(boundFirst)
+    val prefixExpr = SortPrefix(boundFirst)
+    val prefixProj = UnsafeProjection.create(Seq(prefixExpr))
+    val prefixComputer = new UnsafeExternalRowSorter.PrefixComputer {
+      private val result = new UnsafeExternalRowSorter.PrefixComputer.Prefix
+      override def computePrefix(row: InternalRow):
+          UnsafeExternalRowSorter.PrefixComputer.Prefix = {
+        val prefix = prefixProj.apply(row)
+        result.isNull = prefix.isNullAt(0)
+        result.value = if (result.isNull) prefixExpr.nullValue else prefix.getLong(0)
+        result
+      }
+    }
+    fallbackSorter = UnsafeExternalRowSorter.create(
+      DataTypeUtils.fromAttributes(layout.output), sortOrdering, prefixCmp, prefixComputer,
+      tmm.pageSizeBytes(), false)
+    GracePartitionSpill.readPartition(
+        part, layout.partitionSpec.length, layout.payloadAttrs.length) { (k, p, _) =>
+      fallbackSorter.insertRow(reconstructRow(k, p))
+    }
+    val sorted = fallbackSorter.sort()
+    val grouping = UnsafeProjection.create(layout.partitionSpec, layout.output)
+    new Iterator[UnsafeRow] {
+      private var curGroup: UnsafeRow = _
+      private var curCount = 0
+      private var nextRow: UnsafeRow = _
+      private var ready = false
+      override def hasNext: Boolean = {
+        while (!ready && sorted.hasNext) {
+          val row = sorted.next().asInstanceOf[UnsafeRow]
+          val g = grouping.apply(row)
+          val same = curGroup != null &&
+            (if (keyOperations == null) g == curGroup else keyOperations.areEqual(g, curGroup))
+          if (!same) {
+            curGroup = g.copy()
+            curCount = 1
+            nextRow = row
+            ready = true
+          } else if (curCount < limit) {
+            curCount += 1
+            nextRow = row
+            ready = true
+          }
+        }
+        ready
+      }
+      override def next(): UnsafeRow = {
+        if (!hasNext) throw new NoSuchElementException
+        ready = false
+        nextRow
+      }
     }
   }
 
   def hasDrainNext(): Boolean = {
-    if (drainIter == null) {
-      false
-    } else if (drainIter.hasNext) {
-      true
-    } else {
+    while (true) {
+      if (drainIter == null) {
+        return false
+      }
+      if (drainIter.hasNext) {
+        return true
+      }
       drainIter = null
       freeCurrentMap()
-      cleanupSorter()
-      if (buildFinished) {
-        close()
+      cleanupFallbackSorter()
+      if (buildFinished && pendingPartitions.nonEmpty) {
+        loadNextPartition()
+      } else {
+        if (buildFinished) {
+          close()
+        }
+        return false
       }
-      false
     }
+    false
   }
 
-  def nextDrainRow(): UnsafeRow = drainIter.next().asInstanceOf[UnsafeRow]
+  def nextDrainRow(): UnsafeRow = drainIter.next()
 
   def close(): Unit = {
     if (!closed) {
       closed = true
       drainIter = null
       freeCurrentMap()
-      cleanupSorter()
+      cleanupFallbackSorter()
+      if (activeSpill != null) {
+        activeSpill.abort()
+        activeSpill = null
+      }
+      pendingPartitions.foreach(_.file.delete())
+      pendingPartitions.clear()
       if (peakMemoryBytes > 0L) {
         peakMemory.add(peakMemoryBytes)
         taskContext.taskMetrics().incPeakExecutionMemory(peakMemoryBytes)
@@ -1071,23 +1464,25 @@ private[window] final class HashTop1Driver(
   }
 }
 
-private[window] object HashTop1Driver {
+private[window] object HashTopNDriver {
   final val ACTION_DONE: Int = 0
   final val ACTION_ACCEPT: Int = 1
   final val ACTION_FULL_CMP: Int = 2
   final val ACTION_PASSTHROUGH: Int = 3
-  final val ACTION_SORTER: Int = 4
+  final val ACTION_SPILL: Int = 4
 
   private[window] val MIN_COMPACTION: Double = 1.02
   private[window] val MIN_COMPACTION_TO_SPILL: Double = 1.1
+  private val NUM_SPILL_PARTITIONS: Int = 32
+  private val MAX_SPILL_DEPTH: Int = 4
 }
 
 /**
- * Interpreted fallback iterator wrapping [[HashTop1Driver]] when WholeStageCodegen is disabled.
+ * Interpreted fallback iterator wrapping [[HashTopNDriver]] when WholeStageCodegen is disabled.
  */
-private[window] final class HashTop1LimitIterator(
+private[window] final class HashTopNLimitIterator(
     input: Iterator[InternalRow],
-    helper: HashTop1CodegenHelper,
+    helper: HashTopNCodegenHelper,
     taskContext: TaskContext,
     numOutputRows: SQLMetric,
     peakMemory: SQLMetric,
@@ -1096,24 +1491,20 @@ private[window] final class HashTop1LimitIterator(
     numPassthroughRows: SQLMetric)
   extends Iterator[InternalRow] {
 
-  import HashTop1Driver._
+  import HashTopNDriver._
 
-  private val output = helper.output
-  private val keySchema = StructType(helper.partitionSpec.zipWithIndex.map { case (e, i) =>
-    StructField(s"k$i", e.dataType, e.nullable)
-  })
-  private val binaryStableKey = UnsafeRowUtils.isBinaryStable(keySchema)
-  private val keyProj = UnsafeProjection.create(helper.partitionSpec, output)
-  private val firstOrder = BindReferences.bindReference(helper.orderSpec.head, output)
+  private val layout = helper.layout
+  private val keyProj = UnsafeProjection.create(layout.partitionSpec, layout.output)
+  private val payloadProj = UnsafeProjection.create(layout.payloadAttrs, layout.output)
+  private val firstOrder = BindReferences.bindReference(layout.orderSpec.head, layout.output)
   private val hasPrefix = SortPrefixUtils.getPrefixComparator(firstOrder).compare(0L, 1L) != 0
   private val prefixExpr = SortPrefix(firstOrder)
   private lazy val prefixProj = UnsafeProjection.create(Seq(prefixExpr))
   private var inputUnsafeProj: UnsafeProjection = _
 
-  private val driver = new HashTop1Driver(
-    output, helper.partitionSpec, helper.orderSpec, helper.isPartial,
-    helper.adaptivePartialEnabled, helper.minRows, helper.testMaxBytes, taskContext,
-    peakMemory, spillSize, numTasksFallBacked)
+  private val driver = new HashTopNDriver(
+    layout, helper.limit, helper.isPartial, helper.adaptivePartialEnabled, helper.minRows,
+    helper.testMaxBytes, taskContext, peakMemory, spillSize, numTasksFallBacked)
 
   private var built = false
   private var pendingPassThrough: UnsafeRow = _
@@ -1122,7 +1513,7 @@ private[window] final class HashTop1LimitIterator(
     case u: UnsafeRow => u
     case other =>
       if (inputUnsafeProj == null) {
-        inputUnsafeProj = UnsafeProjection.create(output, output)
+        inputUnsafeProj = UnsafeProjection.create(layout.output, layout.output)
       }
       inputUnsafeProj.apply(other)
   }
@@ -1132,7 +1523,7 @@ private[window] final class HashTop1LimitIterator(
     while (!driver.isBypassed && input.hasNext) {
       val row = toUnsafeRow(input.next())
       val key = keyProj.apply(row)
-      val hash = if (binaryStableKey) key.hashCode() else 0
+      val hash = if (layout.binaryStableKey) key.hashCode() else 0
       val prefix = if (!hasPrefix) {
         0L
       } else {
@@ -1142,15 +1533,17 @@ private[window] final class HashTop1LimitIterator(
       driver.probe(key, hash, prefix) match {
         case ACTION_DONE =>
         case ACTION_ACCEPT =>
-          if (driver.acceptRow(key, row, prefix, needFullCmp = false)) {
+          val payload = payloadProj.apply(row)
+          if (driver.acceptRow(key, payload, prefix, needFullCmp = false)) {
             pendingPassThrough = row.copy()
           }
         case ACTION_FULL_CMP =>
-          if (driver.acceptRow(key, row, prefix, needFullCmp = true)) {
+          val payload = payloadProj.apply(row)
+          if (driver.acceptRow(key, payload, prefix, needFullCmp = true)) {
             pendingPassThrough = row.copy()
           }
-        case ACTION_SORTER =>
-          driver.insertToSorter(row)
+        case ACTION_SPILL =>
+          driver.writeToSpill(key, payloadProj.apply(row), prefix)
         case ACTION_PASSTHROUGH =>
           pendingPassThrough = row.copy()
       }

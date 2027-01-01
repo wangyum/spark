@@ -6522,9 +6522,9 @@ object SQLConf {
     buildConf("spark.sql.execution.windowGroupLimitHash.enabled")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("When true, use hash-based execution for `WindowGroupLimitExec` with `RowNumber` and " +
-        "`limit = 1` over non-empty partition keys, avoiding local sorts in both partial and " +
-        "final stages when child output is not already ordered.")
+      .doc("When true, use hash-based execution for `WindowGroupLimitExec` with `RowNumber` " +
+        "(`limit >= 1`) over non-empty partition keys, avoiding local sorts when child output is " +
+        "not already ordered.")
       .version("4.5.0")
       .booleanConf
       .createWithDefault(false)

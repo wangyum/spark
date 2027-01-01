@@ -338,16 +338,77 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
     createTestView()
     withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       Seq(
-        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
-          "WHERE rn <= 2",
         "SELECT * FROM (SELECT *, rank() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
           "WHERE rn = 1",
+        "SELECT * FROM (SELECT *, dense_rank() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
+          "WHERE rn <= 3",
         "SELECT * FROM (SELECT *, row_number() OVER (ORDER BY id) rn FROM t) WHERE rn = 1"
       ).foreach { q =>
         val limits = collectLimits(sql(q).queryExecution.executedPlan)
         assert(limits.forall(!_.mode.isHash), q)
       }
     }
+  }
+
+  test("top-K row_number (limit > 1) uses PartialHash with heap and Grace-Hash spill") {
+    createTestView()
+    Seq(2, 5, 15).foreach { k =>
+      val q =
+        s"""SELECT k, k2, ts, s, id, rn FROM (
+           |  SELECT k, k2, ts, s, id,
+           |    row_number() OVER (PARTITION BY k ORDER BY ts DESC NULLS LAST, id ASC) rn
+           |  FROM t
+           |) WHERE rn <= $k""".stripMargin
+      checkHashMatchesBaseline(q, expectZeroSorts = false)
+    }
+
+    // Forced Grace-Hash spill for top-K (limit = 5) with variable-length payloads.
+    val spillK =
+      """SELECT k, v, s, rn FROM (
+        |  SELECT id % 600 AS k, (id * 7919) % 100003 AS v, repeat(cast(id AS string), 6) AS s,
+        |    row_number() OVER (PARTITION BY id % 600 ORDER BY (id * 7919) % 100003 DESC, id) rn
+        |  FROM (SELECT /*+ REPARTITION(2) */ * FROM range(12000))
+        |) WHERE rn <= 5""".stripMargin
+    val expectedSpillK = withSQLConf(hashConf -> "false") { sql(spillK).collect().toSeq }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        testMaxBytesKey -> "192k") {
+      val df = sql(spillK)
+      checkAnswer(df, expectedSpillK)
+      val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
+      assert(partial.metrics("numTasksFallBacked").value > 0L)
+      assert(partial.metrics("spillSize").value > 0L)
+    }
+  }
+
+  test("key-payload separation: empty payload and order key referencing partition key") {
+    // Empty payload (all output columns come from partition key).
+    checkHashMatchesBaseline(
+      """SELECT k FROM (
+        |  SELECT id % 30 AS k, row_number() OVER (PARTITION BY id % 30 ORDER BY id % 30) rn
+        |  FROM range(1000)
+        |) WHERE rn = 1""".stripMargin)
+
+    // Order expression references both partition key and payload column.
+    checkHashMatchesBaseline(
+      """SELECT k, v FROM (
+        |  SELECT id % 30 AS k, (id * 37) % 997 AS v,
+        |    row_number() OVER (
+        |      PARTITION BY id % 30 ORDER BY (id % 30) + ((id * 37) % 997) DESC, id) rn
+        |  FROM range(1500)
+        |) WHERE rn = 1""".stripMargin)
+
+    // String partition key with fixed-length payload uses inline BytesToBytesMap without RowArena.
+    checkHashMatchesBaseline(
+      """SELECT k, v FROM (
+        |  SELECT concat('u_', cast(id % 100 AS string)) AS k, (id * 7919) % 100003 AS v,
+        |    row_number() OVER (
+        |      PARTITION BY concat('u_', cast(id % 100 AS string))
+        |      ORDER BY (id * 7919) % 100003 DESC, id) rn
+        |  FROM range(4000)
+        |) WHERE rn = 1""".stripMargin)
   }
 
   test("already-partitioned input collapses to single FinalHash; already-sorted stays streaming") {
@@ -453,33 +514,33 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
     }
   }
 
-  test("exhausted TaskMemoryManager spills cleanly via sorter reserve without OOM or leaks") {
+  test("exhausted TaskMemoryManager Grace-Hash spills cleanly for K=1 and K=5 without leaks") {
     val kAttr = AttributeReference("k", LongType, nullable = false)()
     val vAttr = AttributeReference("v", LongType, nullable = false)()
     val sAttr = AttributeReference("s", StringType, nullable = false)()
     val output = Seq(kAttr, vAttr, sAttr)
     val orderSpec = Seq(SortOrder(vAttr, Descending))
-    val numGroups = 12000
-    val rowsPerGroup = 3
+    val layout = new KeyPayloadLayout(Seq(kAttr), orderSpec, output)
+    val numGroups = 10000
+    val rowsPerGroup = 6
     val pad = "x" * 256
     val rowProj = UnsafeProjection.create(output, output)
     val inputRows = (0 until numGroups * rowsPerGroup).map { i =>
       val k = (i % numGroups).toLong
-      val v = ((i * 7919L) % 1000003L)
+      val v = (i * 7919L) % 1000003L
       val r = new GenericInternalRow(Array[Any](k, v, UTF8String.fromString(s"$pad-$i")))
       rowProj.apply(r).copy()
     }
-    val expected = inputRows.groupBy(_.getLong(0)).map { case (k, rs) =>
-      val best = rs.maxBy(_.getLong(1))
-      k -> (k, best.getLong(1), best.getUTF8String(2).toString)
-    }
 
-    Seq(false, true).foreach { isPartial =>
+    Seq((1, false), (1, true), (5, false)).foreach { case (limitK, isPartial) =>
+      val expected = inputRows.groupBy(_.getLong(0)).map { case (k, rs) =>
+        k -> rs.sortBy(r => -r.getLong(1)).take(limitK)
+          .map(r => (r.getLong(0), r.getLong(1), r.getUTF8String(2).toString)).toSet
+      }
       val memConf = new SparkConf(false)
         .set("spark.memory.offHeap.enabled", "false")
         .set("spark.buffer.pageSize", "256k")
       val mm = new TestMemoryManager(memConf)
-      // 2 MB real execution memory budget for ~4.5 MB of distinct rows forces real TMM OOM & spill.
       mm.limit(2L * 1024L * 1024L)
       val tmm = new TaskMemoryManager(mm, 0)
       val prevTc = TaskContext.get()
@@ -498,18 +559,17 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         val spill = SQLMetrics.createSizeMetric(sparkContext, "spill")
         val fallback = SQLMetrics.createMetric(sparkContext, "fallback")
         val pass = SQLMetrics.createMetric(sparkContext, "pass")
-        val helper = new HashTop1CodegenHelper(
-          Seq(kAttr), orderSpec, output,
-          isPartial = isPartial, adaptivePartialEnabled = false,
+        val helper = new HashTopNCodegenHelper(
+          layout, limitK, isPartial = isPartial, adaptivePartialEnabled = false,
           minRows = 100000L, testMaxBytes = Long.MaxValue)
-        val iter = new HashTop1LimitIterator(
+        val iter = new HashTopNLimitIterator(
           inputRows.iterator, helper, tc, numOut, peak, spill, fallback, pass)
         val got = iter.map { r =>
           (r.getLong(0), r.getLong(1), r.getUTF8String(2).toString)
-        }.toVector
+        }.toVector.groupBy(_._1).map { case (k, rs) => k -> rs.toSet }
         assert(got.size == numGroups)
-        got.foreach { case (k, v, s) =>
-          assert(expected(k) == (k, v, s))
+        got.foreach { case (k, rs) =>
+          assert(expected(k) == rs, s"Mismatch for k=$k limit=$limitK")
         }
         assert(fallback.value == 1L)
         assert(spill.value > 0L)

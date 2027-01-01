@@ -23,10 +23,8 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSet, BindReferences, BoundReference, Expression, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, GenerateOrdering, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, Partitioning}
-import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.{BlockingOperatorWithCodegen, CodegenSupport, SortPrefixUtils, SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.types.{StructField, StructType}
 
 sealed trait WindowGroupLimitMode {
   def isPartial: Boolean = this match {
@@ -148,11 +146,10 @@ case class WindowGroupLimitExec(
   private var driverTerm: String = _
   private var emitRowFuncName: String = _
 
-  private def createCodegenHelper(): HashTop1CodegenHelper = {
-    new HashTop1CodegenHelper(
-      partitionSpec,
-      orderSpec,
-      child.output,
+  private def createCodegenHelper(): HashTopNCodegenHelper = {
+    new HashTopNCodegenHelper(
+      new KeyPayloadLayout(partitionSpec, orderSpec, child.output),
+      limit,
       mode == PartialHash,
       conf.windowGroupLimitHashAdaptivePartialEnabled,
       conf.adaptivePartialAggregationMinRows,
@@ -160,22 +157,22 @@ case class WindowGroupLimitExec(
   }
 
   override protected def doProduce(ctx: CodegenContext): String = {
-    val helperObj = ctx.addReferenceObj("top1Helper", createCodegenHelper())
+    val helperObj = ctx.addReferenceObj("topNHelper", createCodegenHelper())
     val peakMemory = metricTerm(ctx, "peakMemory")
     val spillSize = metricTerm(ctx, "spillSize")
     val numTasksFallBacked = metricTerm(ctx, "numTasksFallBacked")
     val numOutputRows = metricTerm(ctx, "numOutputRows")
 
     driverTerm = ctx.addMutableState(
-      classOf[HashTop1Driver].getName,
-      "top1Driver",
+      classOf[HashTopNDriver].getName,
+      "topNDriver",
       v => s"$v = $helperObj.createDriver($peakMemory, $spillSize, $numTasksFallBacked);",
       forceInline = true)
     val childrenConsumed = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "childrenConsumed")
-    val finished = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "top1Finished")
+    val finished = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "topNFinished")
 
     val rowArg = ctx.freshName("outRow")
-    val emitName = ctx.freshName("emitTop1Row")
+    val emitName = ctx.freshName("emitTopNRow")
     emitRowFuncName = ctx.addNewFunction(emitName,
       s"""
          |private void $emitName(UnsafeRow $rowArg) throws java.io.IOException {
@@ -184,7 +181,7 @@ case class WindowGroupLimitExec(
          |}
        """.stripMargin)
 
-    val buildName = ctx.freshName("buildTop1")
+    val buildName = ctx.freshName("buildTopN")
     val buildFunc = ctx.addNewFunction(buildName,
       s"""
          |private void $buildName(int partitionIndex) throws java.io.IOException {
@@ -218,15 +215,12 @@ case class WindowGroupLimitExec(
   }
 
   override def doConsume(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
-    val keySchema = StructType(partitionSpec.zipWithIndex.map { case (e, i) =>
-      StructField(s"k$i", e.dataType, e.nullable)
-    })
-    val binaryStableKey = UnsafeRowUtils.isBinaryStable(keySchema)
+    val layout = new KeyPayloadLayout(partitionSpec, orderSpec, child.output)
     ctx.INPUT_ROW = null
     ctx.currentVars = input
     val keyCode = GenerateUnsafeProjection.createCode(
       ctx, BindReferences.bindReferences(partitionSpec, child.output))
-    val keyHashExpr = if (binaryStableKey) s"${keyCode.value}.hashCode()" else "0"
+    val keyHashExpr = if (layout.binaryStableKey) s"${keyCode.value}.hashCode()" else "0"
 
     val firstOrder = BindReferences.bindReference(orderSpec.head, child.output)
     val hasPrefix = SortPrefixUtils.getPrefixComparator(firstOrder).compare(0L, 1L) != 0
@@ -244,23 +238,36 @@ case class WindowGroupLimitExec(
       ""
     }
 
-    val (materializeRowCode, rowVal) = if (row.code.isEmpty) {
+    // Lazily evaluate remaining payload variables ONLY when a row is not rejected by prefix.
+    val evalRemaining = if (row.code.isEmpty) "" else evaluateVariables(input)
+
+    // Payload projection stores only non-key columns (zero duplicate partition key storage).
+    ctx.INPUT_ROW = null
+    ctx.currentVars = input
+    val payloadEv = GenerateUnsafeProjection.createCode(
+      ctx,
+      BindReferences.bindReferences(layout.payloadAttrs, child.output),
+      useSubexprElimination = false)
+
+    // Full output row projection for bypassed pass-through rows (zero copy when child gave a row).
+    val (passthroughRowCode, passthroughRowVal) = if (!isAdaptivePartial) {
+      ("", "")
+    } else if (row.code.isEmpty) {
       ("", s"(UnsafeRow)${row.value}")
     } else {
-      val evalPayload = evaluateVariables(input)
       ctx.INPUT_ROW = null
       ctx.currentVars = input
-      val rowEv = GenerateUnsafeProjection.createCode(
+      val fullEv = GenerateUnsafeProjection.createCode(
         ctx,
         child.output.zipWithIndex.map { case (a, i) =>
           BoundReference(i, a.dataType, a.nullable)
         },
         useSubexprElimination = false)
-      (s"$evalPayload\n${rowEv.code}", rowEv.value)
+      (fullEv.code.toString, fullEv.value.toString)
     }
 
-    val keyVar = ctx.freshName("top1Key")
-    val action = ctx.freshName("top1Action")
+    val keyVar = ctx.freshName("topNKey")
+    val action = ctx.freshName("topNAction")
     val probeBlock =
       s"""
          |${keyCode.code}
@@ -271,7 +278,7 @@ case class WindowGroupLimitExec(
     val dispatchProbe = if (isAdaptivePartial) {
       s"""
          |if ($driverTerm.isBypassed()) {
-         |  $action = ${HashTop1Driver.ACTION_PASSTHROUGH};
+         |  $action = ${HashTopNDriver.ACTION_PASSTHROUGH};
          |} else {
          |  $probeBlock
          |}
@@ -280,11 +287,21 @@ case class WindowGroupLimitExec(
       probeBlock
     }
 
-    val emitPassthrough = if (mode == PartialHash) {
+    val emitDirectPassthrough = if (isAdaptivePartial) {
+      val numPassthroughRows = metricTerm(ctx, "numPassthroughRows")
+      s"""
+         |$passthroughRowCode
+         |$numPassthroughRows.add(1L);
+         |$emitRowFuncName($passthroughRowVal);
+       """.stripMargin
+    } else {
+      ""
+    }
+    val emitSpillBypass = if (isAdaptivePartial) {
       val numPassthroughRows = metricTerm(ctx, "numPassthroughRows")
       s"""
          |$numPassthroughRows.add(1L);
-         |$emitRowFuncName($rowVal);
+         |$emitRowFuncName($driverTerm.reconstructRow($keyVar, ${payloadEv.value}));
        """.stripMargin
     } else {
       ""
@@ -295,18 +312,18 @@ case class WindowGroupLimitExec(
        |long $prefixVar = 0L;
        |int $action;
        |$dispatchProbe
-       |if ($action != ${HashTop1Driver.ACTION_DONE}) {
-       |  $materializeRowCode
-       |  if ($action == ${HashTop1Driver.ACTION_ACCEPT} ||
-       |      $action == ${HashTop1Driver.ACTION_FULL_CMP}) {
-       |    if ($driverTerm.acceptRow($keyVar, $rowVal, $prefixVar,
-       |        $action == ${HashTop1Driver.ACTION_FULL_CMP})) {
-       |      $emitPassthrough
-       |    }
-       |  } else if ($action == ${HashTop1Driver.ACTION_SORTER}) {
-       |    $driverTerm.insertToSorter($rowVal);
+       |if ($action != ${HashTopNDriver.ACTION_DONE}) {
+       |  $evalRemaining
+       |  if ($action == ${HashTopNDriver.ACTION_PASSTHROUGH}) {
+       |    $emitDirectPassthrough
        |  } else {
-       |    $emitPassthrough
+       |    ${payloadEv.code}
+       |    if ($action == ${HashTopNDriver.ACTION_SPILL}) {
+       |      $driverTerm.writeToSpill($keyVar, ${payloadEv.value}, $prefixVar);
+       |    } else if ($driverTerm.acceptRow($keyVar, ${payloadEv.value}, $prefixVar,
+       |        $action == ${HashTopNDriver.ACTION_FULL_CMP})) {
+       |      $emitSpillBypass
+       |    }
        |  }
        |}
      """.stripMargin
