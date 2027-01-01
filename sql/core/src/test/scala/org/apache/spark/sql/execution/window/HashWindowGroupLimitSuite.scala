@@ -25,7 +25,7 @@ import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Descending, GenericInternalRow, SortOrder, UnsafeProjection}
-import org.apache.spark.sql.execution.{SortExec, SparkPlan}
+import org.apache.spark.sql.execution.{SortExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.SQLConf
@@ -66,6 +66,13 @@ abstract class HashWindowGroupLimitSuiteBase
       if (expectZeroSorts) {
         assert(limits.exists(_.mode == FinalHash), plan.toString)
         assert(collectSorts(plan).isEmpty, plan.toString)
+      }
+      if (!extraConfs.exists(_ == (SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false"))) {
+        val codegenLimits = collect(plan) {
+          case w: WholeStageCodegenExec =>
+            w.collect { case l: WindowGroupLimitExec if l.mode.isHash => l }
+        }.flatten
+        assert(codegenLimits.nonEmpty, plan.toString)
       }
     }
     resultDf
@@ -469,11 +476,12 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         val spill = SQLMetrics.createSizeMetric(sparkContext, "spill")
         val fallback = SQLMetrics.createMetric(sparkContext, "fallback")
         val pass = SQLMetrics.createMetric(sparkContext, "pass")
-        val iter = new HashTop1LimitIterator(
-          inputRows.iterator, output, Seq(kAttr), orderSpec,
+        val helper = new HashTop1CodegenHelper(
+          Seq(kAttr), orderSpec, output,
           isPartial = isPartial, adaptivePartialEnabled = false,
-          minRows = 100000L, testMaxBytes = Long.MaxValue, taskContext = tc,
-          numOut, peak, spill, fallback, pass)
+          minRows = 100000L, testMaxBytes = Long.MaxValue)
+        val iter = new HashTop1LimitIterator(
+          inputRows.iterator, helper, tc, numOut, peak, spill, fallback, pass)
         val got = iter.map { r =>
           (r.getLong(0), r.getLong(1), r.getUTF8String(2).toString)
         }.toVector
@@ -487,6 +495,56 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
       } finally {
         if (prevTc != null) TaskContext.setTaskContext(prevTc) else TaskContext.unset()
       }
+    }
+  }
+  test("WholeStageCodegen fuses with Project, Generate fan-out, Limit, and matches no-codegen") {
+    val q =
+      """SELECT k, v, payload FROM (
+        |  SELECT k, v, concat('p-', cast(v AS string), '-', cast(k AS string)) AS payload,
+        |    row_number() OVER (PARTITION BY k ORDER BY v DESC) rn
+        |  FROM (
+        |    SELECT id % 40 AS k, (id * 7919) % 100003 AS v
+        |    FROM range(4000)
+        |  )
+        |) WHERE rn = 1""".stripMargin
+    val expected = withSQLConf(hashConf -> "false") { sql(q).collect().toSeq }
+    Seq(
+      Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true"),
+      Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false"),
+      Seq(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")
+    ).foreach { confs =>
+      withSQLConf(((hashConf -> "true") +:
+          (SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") +: confs): _*) {
+        val df = sql(q)
+        checkAnswer(df, expected)
+      }
+    }
+
+    // Fan-out child (explode / GenerateExec) under adaptive bypass must not alias rows.
+    val fanOut =
+      """SELECT k, v FROM (
+        |  SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn
+        |  FROM (
+        |    SELECT id * 10 + x AS k, x AS v
+        |    FROM range(500)
+        |    LATERAL VIEW explode(array(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)) t AS x
+        |  )
+        |) WHERE rn = 1""".stripMargin
+    val fanOutExpected = withSQLConf(hashConf -> "false") { sql(fanOut).collect().toSeq }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> "200") {
+      val df = sql(fanOut)
+      checkAnswer(df, fanOutExpected)
+      val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
+      assert(partial.metrics("numPassthroughRows").value > 0L)
+    }
+
+    // Limit above FinalHash exercises limitNotReachedCond and early cleanup.
+    withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val limited = sql(s"$q LIMIT 5")
+      assert(limited.collect().length == 5)
     }
   }
 }

@@ -20,11 +20,13 @@ package org.apache.spark.sql.execution.window
 import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.catalyst.expressions.codegen.GenerateOrdering
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSet, BindReferences, BoundReference, Expression, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, GenerateOrdering, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, Partitioning}
-import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
+import org.apache.spark.sql.execution.{BlockingOperatorWithCodegen, CodegenSupport, SortPrefixUtils, SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.types.{StructField, StructType}
 
 sealed trait WindowGroupLimitMode {
   def isPartial: Boolean = this match {
@@ -66,7 +68,7 @@ case class WindowGroupLimitExec(
     rankLikeFunction: Expression,
     limit: Int,
     mode: WindowGroupLimitMode,
-    child: SparkPlan) extends UnaryExecNode {
+    child: SparkPlan) extends UnaryExecNode with BlockingOperatorWithCodegen {
 
   override def output: Seq[Attribute] = child.output
 
@@ -119,18 +121,182 @@ case class WindowGroupLimitExec(
     }.filter(_.nonEmpty).map(JavaUtils.byteStringAsBytes).getOrElse(Long.MaxValue)
   }
 
+  private def isAdaptivePartial: Boolean =
+    mode == PartialHash && conf.windowGroupLimitHashAdaptivePartialEnabled
+
+  override def supportCodegen: Boolean = mode.isHash
+
+  override def inputRDDs(): Seq[RDD[InternalRow]] = {
+    child.asInstanceOf[CodegenSupport].inputRDDs()
+  }
+
+  // Evaluate only partition keys and the leading order key before probing; payload columns are
+  // lazily evaluated and materialized into an UnsafeRow only when a row is not rejected by prefix.
+  override def usedInputs: AttributeSet = if (mode.isHash) {
+    AttributeSet(partitionSpec.flatMap(_.references) ++ orderSpec.head.references)
+  } else {
+    super.usedInputs
+  }
+
+  override def needStopCheck: Boolean = isAdaptivePartial
+
+  override def needCopyResult: Boolean = isAdaptivePartial && (child match {
+    case c: CodegenSupport => c.needCopyResult
+    case _ => false
+  })
+
+  private var driverTerm: String = _
+  private var emitRowFuncName: String = _
+
+  private def createCodegenHelper(): HashTop1CodegenHelper = {
+    new HashTop1CodegenHelper(
+      partitionSpec,
+      orderSpec,
+      child.output,
+      mode == PartialHash,
+      conf.windowGroupLimitHashAdaptivePartialEnabled,
+      conf.adaptivePartialAggregationMinRows,
+      testMaxBytes)
+  }
+
+  override protected def doProduce(ctx: CodegenContext): String = {
+    val helperObj = ctx.addReferenceObj("top1Helper", createCodegenHelper())
+    val peakMemory = metricTerm(ctx, "peakMemory")
+    val spillSize = metricTerm(ctx, "spillSize")
+    val numTasksFallBacked = metricTerm(ctx, "numTasksFallBacked")
+    val numOutputRows = metricTerm(ctx, "numOutputRows")
+
+    driverTerm = ctx.addMutableState(
+      classOf[HashTop1Driver].getName,
+      "top1Driver",
+      v => s"$v = $helperObj.createDriver($peakMemory, $spillSize, $numTasksFallBacked);",
+      forceInline = true)
+    val childrenConsumed = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "childrenConsumed")
+    val finished = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "top1Finished")
+
+    val rowArg = ctx.freshName("outRow")
+    val emitName = ctx.freshName("emitTop1Row")
+    emitRowFuncName = ctx.addNewFunction(emitName,
+      s"""
+         |private void $emitName(UnsafeRow $rowArg) throws java.io.IOException {
+         |  $numOutputRows.add(1L);
+         |  ${consume(ctx, null, rowArg)}
+         |}
+       """.stripMargin)
+
+    val buildName = ctx.freshName("buildTop1")
+    val buildFunc = ctx.addNewFunction(buildName,
+      s"""
+         |private void $buildName(int partitionIndex) throws java.io.IOException {
+         |  ${child.asInstanceOf[CodegenSupport].produce(ctx, this)}
+         |}
+       """.stripMargin)
+
+    val outRow1 = ctx.freshName("outRow")
+    val outRow2 = ctx.freshName("outRow")
+    s"""
+       |while ($limitNotReachedCond $driverTerm.hasDrainNext()) {
+       |  UnsafeRow $outRow1 = $driverTerm.nextDrainRow();
+       |  $emitRowFuncName($outRow1);
+       |  if (shouldStop()) return;
+       |}
+       |if (!$childrenConsumed) {
+       |  $buildFunc(partitionIndex);
+       |  if (shouldStop()) return;
+       |  $childrenConsumed = true;
+       |}
+       |if (!$finished) {
+       |  $driverTerm.finishBuild();
+       |  $finished = true;
+       |  while ($limitNotReachedCond $driverTerm.hasDrainNext()) {
+       |    UnsafeRow $outRow2 = $driverTerm.nextDrainRow();
+       |    $emitRowFuncName($outRow2);
+       |    if (shouldStop()) return;
+       |  }
+       |}
+     """.stripMargin
+  }
+
+  override def doConsume(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
+    val keySchema = StructType(partitionSpec.zipWithIndex.map { case (e, i) =>
+      StructField(s"k$i", e.dataType, e.nullable)
+    })
+    val binaryStableKey = UnsafeRowUtils.isBinaryStable(keySchema)
+    ctx.INPUT_ROW = null
+    ctx.currentVars = input
+    val keyCode = GenerateUnsafeProjection.createCode(
+      ctx, BindReferences.bindReferences(partitionSpec, child.output))
+    val keyHashExpr = if (binaryStableKey) s"${keyCode.value}.hashCode()" else "0"
+
+    val firstOrder = BindReferences.bindReference(orderSpec.head, child.output)
+    val hasPrefix = SortPrefixUtils.getPrefixComparator(firstOrder).compare(0L, 1L) != 0
+    val prefixVar = ctx.freshName("orderPrefix")
+    val prefixSetup = if (hasPrefix) {
+      val prefixExpr = SortPrefix(firstOrder)
+      ctx.INPUT_ROW = null
+      ctx.currentVars = input
+      val ev = prefixExpr.genCode(ctx)
+      s"""
+         |${ev.code}
+         |long $prefixVar = ${ev.isNull} ? ${prefixExpr.nullValue}L : ${ev.value};
+       """.stripMargin
+    } else {
+      s"long $prefixVar = 0L;"
+    }
+
+    val (materializeRowCode, rowVal) = if (row.code.isEmpty) {
+      ("", s"(UnsafeRow)${row.value}")
+    } else {
+      val evalPayload = evaluateVariables(input)
+      ctx.INPUT_ROW = null
+      ctx.currentVars = input
+      val rowEv = GenerateUnsafeProjection.createCode(
+        ctx,
+        child.output.zipWithIndex.map { case (a, i) =>
+          BoundReference(i, a.dataType, a.nullable)
+        },
+        useSubexprElimination = false)
+      (s"$evalPayload\n${rowEv.code}", rowEv.value)
+    }
+
+    val action = ctx.freshName("top1Action")
+    val emitPassthrough = if (mode == PartialHash) {
+      val numPassthroughRows = metricTerm(ctx, "numPassthroughRows")
+      s"""
+         |$numPassthroughRows.add(1L);
+         |$emitRowFuncName($rowVal);
+       """.stripMargin
+    } else {
+      ""
+    }
+
+    s"""
+       |${keyCode.code}
+       |$prefixSetup
+       |int $action = $driverTerm.probe(${keyCode.value}, $keyHashExpr, $prefixVar);
+       |if ($action != ${HashTop1Driver.ACTION_DONE}) {
+       |  $materializeRowCode
+       |  if ($action == ${HashTop1Driver.ACTION_ACCEPT} ||
+       |      $action == ${HashTop1Driver.ACTION_FULL_CMP}) {
+       |    if ($driverTerm.acceptRow(${keyCode.value}, $rowVal, $prefixVar,
+       |        $action == ${HashTop1Driver.ACTION_FULL_CMP})) {
+       |      $emitPassthrough
+       |    }
+       |  } else if ($action == ${HashTop1Driver.ACTION_SORTER}) {
+       |    $driverTerm.insertToSorter($rowVal);
+       |  } else {
+       |    $emitPassthrough
+       |  }
+       |}
+     """.stripMargin
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val evaluatorFactory = mode match {
       case PartialHash | FinalHash =>
         val isPartial = mode == PartialHash
         new HashWindowGroupLimitEvaluatorFactory(
-          partitionSpec,
-          orderSpec,
-          child.output,
-          isPartial,
-          conf.windowGroupLimitHashAdaptivePartialEnabled,
-          conf.adaptivePartialAggregationMinRows,
-          testMaxBytes,
+          createCodegenHelper(),
           longMetric("numOutputRows"),
           longMetric("peakMemory"),
           longMetric("spillSize"),
