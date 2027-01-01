@@ -126,12 +126,13 @@ object RewriteWindowTopOneToAggregate extends Rule[LogicalPlan] with PredicateHe
       "top_one_row")()
     val aggregate = Aggregate(window.partitionSpec, fromKey :+ payloadAlias, child)
     val restored = window.output.map {
-      case a if a.exprId == rn.exprId => Alias(Literal(1), a.name)(a.exprId, a.qualifier)
+      case a if a.exprId == rn.exprId => Alias(Literal(1), a.name)(a.exprId, a.qualifier, Some(a.metadata))
       case a if fromKey.exists(_.exprId == a.exprId) => a
       case a =>
         val ordinal = payload.indexWhere(_.exprId == a.exprId)
         val field = GetStructField(payloadAlias.toAttribute, ordinal)
-        Alias(if (a.nullable) field else KnownNotNull(field), a.name)(a.exprId, a.qualifier)
+        Alias(if (a.nullable) field else KnownNotNull(field), a.name)(
+          a.exprId, a.qualifier, Some(a.metadata))
     }
     Some(Project(restored, aggregate))
   }
@@ -147,7 +148,11 @@ object RewriteWindowTopOneToAggregate extends Rule[LogicalPlan] with PredicateHe
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!conf.windowTopOneToAggregateEnabled) return plan
+    // The aggregation needs a hash aggregate to be faster than the window, and streaming plans
+    // keep their window.
+    if (!conf.windowTopOneToAggregateEnabled || !conf.useHashAggregation || plan.isStreaming) {
+      return plan
+    }
 
     plan.transformWithPruning(_.containsAllPatterns(FILTER, WINDOW), ruleId) {
       case filter @ Filter(_, window @ TopOneWindow(rn)) =>

@@ -263,7 +263,6 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
       "cast(id as string) s from range(5000) order by k)) where rn = 1"
     val expectedSorted = withSQLConf(topOneConf -> "false") { sql(sorted).collect().toSeq }
     Seq(
-      (q, SQLConf.USE_HASH_AGG.key -> "false", expected),
       (sorted, SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key -> "true", expectedSorted)
     ).foreach { case (query, (key, value), answer) =>
       withSQLConf(topOneConf -> "true", key -> value,
@@ -302,5 +301,76 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
     assert(sortedParts.forall(keys => keys == keys.sorted) && sortedParts.forall(_.nonEmpty),
       sortedParts.map(_.take(12).mkString(",")).mkString(" | "))
     assert(partialKeys(bypass = true).exists(keys => keys != keys.sorted))
+  }
+
+  private val rnQuery = "select k, v, s, rn from (select id % 7 as k, id as v, " +
+    "cast(id as string) as s, row_number() over (partition by id % 7 order by id desc) rn " +
+    "from range(100)) where rn = 1"
+
+  test("the rewrite keeps the output attributes of the window plan") {
+    val (window, aggregate) = withSQLConf(topOneConf -> "true") {
+      val df = sql(rnQuery)
+      assert(hasTopOne(df))
+      (df.queryExecution.analyzed.output, df.queryExecution.optimizedPlan.output)
+    }
+    assert(window.size == aggregate.size)
+    window.zip(aggregate).foreach { case (w, a) =>
+      assert(w.exprId == a.exprId && w.name == a.name && w.nullable == a.nullable &&
+        w.metadata == a.metadata && w.dataType == a.dataType, s"$w vs $a")
+    }
+    // metadata of a column is kept
+    val withMetadata = spark.range(100).selectExpr("id % 7 as k", "id as v")
+      .withColumn("m", org.apache.spark.sql.functions.col("v").as("m",
+        new org.apache.spark.sql.types.MetadataBuilder().putString("doc", "x").build()))
+    withSQLConf(topOneConf -> "true") {
+      val w = org.apache.spark.sql.expressions.Window.partitionBy("k")
+        .orderBy(org.apache.spark.sql.functions.col("v").desc)
+      val df = withMetadata.withColumn("rn", org.apache.spark.sql.functions.row_number().over(w))
+        .where("rn = 1")
+      assert(hasTopOne(df))
+      assert(df.schema("m").metadata.getString("doc") == "x")
+    }
+  }
+
+  test("no rewrite without hash aggregation or for streaming plans") {
+    withSQLConf(topOneConf -> "true", SQLConf.USE_HASH_AGG.key -> "false") {
+      assert(!hasTopOne(sql(rnQuery)))
+    }
+    withSQLConf(topOneConf -> "true") {
+      val stream = org.apache.spark.sql.execution.streaming.runtime.MemoryStream[(Int, Int)]
+      import org.apache.spark.sql.expressions.Window
+      val w = Window.partitionBy("_1").orderBy("_2")
+      val df = stream.toDF().withColumn("rn", org.apache.spark.sql.functions.row_number().over(w))
+        .where("rn = 1")
+      val analyzed = df.queryExecution.analyzed
+      assert(analyzed.isStreaming)
+      assert(org.apache.spark.sql.catalyst.optimizer.RewriteWindowTopOneToAggregate(analyzed)
+        .fastEquals(analyzed))
+    }
+  }
+
+  test("two TopOne aggregates over the same input are not merged into a sort aggregate") {
+    withSQLConf(topOneConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withTempPath { dir =>
+      spark.range(1000).selectExpr("id % 10 as k", "id as v").write.parquet(dir.getCanonicalPath)
+      spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t_p7")
+      def one(dir: String): String =
+        s"(select sum(v) from (select v, row_number() over (partition by k order by v $dir) rn " +
+        "from t_p7) where rn = 1)"
+      val df = sql(s"select ${one("desc")} as a, ${one("asc")} as b")
+      checkAnswer(df, Row(9945L, 45L))
+      // no aggregate holds two TopOne functions: it would not be a hash aggregate
+      val counts = df.queryExecution.optimizedPlan.collectWithSubqueries {
+        case a: Aggregate => a.aggregateExpressions.flatMap(_.collect { case t: TopOne => t }).size
+      }
+      assert(counts.nonEmpty && counts.forall(_ <= 1), counts.toString)
+      val plan = df.queryExecution.executedPlan
+      val aggs = collect(plan) { case a: BaseAggregateExec => a } ++
+        plan.subqueriesAll.flatMap(p => collect(p) { case a: BaseAggregateExec => a })
+      assert(aggs.exists(_.isInstanceOf[HashAggregateExec]))
+      assert(!aggs.exists(a => a.isInstanceOf[SortAggregateExec] &&
+        a.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[TopOne])), plan.toString)
+      }
+    }
   }
 }
