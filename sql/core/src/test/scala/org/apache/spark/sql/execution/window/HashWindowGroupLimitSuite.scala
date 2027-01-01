@@ -236,6 +236,28 @@ abstract class HashWindowGroupLimitSuiteBase
       assert(finalOp.metrics("numTasksFallBacked").value > 0L)
     }
 
+    // Fixed-width schema spill exercises inline BytesToBytesMap + UnsafeKVExternalSorter merge.
+    val fixedWidthSpillQuery =
+      """SELECT k, v, w FROM (
+        |  SELECT id % 4000 AS k, (id * 7919) % 100003 AS v, id AS w,
+        |    row_number() OVER (PARTITION BY id % 4000 ORDER BY (id * 7919) % 100003 DESC, id) rn
+        |  FROM (SELECT /*+ REPARTITION(2) */ * FROM range(16000))
+        |) WHERE rn = 1""".stripMargin
+    val fixedExpected = withSQLConf(hashConf -> "false") {
+      sql(fixedWidthSpillQuery).collect().toSeq
+    }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        testMaxBytesKey -> "192k") {
+      val df = sql(fixedWidthSpillQuery)
+      checkAnswer(df, fixedExpected)
+      val limits = collectLimits(df.queryExecution.executedPlan)
+      assert(limits.forall(_.metrics("numTasksFallBacked").value > 0L))
+    }
+
     // Single row larger than testMaxBytes falls back directly to external sorter.
     val bigRowQuery =
       """SELECT k, substr(s, 1, 5) FROM (

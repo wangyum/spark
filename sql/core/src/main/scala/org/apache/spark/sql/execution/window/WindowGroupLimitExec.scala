@@ -231,17 +231,17 @@ case class WindowGroupLimitExec(
     val firstOrder = BindReferences.bindReference(orderSpec.head, child.output)
     val hasPrefix = SortPrefixUtils.getPrefixComparator(firstOrder).compare(0L, 1L) != 0
     val prefixVar = ctx.freshName("orderPrefix")
-    val prefixSetup = if (hasPrefix) {
+    val prefixAssign = if (hasPrefix) {
       val prefixExpr = SortPrefix(firstOrder)
       ctx.INPUT_ROW = null
       ctx.currentVars = input
       val ev = prefixExpr.genCode(ctx)
       s"""
          |${ev.code}
-         |long $prefixVar = ${ev.isNull} ? ${prefixExpr.nullValue}L : ${ev.value};
+         |$prefixVar = ${ev.isNull} ? ${prefixExpr.nullValue}L : ${ev.value};
        """.stripMargin
     } else {
-      s"long $prefixVar = 0L;"
+      ""
     }
 
     val (materializeRowCode, rowVal) = if (row.code.isEmpty) {
@@ -259,7 +259,27 @@ case class WindowGroupLimitExec(
       (s"$evalPayload\n${rowEv.code}", rowEv.value)
     }
 
+    val keyVar = ctx.freshName("top1Key")
     val action = ctx.freshName("top1Action")
+    val probeBlock =
+      s"""
+         |${keyCode.code}
+         |$keyVar = ${keyCode.value};
+         |$prefixAssign
+         |$action = $driverTerm.probe($keyVar, $keyHashExpr, $prefixVar);
+       """.stripMargin
+    val dispatchProbe = if (isAdaptivePartial) {
+      s"""
+         |if ($driverTerm.isBypassed()) {
+         |  $action = ${HashTop1Driver.ACTION_PASSTHROUGH};
+         |} else {
+         |  $probeBlock
+         |}
+       """.stripMargin
+    } else {
+      probeBlock
+    }
+
     val emitPassthrough = if (mode == PartialHash) {
       val numPassthroughRows = metricTerm(ctx, "numPassthroughRows")
       s"""
@@ -271,14 +291,15 @@ case class WindowGroupLimitExec(
     }
 
     s"""
-       |${keyCode.code}
-       |$prefixSetup
-       |int $action = $driverTerm.probe(${keyCode.value}, $keyHashExpr, $prefixVar);
+       |UnsafeRow $keyVar = null;
+       |long $prefixVar = 0L;
+       |int $action;
+       |$dispatchProbe
        |if ($action != ${HashTop1Driver.ACTION_DONE}) {
        |  $materializeRowCode
        |  if ($action == ${HashTop1Driver.ACTION_ACCEPT} ||
        |      $action == ${HashTop1Driver.ACTION_FULL_CMP}) {
-       |    if ($driverTerm.acceptRow(${keyCode.value}, $rowVal, $prefixVar,
+       |    if ($driverTerm.acceptRow($keyVar, $rowVal, $prefixVar,
        |        $action == ${HashTop1Driver.ACTION_FULL_CMP})) {
        |      $emitPassthrough
        |    }

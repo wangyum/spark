@@ -19,20 +19,22 @@ package org.apache.spark.sql.execution.window
 
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, TaskContext}
+import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, SparkEnv, TaskContext}
+import org.apache.spark.internal.config
 import org.apache.spark.memory.{MemoryConsumer, SparkOutOfMemoryError, TaskMemoryManager}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, BindReferences, Expression, RowOrdering, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, BindReferences, BoundReference, Expression, RowOrdering, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateOrdering
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{UnsafeRowKeyOperations, UnsafeRowUtils}
-import org.apache.spark.sql.execution.{SortPrefixUtils, UnsafeExternalRowSorter}
+import org.apache.spark.sql.execution.{SortPrefixUtils, UnsafeExternalRowSorter, UnsafeKVExternalSorter}
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.types.{StructField, StructType}
-import org.apache.spark.unsafe.Platform
+import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, DayTimeIntervalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StructField, StructType, TimestampNTZType, TimestampType, TimeType, YearMonthIntervalType}
+import org.apache.spark.unsafe.{KVIterator, Platform}
 import org.apache.spark.unsafe.array.ByteArrayMethods
 import org.apache.spark.unsafe.map.BytesToBytesMap
 import org.apache.spark.unsafe.memory.MemoryBlock
+import org.apache.spark.util.collection.unsafe.sort.PrefixComparators.DoublePrefixComparator
 
 /**
  * Partition evaluator factory for the non-codegen fallback path of [[PartialHash]] and
@@ -359,12 +361,16 @@ private[window] object RowArena {
 }
 
 /**
- * Fixed-width top-1 map built directly on an unmodified [[BytesToBytesMap]] and [[RowArena]].
- * Each map entry stores a 16-byte value `[valAddr: Long, orderPrefix: Long]` where `orderPrefix`
- * is Spark's monotonic [[SortPrefix]] for `orderSpec.head`.
+ * Top-1 map built directly on an unmodified [[BytesToBytesMap]].
+ *  - When all output columns are fixed-length (`isFixedWidth == true`), the winning [[UnsafeRow]]
+ *    is stored inline as the map value itself (no [[RowArena]], no pointer indirection, in-place
+ *    overwrite, and zero-copy spill via [[UnsafeKVExternalSorter]]).
+ *  - Otherwise, the map holds a fixed-width 16-byte value `[valAddr: Long, orderPrefix: Long]`
+ *    pointing into a compactable [[RowArena]].
  */
 private[window] final class HashTop1Map(
     tmm: TaskMemoryManager,
+    keySchema: StructType,
     output: Seq[Attribute],
     orderSpec: Seq[SortOrder],
     keyOperations: UnsafeRowKeyOperations,
@@ -373,37 +379,111 @@ private[window] final class HashTop1Map(
 
   import HashTop1Map._
 
+  val isFixedWidth: Boolean = output.forall(a => UnsafeRow.isFixedLength(a.dataType))
+  private val outputSchema: StructType = DataTypeUtils.fromAttributes(output)
+
   private val firstOrder = BindReferences.bindReference(orderSpec.head, output)
   private val prefixComparator = SortPrefixUtils.getPrefixComparator(firstOrder)
   private val hasPrefix = prefixComparator.compare(0L, 1L) != 0
+  private val prefixExpr = SortPrefix(firstOrder)
+  private val prefixNullVal = prefixExpr.nullValue
+  private lazy val bestPrefixProj = UnsafeProjection.create(Seq(prefixExpr))
+
+  // Fast direct prefix reader for L1-hot inline fixed-width rows stored inside BytesToBytesMap.
+  private val fixedPrefixReader: UnsafeRow => Long = if (!isFixedWidth || !hasPrefix) {
+    null
+  } else {
+    firstOrder.child match {
+      case BoundReference(ord, dt, nullable) =>
+        dt match {
+          case BooleanType => (r: UnsafeRow) =>
+            if (nullable && r.isNullAt(ord)) prefixNullVal else if (r.getBoolean(ord)) 1L else 0L
+          case ByteType => (r: UnsafeRow) =>
+            if (nullable && r.isNullAt(ord)) prefixNullVal else r.getByte(ord).toLong
+          case ShortType => (r: UnsafeRow) =>
+            if (nullable && r.isNullAt(ord)) prefixNullVal else r.getShort(ord).toLong
+          case IntegerType | DateType | _: YearMonthIntervalType => (r: UnsafeRow) =>
+            if (nullable && r.isNullAt(ord)) prefixNullVal else r.getInt(ord).toLong
+          case LongType | TimestampType | TimestampNTZType | _: TimeType |
+              _: DayTimeIntervalType => (r: UnsafeRow) =>
+            if (nullable && r.isNullAt(ord)) prefixNullVal else r.getLong(ord)
+          case FloatType => (r: UnsafeRow) =>
+            if (nullable && r.isNullAt(ord)) prefixNullVal
+            else DoublePrefixComparator.computePrefix(r.getFloat(ord).toDouble)
+          case DoubleType => (r: UnsafeRow) =>
+            if (nullable && r.isNullAt(ord)) prefixNullVal
+            else DoublePrefixComparator.computePrefix(r.getDouble(ord))
+          case _ => null
+        }
+      case _ => null
+    }
+  }
 
   private val initialCapacity: Int = {
-    val cap = if (maxBytes == Long.MaxValue) 4096 else math.min(4096, (maxBytes / 256L).toInt)
+    val cap = if (maxBytes == Long.MaxValue) 16384 else math.min(4096, (maxBytes / 256L).toInt)
     math.max(64, Integer.highestOneBit(math.max(64, cap)))
   }
-  private val mapPageSize: Long = if (maxBytes == Long.MaxValue) {
-    math.min(tmm.pageSizeBytes(), 1024L * 1024L)
+
+  private val map: BytesToBytesMap = if (maxBytes == Long.MaxValue && keyOperations == null) {
+    new BytesToBytesMap(tmm, initialCapacity, tmm.pageSizeBytes(), 64L * 1024L)
   } else {
-    math.min(tmm.pageSizeBytes(), math.max(16L * 1024L, maxBytes / 8L))
+    val pageSize = if (maxBytes == Long.MaxValue) {
+      math.min(tmm.pageSizeBytes(), 4L * 1024L * 1024L)
+    } else {
+      math.min(tmm.pageSizeBytes(), math.max(16L * 1024L, maxBytes / 8L))
+    }
+    new BytesToBytesMap(tmm, initialCapacity, pageSize, keyOperations)
   }
 
-  private val map = new BytesToBytesMap(tmm, initialCapacity, mapPageSize, keyOperations)
-  private val arena = new RowArena(tmm, maxBytes, () => map.getTotalMemoryConsumption)
-  private val valueBuf = new Array[Long](2)
+  private val arena: RowArena =
+    if (isFixedWidth) null else new RowArena(tmm, maxBytes, () => map.getTotalMemoryConsumption)
+  private val valueBuf = if (isFixedWidth) null else new Array[Long](2)
   private val bestRow = new UnsafeRow(output.length)
   private var lastLoc: BytesToBytesMap#Location = _
   private var peakBytes: Long = totalMemoryUsed
 
   def numKeys: Int = map.numKeys()
 
-  def totalMemoryUsed: Long = map.getTotalMemoryConsumption + arena.getUsed
+  def totalMemoryUsed: Long =
+    map.getTotalMemoryConsumption + (if (arena == null) 0L else arena.getUsed)
 
   def peakMemoryUsed: Long = {
     peakBytes = math.max(peakBytes, totalMemoryUsed)
-    math.max(peakBytes, map.getPeakMemoryUsedBytes + arena.getPeakBytes)
+    math.max(
+      peakBytes,
+      map.getPeakMemoryUsedBytes + (if (arena == null) 0L else arena.getPeakBytes))
   }
 
-  def releaseSorterReserve(): Long = arena.releaseReserve()
+  def releaseSorterReserve(): Long = if (arena == null) 0L else arena.releaseReserve()
+
+  /**
+   * Zero-copy in-place spill for fixed-width rows: reuses `map.getArray()` inside
+   * [[UnsafeKVExternalSorter]] and resets `map` for the next epoch.
+   */
+  def destructAndCreateKVSorter(): UnsafeKVExternalSorter = {
+    assert(isFixedWidth)
+    peakBytes = math.max(peakBytes, totalMemoryUsed)
+    val conf = SparkEnv.get.conf
+    new UnsafeKVExternalSorter(
+      keySchema,
+      outputSchema,
+      SparkEnv.get.blockManager,
+      SparkEnv.get.serializerManager,
+      map.getPageSizeBytes,
+      conf.get(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD),
+      conf.get(config.SHUFFLE_SPILL_MAX_SIZE_FORCE_SPILL_THRESHOLD),
+      map)
+  }
+
+  private def readInlineBestPrefix(valBase: Object, valOff: Long, valLen: Int): Long = {
+    bestRow.pointTo(valBase, valOff, valLen)
+    if (fixedPrefixReader != null) {
+      fixedPrefixReader(bestRow)
+    } else {
+      val p = bestPrefixProj.apply(bestRow)
+      if (p.isNullAt(0)) prefixNullVal else p.getLong(0)
+    }
+  }
 
   /**
    * Probes using only `key` and `newPrefix` without materializing payload columns. Returns
@@ -421,8 +501,12 @@ private[window] final class HashTop1Map(
     } else if (!hasPrefix) {
       PROBE_NEED_FULL_CMP
     } else {
-      val cmp = prefixComparator.compare(
-        newPrefix, Platform.getLong(loc.getValueBase, loc.getValueOffset + 8L))
+      val bestPrefix = if (isFixedWidth) {
+        readInlineBestPrefix(loc.getValueBase, loc.getValueOffset, loc.getValueLength)
+      } else {
+        Platform.getLong(loc.getValueBase, loc.getValueOffset + 8L)
+      }
+      val cmp = prefixComparator.compare(newPrefix, bestPrefix)
       if (cmp > 0) PROBE_REJECT
       else if (cmp < 0) PROBE_ACCEPT
       else PROBE_NEED_FULL_CMP
@@ -431,7 +515,7 @@ private[window] final class HashTop1Map(
 
   /**
    * Completes an insert or update for the key just probed by [[probeKey]]. Returns `false` if
-   * memory could not be acquired (after attempting arena compaction).
+   * memory could not be acquired (after attempting arena compaction for variable-length rows).
    */
   def applyProbed(
       key: UnsafeRow,
@@ -439,7 +523,29 @@ private[window] final class HashTop1Map(
       newPrefix: Long,
       needFullCmp: Boolean): Boolean = {
     val loc = lastLoc
-    if (!loc.isDefined) {
+    if (isFixedWidth) {
+      if (!loc.isDefined) {
+        if (maxBytes != Long.MaxValue && totalMemoryUsed > maxBytes) {
+          return false
+        }
+        if (!loc.append(
+            key.getBaseObject, key.getBaseOffset, key.getSizeInBytes,
+            row.getBaseObject, row.getBaseOffset, row.getSizeInBytes)) {
+          return false
+        }
+      } else {
+        val valBase = loc.getValueBase
+        val valOff = loc.getValueOffset
+        val valLen = loc.getValueLength
+        if (needFullCmp) {
+          bestRow.pointTo(valBase, valOff, valLen)
+          if (ordering.compare(row, bestRow) >= 0) {
+            return true
+          }
+        }
+        Platform.copyMemory(row.getBaseObject, row.getBaseOffset, valBase, valOff, valLen)
+      }
+    } else if (!loc.isDefined) {
       if (maxBytes != Long.MaxValue && totalMemoryUsed > maxBytes) {
         if (!arena.shouldCompact || !arena.compact(map) || totalMemoryUsed > maxBytes) {
           return false
@@ -495,7 +601,11 @@ private[window] final class HashTop1Map(
       override def hasNext: Boolean = iter.hasNext
       override def next(): UnsafeRow = {
         val loc = iter.next()
-        arena.pointToRow(Platform.getLong(loc.getValueBase, loc.getValueOffset), emitRow)
+        if (isFixedWidth) {
+          emitRow.pointTo(loc.getValueBase, loc.getValueOffset, loc.getValueLength)
+        } else {
+          arena.pointToRow(Platform.getLong(loc.getValueBase, loc.getValueOffset), emitRow)
+        }
         emitRow
       }
     }
@@ -504,7 +614,9 @@ private[window] final class HashTop1Map(
   def freeAll(): Unit = {
     peakBytes = math.max(peakBytes, totalMemoryUsed)
     map.free()
-    arena.freeAll()
+    if (arena != null) {
+      arena.freeAll()
+    }
   }
 }
 
@@ -559,6 +671,69 @@ private[window] final class Top1SortedMergeIterator(
 }
 
 /**
+ * Merges rows grouped by partition key from an [[UnsafeKVExternalSorter]] iterator, emitting the
+ * best row per semantic group under `ordering`.
+ */
+private[window] final class Top1KVMergeIterator(
+    kvIter: KVIterator[UnsafeRow, UnsafeRow],
+    ordering: Ordering[InternalRow],
+    keyOperations: UnsafeRowKeyOperations)
+  extends Iterator[InternalRow] {
+
+  private var nextKey: UnsafeRow = _
+  private var nextVal: UnsafeRow = _
+  private var hasBuffered: Boolean = false
+  private var bestRow: UnsafeRow = _
+  private var ready: Boolean = false
+
+  private def keysEqual(a: UnsafeRow, b: UnsafeRow): Boolean = {
+    if (keyOperations == null) a == b else keyOperations.areEqual(a, b)
+  }
+
+  private def advanceGroup(): Boolean = {
+    if (!hasBuffered) {
+      if (!kvIter.next()) {
+        return false
+      }
+      nextKey = kvIter.getKey
+      nextVal = kvIter.getValue
+    }
+    hasBuffered = false
+    val groupKey = nextKey.copy()
+    bestRow = nextVal.copy()
+    var more = kvIter.next()
+    while (more && keysEqual(kvIter.getKey, groupKey)) {
+      val candidate = kvIter.getValue
+      if (ordering.compare(candidate, bestRow) < 0) {
+        bestRow = candidate.copy()
+      }
+      more = kvIter.next()
+    }
+    if (more) {
+      nextKey = kvIter.getKey
+      nextVal = kvIter.getValue
+      hasBuffered = true
+    }
+    true
+  }
+
+  override def hasNext: Boolean = {
+    if (!ready) {
+      ready = advanceGroup()
+    }
+    ready
+  }
+
+  override def next(): InternalRow = {
+    if (!hasNext) {
+      throw new NoSuchElementException
+    }
+    ready = false
+    bestRow
+  }
+}
+
+/**
  * Per-task driver for hash-based [[PartialHash]] and [[FinalHash]] top-1 `WindowGroupLimitExec`,
  * shared by both WholeStageCodegen (enabling late payload materialization via [[probe]] /
  * [[acceptRow]]) and the interpreted [[HashTop1LimitIterator]] fallback.
@@ -590,6 +765,7 @@ private[window] final class HashTop1Driver(
 
   private var currentMap: HashTop1Map = _
   private var sorter: UnsafeExternalRowSorter = _
+  private var kvSorter: UnsafeKVExternalSorter = _
   private var drainIter: Iterator[InternalRow] = _
 
   private var processedRows = 0L
@@ -609,7 +785,7 @@ private[window] final class HashTop1Driver(
   def isBypassed: Boolean = bypassed
 
   private def createMap(): HashTop1Map =
-    new HashTop1Map(tmm, output, orderSpec, keyOperations, ordering, testMaxBytes)
+    new HashTop1Map(tmm, keySchema, output, orderSpec, keyOperations, ordering, testMaxBytes)
 
   private def ensureSorter(releasedReserveBytes: Long = 0L): UnsafeExternalRowSorter = {
     if (sorter == null) {
@@ -656,6 +832,12 @@ private[window] final class HashTop1Driver(
       sorter.cleanupResources()
       sorter = null
     }
+    if (kvSorter != null) {
+      peakMemoryBytes = math.max(peakMemoryBytes, kvSorter.getPeakMemoryUsedBytes)
+      accSpillSize += kvSorter.getSpillSize
+      kvSorter.cleanupResources()
+      kvSorter = null
+    }
   }
 
   private def drainMapToSorter(): Unit = {
@@ -699,6 +881,9 @@ private[window] final class HashTop1Driver(
   private def freezeForBypass(): Unit = {
     bypassed = true
     val parts = new ArrayBuffer[Iterator[InternalRow]]()
+    if (kvSorter != null) {
+      parts += new Top1KVMergeIterator(kvSorter.sortedIterator(), ordering, keyOperations)
+    }
     if (sorter != null) {
       parts += new Top1SortedMergeIterator(sorter.sort(), output, partitionSpec, keyOperations)
     }
@@ -762,25 +947,42 @@ private[window] final class HashTop1Driver(
     } else {
       spilled = true
       val hadEntries = currentMap.numKeys > 0
-      drainMapToSorter()
-      if (!hadEntries) {
-        fallbackDirectToSorter(row)
-      } else {
+      if (hadEntries && currentMap.isFixedWidth && sorter == null) {
+        // Zero-copy in-place spill via UnsafeKVExternalSorter (reuses map's array & resets map).
+        val s = currentMap.destructAndCreateKVSorter()
+        if (kvSorter == null) kvSorter = s else kvSorter.merge(s)
         processedRows = 0L
         nextCheckRow = minRows
         checkKeys = 0L
         windowKeys = 0L
-        try {
-          currentMap = createMap()
-          val hash = if (keyOperations == null) key.hashCode() else 0
-          currentMap.probeKey(key, hash, prefix)
-          if (currentMap.applyProbed(key, row, prefix, needFullCmp = false)) {
-            processedRows = 1L
-          } else {
-            fallbackDirectToSorter(row)
+        val hash = if (keyOperations == null) key.hashCode() else 0
+        currentMap.probeKey(key, hash, prefix)
+        if (currentMap.applyProbed(key, row, prefix, needFullCmp = false)) {
+          processedRows = 1L
+        } else {
+          fallbackDirectToSorter(row)
+        }
+      } else {
+        drainMapToSorter()
+        if (!hadEntries) {
+          fallbackDirectToSorter(row)
+        } else {
+          processedRows = 0L
+          nextCheckRow = minRows
+          checkKeys = 0L
+          windowKeys = 0L
+          try {
+            currentMap = createMap()
+            val hash = if (keyOperations == null) key.hashCode() else 0
+            currentMap.probeKey(key, hash, prefix)
+            if (currentMap.applyProbed(key, row, prefix, needFullCmp = false)) {
+              processedRows = 1L
+            } else {
+              fallbackDirectToSorter(row)
+            }
+          } catch {
+            case _: SparkOutOfMemoryError => fallbackDirectToSorter(row)
           }
-        } catch {
-          case _: SparkOutOfMemoryError => fallbackDirectToSorter(row)
         }
       }
       false
@@ -796,7 +998,20 @@ private[window] final class HashTop1Driver(
   def finishBuild(): Unit = {
     buildFinished = true
     if (drainIter == null && !bypassed) {
-      if (sorter != null) {
+      if (kvSorter != null && sorter == null) {
+        if (currentMap != null && currentMap.numKeys > 0) {
+          kvSorter.merge(currentMap.destructAndCreateKVSorter())
+        }
+        freeCurrentMap()
+        drainIter = new Top1KVMergeIterator(kvSorter.sortedIterator(), ordering, keyOperations)
+      } else if (sorter != null) {
+        if (kvSorter != null) {
+          val kvIter = kvSorter.sortedIterator()
+          while (kvIter.next()) {
+            ensureSorter().insertRow(kvIter.getValue)
+          }
+          cleanupKvSorterOnly()
+        }
         drainMapToSorter()
         drainIter = new Top1SortedMergeIterator(sorter.sort(), output, partitionSpec, keyOperations)
       } else if (currentMap != null && currentMap.numKeys > 0) {
@@ -806,6 +1021,15 @@ private[window] final class HashTop1Driver(
       }
     } else if (drainIter == null) {
       close()
+    }
+  }
+
+  private def cleanupKvSorterOnly(): Unit = {
+    if (kvSorter != null) {
+      peakMemoryBytes = math.max(peakMemoryBytes, kvSorter.getPeakMemoryUsedBytes)
+      accSpillSize += kvSorter.getSpillSize
+      kvSorter.cleanupResources()
+      kvSorter = null
     }
   }
 
