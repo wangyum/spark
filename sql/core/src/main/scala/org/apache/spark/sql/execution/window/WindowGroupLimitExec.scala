@@ -28,13 +28,18 @@ import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 sealed trait WindowGroupLimitMode {
   def isPartial: Boolean = this match {
-    case Partial | PartialHash => true
-    case Final | FinalHash => false
+    case Partial | PartialHash | PartialGrouped => true
+    case Final | FinalHash | FinalGrouped => false
   }
 
   def isHash: Boolean = this match {
     case PartialHash | FinalHash => true
-    case Partial | Final => false
+    case _ => false
+  }
+
+  def isGrouped: Boolean = this match {
+    case PartialGrouped | FinalGrouped => true
+    case _ => false
   }
 }
 
@@ -42,9 +47,13 @@ case object Partial extends WindowGroupLimitMode
 
 case object PartialHash extends WindowGroupLimitMode
 
+case object PartialGrouped extends WindowGroupLimitMode
+
 case object Final extends WindowGroupLimitMode
 
 case object FinalHash extends WindowGroupLimitMode
+
+case object FinalGrouped extends WindowGroupLimitMode
 
 /**
  * This operator is designed to filter out unnecessary rows before WindowExec
@@ -71,8 +80,8 @@ case class WindowGroupLimitExec(
   override def output: Seq[Attribute] = child.output
 
   override def requiredChildDistribution: Seq[Distribution] = mode match {
-    case Partial | PartialHash => super.requiredChildDistribution
-    case Final | FinalHash =>
+    case Partial | PartialHash | PartialGrouped => super.requiredChildDistribution
+    case Final | FinalHash | FinalGrouped =>
       if (partitionSpec.isEmpty) {
         AllTuples :: Nil
       } else {
@@ -82,11 +91,13 @@ case class WindowGroupLimitExec(
 
   override def requiredChildOrdering: Seq[Seq[SortOrder]] = mode match {
     case PartialHash | FinalHash => Seq(Nil)
+    case PartialGrouped | FinalGrouped => Seq(partitionSpec.map(SortOrder(_, Ascending)))
     case Partial | Final => Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
   }
 
   override def outputOrdering: Seq[SortOrder] = mode match {
     case PartialHash | FinalHash => Nil
+    case PartialGrouped | FinalGrouped => partitionSpec.map(SortOrder(_, Ascending))
     case Partial | Final => child.outputOrdering
   }
 
@@ -122,7 +133,7 @@ case class WindowGroupLimitExec(
   private def isAdaptivePartial: Boolean =
     mode == PartialHash && conf.windowGroupLimitHashAdaptivePartialEnabled
 
-  override def supportCodegen: Boolean = mode.isHash
+  override def supportCodegen: Boolean = mode.isHash || mode.isGrouped
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
     child.asInstanceOf[CodegenSupport].inputRDDs()
@@ -130,18 +141,26 @@ case class WindowGroupLimitExec(
 
   // Evaluate only partition keys and the leading order key before probing; payload columns are
   // lazily evaluated and materialized into an UnsafeRow only when a row is not rejected by prefix.
-  override def usedInputs: AttributeSet = if (mode.isHash) {
+  override def usedInputs: AttributeSet = if (mode.isHash || mode.isGrouped) {
     AttributeSet(partitionSpec.flatMap(_.references) ++ orderSpec.head.references)
   } else {
     super.usedInputs
   }
 
-  override def needStopCheck: Boolean = isAdaptivePartial
+  override def needStopCheck: Boolean = isAdaptivePartial || mode.isGrouped
 
-  override def needCopyResult: Boolean = isAdaptivePartial && (child match {
-    case c: CodegenSupport => c.needCopyResult
-    case _ => false
-  })
+  override def needCopyResult: Boolean = {
+    if (mode.isGrouped && limit > 1) {
+      true
+    } else if (isAdaptivePartial || mode.isGrouped) {
+      child match {
+        case c: CodegenSupport => c.needCopyResult
+        case _ => false
+      }
+    } else {
+      false
+    }
+  }
 
   private var driverTerm: String = _
   private var emitRowFuncName: String = _
@@ -156,7 +175,67 @@ case class WindowGroupLimitExec(
       testMaxBytes)
   }
 
+  private def createGroupedHelper(): GroupedTopNCodegenHelper = {
+    new GroupedTopNCodegenHelper(partitionSpec, orderSpec, child.output, limit)
+  }
+
   override protected def doProduce(ctx: CodegenContext): String = {
+    if (mode.isGrouped) {
+      doProduceGrouped(ctx)
+    } else {
+      doProduceHash(ctx)
+    }
+  }
+
+  private def doProduceGrouped(ctx: CodegenContext): String = {
+    val helperObj = ctx.addReferenceObj("groupedTopNHelper", createGroupedHelper())
+    val numOutputRows = metricTerm(ctx, "numOutputRows")
+
+    driverTerm = ctx.addMutableState(
+      classOf[GroupedTopNDriver].getName,
+      "groupedTopNDriver",
+      v => s"$v = $helperObj.createDriver();",
+      forceInline = true)
+    val childrenConsumed = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "groupedConsumed")
+    val lastEmitted = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "groupedLastEmitted")
+
+    val rowArg = ctx.freshName("outRow")
+    val emitName = ctx.freshName("emitGroupedRow")
+    emitRowFuncName = ctx.addNewFunction(emitName,
+      s"""
+         |private void $emitName(UnsafeRow $rowArg) throws java.io.IOException {
+         |  $numOutputRows.add(1L);
+         |  ${consume(ctx, null, rowArg)}
+         |}
+       """.stripMargin)
+
+    val streamName = ctx.freshName("streamGroupedTopN")
+    val streamFunc = ctx.addNewFunction(streamName,
+      s"""
+         |private void $streamName(int partitionIndex) throws java.io.IOException {
+         |  ${child.asInstanceOf[CodegenSupport].produce(ctx, this)}
+         |}
+       """.stripMargin)
+
+    val lastCount = ctx.freshName("lastCount")
+    val idx = ctx.freshName("i")
+    s"""
+       |if (!$childrenConsumed) {
+       |  $streamFunc(partitionIndex);
+       |  if (shouldStop()) return;
+       |  $childrenConsumed = true;
+       |}
+       |if (!$lastEmitted) {
+       |  $lastEmitted = true;
+       |  int $lastCount = $driverTerm.finishLastGroup();
+       |  for (int $idx = 0; $idx < $lastCount; $idx++) {
+       |    $emitRowFuncName($driverTerm.pendingEmitRow($idx));
+       |  }
+       |}
+     """.stripMargin
+  }
+
+  private def doProduceHash(ctx: CodegenContext): String = {
     val helperObj = ctx.addReferenceObj("topNHelper", createCodegenHelper())
     val peakMemory = metricTerm(ctx, "peakMemory")
     val spillSize = metricTerm(ctx, "spillSize")
@@ -215,6 +294,73 @@ case class WindowGroupLimitExec(
   }
 
   override def doConsume(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
+    if (mode.isGrouped) {
+      doConsumeGrouped(ctx, input, row)
+    } else {
+      doConsumeHash(ctx, input, row)
+    }
+  }
+
+  private def doConsumeGrouped(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
+    ctx.INPUT_ROW = null
+    ctx.currentVars = input
+    val keyCode = GenerateUnsafeProjection.createCode(
+      ctx, BindReferences.bindReferences(partitionSpec, child.output))
+
+    val firstOrder = BindReferences.bindReference(orderSpec.head, child.output)
+    val hasPrefix = SortPrefixUtils.getPrefixComparator(firstOrder).compare(0L, 1L) != 0
+    val prefixVar = ctx.freshName("orderPrefix")
+    val prefixSetup = if (hasPrefix) {
+      val prefixExpr = SortPrefix(firstOrder)
+      ctx.INPUT_ROW = null
+      ctx.currentVars = input
+      val ev = prefixExpr.genCode(ctx)
+      s"""
+         |${ev.code}
+         |long $prefixVar = ${ev.isNull} ? ${prefixExpr.nullValue}L : ${ev.value};
+       """.stripMargin
+    } else {
+      s"long $prefixVar = 0L;"
+    }
+
+    val (materializeRowCode, rowVal) = if (row.code.isEmpty) {
+      ("", s"(UnsafeRow)${row.value}")
+    } else {
+      val evalPayload = evaluateVariables(input)
+      ctx.INPUT_ROW = null
+      ctx.currentVars = input
+      val fullEv = GenerateUnsafeProjection.createCode(
+        ctx,
+        child.output.zipWithIndex.map { case (a, i) =>
+          BoundReference(i, a.dataType, a.nullable)
+        },
+        useSubexprElimination = false)
+      (s"$evalPayload\n${fullEv.code}", fullEv.value.toString)
+    }
+
+    val action = ctx.freshName("groupedAction")
+    val emitCount = ctx.freshName("emitCount")
+    val idx = ctx.freshName("i")
+    s"""
+       |${keyCode.code}
+       |$prefixSetup
+       |int $action = $driverTerm.probe(${keyCode.value}, $prefixVar);
+       |if ($action != ${GroupedTopNDriver.GROUPED_REJECT}) {
+       |  $materializeRowCode
+       |  if ($action == ${GroupedTopNDriver.GROUPED_NEW_GROUP}) {
+       |    int $emitCount = $driverTerm.startNewGroup(${keyCode.value}, $rowVal, $prefixVar);
+       |    for (int $idx = 0; $idx < $emitCount; $idx++) {
+       |      $emitRowFuncName($driverTerm.pendingEmitRow($idx));
+       |    }
+       |  } else {
+       |    $driverTerm.updateGroup($rowVal, $prefixVar,
+       |      $action == ${GroupedTopNDriver.GROUPED_FULL_CMP});
+       |  }
+       |}
+     """.stripMargin
+  }
+
+  private def doConsumeHash(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
     val layout = new KeyPayloadLayout(partitionSpec, orderSpec, child.output)
     ctx.INPUT_ROW = null
     ctx.currentVars = input
@@ -340,6 +486,10 @@ case class WindowGroupLimitExec(
           longMetric("spillSize"),
           longMetric("numTasksFallBacked"),
           if (isPartial) longMetric("numPassthroughRows") else null)
+      case PartialGrouped | FinalGrouped =>
+        new GroupedWindowGroupLimitEvaluatorFactory(
+          createGroupedHelper(),
+          longMetric("numOutputRows"))
       case Partial | Final =>
         new WindowGroupLimitEvaluatorFactory(
           partitionSpec,

@@ -629,6 +629,80 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
       assert(limited.collect().length == 5)
     }
   }
+  test("streaming PartialGrouped / FinalGrouped on key-ordered inputs (K=1 and K=5)") {
+    // 1. Range is both RangePartitioned and ordered by id -> collapses to single FinalGrouped
+    // with ZERO SortExec and ZERO ShuffleExchangeExec!
+    val rangeQ =
+      """SELECT * FROM (
+        |  SELECT id AS k, xxhash64(id) AS v,
+        |    row_number() OVER (PARTITION BY id ORDER BY xxhash64(id) DESC) rn
+        |  FROM range(0, 2000, 1, 4)
+        |) WHERE rn = 1""".stripMargin
+    val rangeExpected = withSQLConf(hashConf -> "false") { sql(rangeQ).collect().toSeq }
+    Seq("true", "false").foreach { codegen =>
+      withSQLConf(
+          hashConf -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+        val df = sql(rangeQ)
+        checkAnswer(df, rangeExpected)
+        val plan = df.queryExecution.executedPlan
+        val limits = collectLimits(plan)
+        assert(limits.size == 1 && limits.head.mode == FinalGrouped, plan.toString)
+        assert(collectSorts(plan).isEmpty, plan.toString)
+      }
+    }
+
+    // 2. Partitioned + sorted by k ONLY (not v) with multiple rows per key -> FinalGrouped K=1.
+    val groupedK1 =
+      """SELECT k, v, s FROM (
+        |  SELECT k, v, s, row_number() OVER (PARTITION BY k ORDER BY v DESC, s ASC) rn
+        |  FROM (
+        |    SELECT /*+ REPARTITION(4, k) */ id % 50 AS k, (id * 7919) % 10007 AS v,
+        |      concat('p-', cast(id AS string)) AS s
+        |    FROM range(3000)
+        |    SORT BY k ASC
+        |  )
+        |) WHERE rn = 1""".stripMargin
+    val groupedK1Expected = withSQLConf(hashConf -> "false") { sql(groupedK1).collect().toSeq }
+    Seq("true", "false").foreach { codegen =>
+      withSQLConf(
+          hashConf -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+        val df = sql(groupedK1)
+        assert(df.collect().sortBy(_.getLong(0)).toSeq ==
+          groupedK1Expected.sortBy(_.getLong(0)))
+        val limits = collectLimits(df.queryExecution.executedPlan)
+        assert(limits.exists(_.mode == FinalGrouped), df.queryExecution.executedPlan.toString)
+      }
+    }
+
+    // 3. Sorted locally by k ONLY with limit = 5 -> PartialGrouped (O(K) heap) + sort Final.
+    val groupedK5 =
+      """SELECT k, v, s, rn FROM (
+        |  SELECT k, v, s, row_number() OVER (PARTITION BY k ORDER BY v DESC, s ASC) rn
+        |  FROM (
+        |    SELECT id % 40 AS k, (id * 7919) % 10007 AS v,
+        |      concat('p-', cast(id AS string)) AS s
+        |    FROM range(3000)
+        |    SORT BY k ASC
+        |  )
+        |) WHERE rn <= 5""".stripMargin
+    val groupedK5Expected = withSQLConf(hashConf -> "false") { sql(groupedK5).collect().toSeq }
+    Seq("true", "false").foreach { codegen =>
+      withSQLConf(
+          hashConf -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+        val df = sql(groupedK5)
+        assert(df.collect().sortBy(r => (r.getLong(0), r.getInt(3))).toSeq ==
+          groupedK5Expected.sortBy(r => (r.getLong(0), r.getInt(3))))
+        val limits = collectLimits(df.queryExecution.executedPlan)
+        assert(limits.exists(_.mode == PartialGrouped), df.queryExecution.executedPlan.toString)
+      }
+    }
+  }
 }
 
 class HashWindowGroupLimitOffHeapSuite extends HashWindowGroupLimitSuiteBase {

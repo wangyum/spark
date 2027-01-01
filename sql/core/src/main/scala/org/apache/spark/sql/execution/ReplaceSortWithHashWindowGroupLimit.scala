@@ -20,21 +20,20 @@ package org.apache.spark.sql.execution
 import org.apache.spark.sql.catalyst.expressions.{Ascending, RowNumber, SortOrder}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.UnsafeRowKeyOperations
-import org.apache.spark.sql.execution.window.{Final, FinalHash, Partial, PartialHash, WindowExecBase, WindowGroupLimitExec}
+import org.apache.spark.sql.execution.window.{Final, FinalGrouped, FinalHash, Partial, PartialGrouped, PartialHash, WindowExecBase, WindowGroupLimitExec}
 
 /**
- * Rewrites eligible sort-based [[WindowGroupLimitExec]] nodes (`RowNumber`, `limit = 1`,
- * non-empty deterministic `partitionSpec` with supported key types, deterministic `orderSpec`) to
- * hash-based [[PartialHash]] and [[FinalHash]] modes so `EnsureRequirements` omits the local
- * `SortExec`s when child output is not already ordered.
- *
- * Must run before [[org.apache.spark.sql.execution.exchange.EnsureRequirements]] so that:
- *  - `Partial` switches to `PartialHash` only when its child does not already satisfy
- *    `partitionSpec ++ orderSpec`.
- *  - `Final` switches to `FinalHash` only when no [[WindowExecBase]] sits directly above it
- *    (a kept `WindowExecBase` needs `partitionSpec ++ orderSpec` anyway, so sharing a sort-based
- *    `Final` avoids doing both hash and sort) and its child does not already satisfy both the
- *    required distribution and ordering.
+ * Rewrites eligible sort-based [[WindowGroupLimitExec]] nodes (`RowNumber`, `limit >= 1`,
+ * non-empty deterministic `partitionSpec` with supported key types, deterministic `orderSpec`)
+ * using a 3-tier ordering hierarchy before
+ * [[org.apache.spark.sql.execution.exchange.EnsureRequirements]]:
+ *  1. Child already satisfies `partitionSpec ++ orderSpec` -> keep streaming sort-based
+ *     `Partial` / `Final`.
+ *  2. Child already satisfies `partitionSpec` ordering (e.g. `RangeExec`, `SortMergeJoinExec`,
+ *     sorted scans) -> switch to O(K)-memory streaming `PartialGrouped` / `FinalGrouped`
+ *     (zero local sort, zero hash table, zero spill).
+ *  3. Otherwise -> switch to hash-based `PartialHash` / `FinalHash` (keeping `Final` sort-based
+ *     when directly wrapped by a kept [[WindowExecBase]] to share its sort).
  */
 object ReplaceSortWithHashWindowGroupLimit extends Rule[SparkPlan] {
 
@@ -60,16 +59,30 @@ object ReplaceSortWithHashWindowGroupLimit extends Rule[SparkPlan] {
 
     case w: WindowGroupLimitExec if isEligible(w) =>
       val newChild = rewrite(w.child, keepFinalSort = false)
-      val requiredOrdering = w.partitionSpec.map(SortOrder(_, Ascending)) ++ w.orderSpec
+      val groupingOrdering = w.partitionSpec.map(SortOrder(_, Ascending))
+      val fullOrdering = groupingOrdering ++ w.orderSpec
       w.mode match {
-        case Partial
-            if !SortOrder.orderingSatisfies(newChild.outputOrdering, requiredOrdering) =>
-          w.copy(mode = PartialHash, child = newChild)
-        case Final
-            if !keepFinalSort &&
-              !(newChild.outputPartitioning.satisfies(w.requiredChildDistribution.head) &&
-                SortOrder.orderingSatisfies(newChild.outputOrdering, requiredOrdering)) =>
-          w.copy(mode = FinalHash, child = newChild)
+        case Partial =>
+          if (SortOrder.orderingSatisfies(newChild.outputOrdering, fullOrdering)) {
+            w.withNewChildren(Seq(newChild))
+          } else if (SortOrder.orderingSatisfies(newChild.outputOrdering, groupingOrdering)) {
+            w.copy(mode = PartialGrouped, child = newChild)
+          } else {
+            w.copy(mode = PartialHash, child = newChild)
+          }
+        case Final =>
+          val distSatisfied =
+            newChild.outputPartitioning.satisfies(w.requiredChildDistribution.head)
+          if (keepFinalSort ||
+              (distSatisfied &&
+                SortOrder.orderingSatisfies(newChild.outputOrdering, fullOrdering))) {
+            w.withNewChildren(Seq(newChild))
+          } else if (distSatisfied &&
+              SortOrder.orderingSatisfies(newChild.outputOrdering, groupingOrdering)) {
+            w.copy(mode = FinalGrouped, child = newChild)
+          } else {
+            w.copy(mode = FinalHash, child = newChild)
+          }
         case _ =>
           w.withNewChildren(Seq(newChild))
       }
