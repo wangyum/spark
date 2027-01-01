@@ -157,6 +157,17 @@ private[execution] class HashAggregateCodegenHelper(
     hashMap.free()
     val sortedIter = sorter0.sortedIterator()
 
+    if (sorter == null) {
+      // Only sorted for the order of the output: the keys of the map are unique, there is
+      // nothing to merge.
+      return new KVIterator[UnsafeRow, UnsafeRow] {
+        override def next(): Boolean = sortedIter.next()
+        override def getKey: UnsafeRow = sortedIter.getKey
+        override def getValue: UnsafeRow = sortedIter.getValue
+        override def close(): Unit = sortedIter.close()
+      }
+    }
+
     // Create a KVIterator based on the sorted iterator.
     new KVIterator[UnsafeRow, UnsafeRow] {
 
