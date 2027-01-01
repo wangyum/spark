@@ -967,6 +967,25 @@ case class HashAggregateExec(
     def adaptiveIneffective(rows: String, keys: String, threshold: Double): String =
       s"$rows < (double) $keys * ${threshold}D"
 
+    // Spilling starts a new in-memory epoch, see below.
+    def restartAdaptiveEpoch(snapshotFastKeys: String): String =
+      s"""
+         |$processedRowsTerm = 0L;
+         |$adaptiveNextCheckRowTerm = ${adaptiveMinRows}L;
+         |$snapshotFastKeys
+         |$adaptiveCheckKeysTerm = 0L;
+         |$adaptiveWindowKeysTerm = 0L;
+       """.stripMargin
+    // Whether the recent rows of the epoch fail to compact enough to be worth a spill.
+    def recentIneffectiveAtSpill: String = {
+      val windowRows = s"Math.max(0L, $adaptiveNextCheckRowTerm - ${2 * adaptiveMinRows}L)"
+      val recentIneffective = adaptiveIneffective(
+        s"($processedRowsTerm - $windowRows)",
+        s"($adaptiveEpochKeys - $adaptiveWindowKeysTerm)",
+        adaptiveMinCompactionToSpill)
+      s"$processedRowsTerm >= ${math.max(adaptiveMinRows, 1L)}L && $recentIneffective"
+    }
+
     val findOrInsertRegularHashMap: String = {
       // Assumes the grouping key projection (`unsafeRowKeyCode.code`) has already run for this row,
       // so `unsafeRowKeyCode.value` holds the current key. The projection is emitted exactly once
@@ -1020,26 +1039,15 @@ case class HashAggregateExec(
         val spillAndRestartEpoch =
           s"""
              |$spillMap
-             |$processedRowsTerm = 0L;
-             |$adaptiveNextCheckRowTerm = ${adaptiveMinRows}L;
-             |$snapshotFastKeys
-             |$adaptiveCheckKeysTerm = 0L;
-             |$adaptiveWindowKeysTerm = 0L;
+             |${restartAdaptiveEpoch(snapshotFastKeys)}
            """.stripMargin
-        val windowRows = s"Math.max(0L, $adaptiveNextCheckRowTerm - ${2 * adaptiveMinRows}L)"
-        val recentIneffective = adaptiveIneffective(
-          s"($processedRowsTerm - $windowRows)",
-          s"($adaptiveEpochKeys - $adaptiveWindowKeysTerm)",
-          adaptiveMinCompactionToSpill)
-        // The spill check needs at least one processed row even when `minRows = 0`.
-        val spillCheckMinRows = math.max(adaptiveMinRows, 1L)
         s"""
            |// generate grouping key
            |${unsafeRowKeyCode.code}
            |if (!$adaptivePassThroughTerm) {
            |  $probeRegularMap
            |  if ($unsafeRowBuffer == null) {
-           |    if ($processedRowsTerm >= ${spillCheckMinRows}L && $recentIneffective) {
+           |    if ($recentIneffectiveAtSpill) {
            |      $adaptivePassThroughTerm = true;
            |    } else {
            |      $spillAndRestartEpoch
@@ -1172,7 +1180,8 @@ case class HashAggregateExec(
 
     val updateRowInRegularHashMap: String = if (replacingFunction.isDefined) {
       generateReplaceBufferCode(ctx, unsafeRowBuffer, unsafeRowKeys, inputAttrs,
-        adaptiveRowBypassedTerm)
+        adaptiveRowBypassedTerm, resetCounter,
+        if (adaptivePartialAggEnabled) Some((recentIneffectiveAtSpill, restartAdaptiveEpoch(""))) else None)
     } else {
       ctx.INPUT_ROW = unsafeRowBuffer
       val boundUpdateExprs = updateExprs.map { updateExprsForOneFunc =>
@@ -1369,7 +1378,9 @@ case class HashAggregateExec(
       unsafeRowBuffer: String,
       unsafeRowKeys: String,
       inputAttrs: Seq[Attribute],
-      adaptiveRowBypassedTerm: String): String = {
+      adaptiveRowBypassedTerm: String,
+      resetCounter: String,
+      adaptive: Option[(String, String)]): String = {
     val function = replacingFunction.get
     val (condition, newBuffer) = aggregateExpressions.head.mode match {
       case Partial | Complete =>
@@ -1391,18 +1402,42 @@ case class HashAggregateExec(
       s"$hashMapTerm.hasPendingKey()"
     }
 
+    // A new buffer that the map cannot hold makes it spill, like a group that the lookup of the
+    // other aggregates cannot insert does; with adaptive partial aggregation, whose check of the
+    // recent rows decides instead whether the rest of the input streams through. The key starts
+    // over in the empty map, which must have room for it: a second failure is an error.
+    val retried = ctx.freshName("retriedReplace")
+    val spillAndRetry =
+      s"""
+         |$sorterTerm = ${classOf[HashAggregateCodegenHelper].getName}
+         |  .spillHashMapToSorter($hashMapTerm, $sorterTerm);
+         |$resetCounter
+         |${adaptive.map(_._2).getOrElse("")}
+         |$unsafeRowBuffer = $hashMapTerm.$lookupMethodName($unsafeRowKeys);
+         |$retry = true;
+       """.stripMargin
+    val onFailedReplace = adaptive match {
+      case Some((recentIneffective, _)) =>
+        s"""
+           |if ($recentIneffective) {
+           |  $adaptivePassThroughTerm = true;
+           |  $adaptiveRowBypassedTerm = true;
+           |  $unsafeRowBuffer = $newRow;
+           |} else {
+           |  $spillAndRetry
+           |}
+         """.stripMargin
+      case None => spillAndRetry
+    }
     val storeInHashMap =
       s"""
          |UnsafeRow $replaced = $hashMapTerm.replaceAggregationBuffer($newRow);
          |if ($replaced == null) {
-         |  $sorterTerm = ${classOf[HashAggregateCodegenHelper].getName}
-         |    .spillHashMapToSorter($hashMapTerm, $sorterTerm);
-         |  // the map is empty now, the key starts over with the buffer of an empty group
-         |  $unsafeRowBuffer = $hashMapTerm.$lookupMethodName($unsafeRowKeys);
-         |  if ($unsafeRowBuffer == null) {
+         |  if ($retried) {
          |    throw QueryExecutionErrors.aggregateOutOfMemoryError();
          |  }
-         |  $retry = true;
+         |  $retried = true;
+         |  $onFailedReplace
          |} else {
          |  $unsafeRowBuffer = $replaced;
          |}
@@ -1422,6 +1457,7 @@ case class HashAggregateExec(
     }
     s"""
        |boolean $retry;
+       |boolean $retried = false;
        |do {
        |  $retry = false;
        |  ${conditionCode.code}
