@@ -253,6 +253,9 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
       assert(tops.size == 2 && tops.forall(!_.supportsEmptyBuffer))
       // the buffer is the values: (k, v, s) without the group key k
       assert(tops.forall(_.aggBufferAttributes.size == tops.head.values.size))
+      // the empty buffer of a new group holds nulls, whatever the nullability of the values
+      assert(tops.forall(_.aggBufferAttributes.forall(_.nullable)))
+      assert(tops.exists(_.values.exists(!_.nullable)))
     }
     // a sort aggregate, planned or replacing a hash aggregate, runs the function with the flag
     val sorted = "select k, v, s from (select k, v, s, row_number() over " +

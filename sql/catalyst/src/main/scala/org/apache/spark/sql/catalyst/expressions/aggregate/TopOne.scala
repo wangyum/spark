@@ -61,7 +61,7 @@ case class TopOne(
   }
 
   private lazy val best = values.zipWithIndex.map { case (v, i) =>
-    AttributeReference(s"best$i", v.dataType, v.nullable)()
+    AttributeReference(s"best$i", v.dataType, nullable = true)()
   }
   private lazy val hasRow = AttributeReference("hasRow", BooleanType, nullable = false)()
 
