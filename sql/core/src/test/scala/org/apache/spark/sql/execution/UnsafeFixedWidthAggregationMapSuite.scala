@@ -492,4 +492,31 @@ class UnsafeFixedWidthAggregationMapSuite
     assert(iter.next())
     iter.close()
   }
+
+  testWithMemoryLeakDetection("a map that is mostly dead records asks to be spilled") {
+    val map = newReplacingMap(pageSize = 4L << 20)
+    map.getAggregationBufferForReplace(key("k"))
+    assert(map.replaceAggregationBuffer(buffer("a")) != null)
+    // every buffer has another size than the last one: the previous record is dead
+    var i = 1
+    var refused = false
+    while (!refused && i < 200) {
+      map.getAggregationBufferFromUnsafeRow(key("k"))
+      refused = map.replaceAggregationBuffer(buffer("x" * (1 << 20) + "y" * i)) == null
+      i += 1
+    }
+    assert(refused, "the dead records were never reported")
+    // 16MB of dead records at least, not the whole memory
+    assert(map.getPeakMemoryUsedBytes > (16L << 20))
+    val sorter = map.destructAndCreateExternalSorter()
+    val iter = sorter.sortedIterator()
+    assert(iter.next() && iter.getKey.getUTF8String(0).toString === "k")
+    assert(iter.getValue.getUTF8String(0).numBytes() >= (1 << 20))
+    assert(!iter.next())
+    // the emptied map takes the buffer
+    map.getAggregationBufferForReplace(key("k"))
+    assert(map.replaceAggregationBuffer(buffer("x" * 100)) != null)
+    sorter.cleanupResources()
+    map.free()
+  }
 }

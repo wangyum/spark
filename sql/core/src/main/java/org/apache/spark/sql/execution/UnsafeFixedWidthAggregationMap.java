@@ -235,6 +235,13 @@ public final class UnsafeFixedWidthAggregationMap {
     return pendingKey != null;
   }
 
+  private static final long MIN_DEAD_BYTES_TO_SPILL = 16L << 20;
+
+  private boolean isMostlyDead() {
+    final long dead = map.getDeadRecordBytes();
+    return dead >= MIN_DEAD_BYTES_TO_SPILL && 2 * dead > map.getTotalMemoryConsumption();
+  }
+
   /**
    * Replaces the aggregation buffer that the last call of one of the `getAggregationBuffer*`
    * methods returned by `newBuffer`. This is how aggregation buffers with variable-length fields
@@ -243,7 +250,8 @@ public final class UnsafeFixedWidthAggregationMap {
    * {@link BytesToBytesMap.Location#replaceValue}). It must be called before any other lookup.
    *
    * @return the current aggregation buffer, now holding the content of `newBuffer`, or null if
-   *         memory could not be acquired, in which case the buffer is unchanged.
+   *         memory could not be acquired or most of the map is made of replaced buffers, in which
+   *         case the buffer is unchanged and spilling the map frees the memory.
    */
   public UnsafeRow replaceAggregationBuffer(UnsafeRow newBuffer) {
     final BytesToBytesMap.Location loc = currentLocation;
@@ -255,9 +263,17 @@ public final class UnsafeFixedWidthAggregationMap {
         return null;
       }
       pendingKey = null;
-    } else if (!loc.replaceValue(
-        newBuffer.getBaseObject(), newBuffer.getBaseOffset(), newBuffer.getSizeInBytes())) {
-      return null;
+    } else {
+      // A buffer of another size leaves a dead record behind, which is only reclaimed when the map
+      // is spilled. Ask for the spill when more than half of the map is dead (and it is not a
+      // small map), instead of growing with the history of the replacements.
+      if (newBuffer.getSizeInBytes() != loc.getValueLength() && isMostlyDead()) {
+        return null;
+      }
+      if (!loc.replaceValue(
+          newBuffer.getBaseObject(), newBuffer.getBaseOffset(), newBuffer.getSizeInBytes())) {
+        return null;
+      }
     }
     currentAggregationBuffer.pointTo(
       loc.getValueBase(),
