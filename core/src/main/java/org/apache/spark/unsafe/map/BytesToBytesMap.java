@@ -521,7 +521,9 @@ public final class BytesToBytesMap extends MemoryConsumer {
 
     private Location nextSpilledRecord() {
       assert(reader != null);
-      if (!reader.hasNext()) {
+      // The spill file of a page holds the live records of the page: none is not possible (such a
+      // page is not written), but keep going over files that are exhausted.
+      while (!reader.hasNext()) {
         advanceToNextPage();
       }
       try {
@@ -575,20 +577,23 @@ public final class BytesToBytesMap extends MemoryConsumer {
             countOffset += uaoSize + Math.abs(length) + 8;
           }
         }
-        final UnsafeSorterSpillWriter writer = new UnsafeSorterSpillWriter(
-          blockManager, 32 * 1024, writeMetrics, numLiveRecords);
-        while (numRecords > 0) {
-          int length = UnsafeAlignedOffset.getSize(base, offset);
-          if (length >= 0) {
-            writer.write(base, offset + uaoSize, length, 0);
-          } else {
-            length = -length;
+        if (numLiveRecords > 0) {
+          final UnsafeSorterSpillWriter writer = new UnsafeSorterSpillWriter(
+            blockManager, 32 * 1024, writeMetrics, numLiveRecords);
+          while (numRecords > 0) {
+            int length = UnsafeAlignedOffset.getSize(base, offset);
+            if (length >= 0) {
+              writer.write(base, offset + uaoSize, length, 0);
+            } else {
+              length = -length;
+            }
+            offset += uaoSize + length + 8;
+            numRecords--;
           }
-          offset += uaoSize + length + 8;
-          numRecords--;
+          writer.close();
+          spillWriters.add(writer);
         }
-        writer.close();
-        spillWriters.add(writer);
+        // else: all the records of the page are dead, there is nothing to write
 
         dataPages.pollLast();
         released += block.size();

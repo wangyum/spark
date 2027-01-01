@@ -843,6 +843,69 @@ public abstract class AbstractBytesToBytesMapSuite {
     }
   }
 
+  /**
+   * A map whose middle pages are entirely dead: key 0 holds a live value in the first page, key 1
+   * is replaced by ever larger values, so that its earlier versions fill whole pages.
+   */
+  private BytesToBytesMap mapWithDeadPages(int numBigReplacements) {
+    BytesToBytesMap map = new BytesToBytesMap(
+      taskMemoryManager, blockManager, serializerManager, 1, 0.5, 1024);
+    appendThenReplace(map, 0, 2);
+    final long[] k = new long[]{1};
+    final BytesToBytesMap.Location loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
+    assertTrue(loc.append(k, Platform.LONG_ARRAY_OFFSET, 8, k, Platform.LONG_ARRAY_OFFSET, 8));
+    for (int i = 0; i < numBigReplacements; i++) {
+      final int words = 8 + 2 * i;
+      final long[] v = new long[words];
+      java.util.Arrays.fill(v, 1000 + i);
+      assertTrue(loc.replaceValue(v, Platform.LONG_ARRAY_OFFSET, 8 * words));
+    }
+    return map;
+  }
+
+  @Test
+  public void spillSkipsPagesOfDeadRecords() throws IOException {
+    BytesToBytesMap map = mapWithDeadPages(50);
+    try {
+      assertEquals(2, map.numKeys());
+      final BytesToBytesMap.MapIterator diter = map.destructiveIterator();
+      // Key 0 is in the first page, which the iterator keeps; everything after it is spilled,
+      // the pages that only hold dead versions of key 1 first.
+      final java.util.Set<Long> seen = new java.util.HashSet<>();
+      BytesToBytesMap.Location loc = diter.next();
+      seen.add(Platform.getLong(loc.getKeyBase(), loc.getKeyOffset()));
+      assertTrue(diter.spill(Long.MAX_VALUE) > 0);
+      while (diter.hasNext()) {
+        loc = diter.next();
+        seen.add(Platform.getLong(loc.getKeyBase(), loc.getKeyOffset()));
+        if (Platform.getLong(loc.getKeyBase(), loc.getKeyOffset()) == 1) {
+          assertEquals(8 * (8 + 2 * 49), loc.getValueLength());
+        }
+      }
+      assertEquals(2, seen.size());
+    } finally {
+      map.free();
+    }
+  }
+
+  @Test
+  public void spillInTheMiddleOfPagesOfDeadRecords() throws IOException {
+    BytesToBytesMap map = mapWithDeadPages(50);
+    try {
+      final BytesToBytesMap.MapIterator diter = map.destructiveIterator();
+      // Nothing was read yet: all pages are spilled, the last one (key 1) first.
+      assertTrue(diter.spill(Long.MAX_VALUE) > 0);
+      final java.util.Set<Long> seen = new java.util.HashSet<>();
+      while (diter.hasNext()) {
+        final BytesToBytesMap.Location loc = diter.next();
+        seen.add(Platform.getLong(loc.getKeyBase(), loc.getKeyOffset()));
+      }
+      assertEquals(2, seen.size());
+    } finally {
+      map.free();
+    }
+  }
+
   @Test
   public void initialCapacityBoundsChecking() {
     assertThrows(IllegalArgumentException.class,
