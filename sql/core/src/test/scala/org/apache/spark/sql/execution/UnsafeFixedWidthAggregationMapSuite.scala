@@ -31,7 +31,7 @@ import org.apache.spark.{SparkConf, SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.internal.config.MEMORY_OFFHEAP_ENABLED
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.UnsafeRow
+import org.apache.spark.sql.catalyst.expressions.{UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -383,5 +383,73 @@ class UnsafeFixedWidthAggregationMapSuite
         sorter.cleanupResources()
       }
     }
+  }
+
+  // Maps with a variable-length buffer, replaced as a whole (see ReplacingBufferAggregate).
+  private val stringBufferSchema = StructType(StructField("s", StringType) :: Nil)
+  private val keyProjection = UnsafeProjection.create(groupKeySchema)
+  private val bufferProjection = UnsafeProjection.create(stringBufferSchema)
+
+  private def newReplacingMap(pageSize: Long = PAGE_SIZE_BYTES): UnsafeFixedWidthAggregationMap = {
+    new UnsafeFixedWidthAggregationMap(
+      InternalRow(UTF8String.fromString("")),
+      stringBufferSchema,
+      groupKeySchema,
+      taskContext,
+      1,
+      pageSize)
+  }
+
+  private def key(k: String): UnsafeRow =
+    keyProjection(InternalRow(UTF8String.fromString(k))).copy()
+
+  private def buffer(v: String): UnsafeRow =
+    bufferProjection(InternalRow(UTF8String.fromString(v))).copy()
+
+  testWithMemoryLeakDetection("a lookup of an existing key forgets the pending key of a new one") {
+    val map = newReplacingMap()
+    assert(map.getAggregationBufferForReplace(key("a")) != null)
+    assert(map.replaceAggregationBuffer(buffer("first")) != null)
+    // "b" is new: it is pending, until another lookup moves on
+    map.getAggregationBufferForReplace(key("b"))
+    assert(map.hasPendingKey)
+    val existing = map.getAggregationBufferFromUnsafeRow(key("a"))
+    assert(existing.getUTF8String(0).toString === "first")
+    assert(!map.hasPendingKey)
+    // the replacement goes to "a", it must not insert "b"
+    assert(map.replaceAggregationBuffer(buffer("second, longer")) != null)
+    val iter = map.iterator()
+    val found = mutable.Map[String, String]()
+    while (iter.next()) {
+      found(iter.getKey.getUTF8String(0).toString) = iter.getValue.getUTF8String(0).toString
+    }
+    assert(found === Map("a" -> "second, longer"))
+    map.free()
+  }
+
+  testWithMemoryLeakDetection("a map with pages of dead buffers is sorted without errors") {
+    // Key "k" gets ever longer buffers: whole pages hold only dead versions of it, the other keys
+    // are live in the first page.
+    val map = newReplacingMap(pageSize = 4096)
+    for (i <- 0 until 20) {
+      assert(map.getAggregationBufferForReplace(key(s"other$i")) != null)
+      assert(map.replaceAggregationBuffer(buffer(s"v$i")) != null)
+    }
+    map.getAggregationBufferForReplace(key("k"))
+    for (i <- 1 to 150) {
+      assert(map.replaceAggregationBuffer(buffer("x" * (8 * i))) != null)
+      map.getAggregationBufferFromUnsafeRow(key("k"))
+    }
+    val sorter = map.destructAndCreateExternalSorter()
+    val iter = sorter.sortedIterator()
+    val found = mutable.Map[String, String]()
+    while (iter.next()) {
+      found(iter.getKey.getUTF8String(0).toString) = iter.getValue.getUTF8String(0).toString
+    }
+    assert(found.size === 21)
+    assert(found("k") === "x" * (8 * 150))
+    assert(found("other7") === "v7")
+    sorter.cleanupResources()
+    map.free()
   }
 }

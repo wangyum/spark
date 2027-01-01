@@ -181,6 +181,8 @@ public final class UnsafeFixedWidthAggregationMap {
     }
 
     currentLocation = loc;
+    // a key that was pending is not the one to replace the buffer of any more
+    pendingKey = null;
     // Reset the pointer to point to the value that we just stored or looked up:
     currentAggregationBuffer.pointTo(
       loc.getValueBase(),
@@ -196,6 +198,10 @@ public final class UnsafeFixedWidthAggregationMap {
    * empty buffer that the first row would replace by a record of its own, the empty buffer is
    * returned and the group is inserted by the replacement. Hence the first row of every group
    * must replace the empty buffer.
+   * <p>
+   * The row returned for a key that is not in the map yet is the empty buffer, shared by all such
+   * keys: it is read-only, it must not be written through.
+   * </p>
    */
   public UnsafeRow getAggregationBufferForReplace(UnsafeRow key) {
     return getAggregationBufferForReplace(key, key.hashCode());
