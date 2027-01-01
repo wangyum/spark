@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.window
 
+import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
@@ -25,11 +26,25 @@ import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistrib
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
-sealed trait WindowGroupLimitMode
+sealed trait WindowGroupLimitMode {
+  def isPartial: Boolean = this match {
+    case Partial | PartialHash => true
+    case Final | FinalHash => false
+  }
+
+  def isHash: Boolean = this match {
+    case PartialHash | FinalHash => true
+    case Partial | Final => false
+  }
+}
 
 case object Partial extends WindowGroupLimitMode
 
+case object PartialHash extends WindowGroupLimitMode
+
 case object Final extends WindowGroupLimitMode
+
+case object FinalHash extends WindowGroupLimitMode
 
 /**
  * This operator is designed to filter out unnecessary rows before WindowExec
@@ -56,8 +71,8 @@ case class WindowGroupLimitExec(
   override def output: Seq[Attribute] = child.output
 
   override def requiredChildDistribution: Seq[Distribution] = mode match {
-    case Partial => super.requiredChildDistribution
-    case Final =>
+    case Partial | PartialHash => super.requiredChildDistribution
+    case Final | FinalHash =>
       if (partitionSpec.isEmpty) {
         AllTuples :: Nil
       } else {
@@ -65,25 +80,74 @@ case class WindowGroupLimitExec(
       }
   }
 
-  override def requiredChildOrdering: Seq[Seq[SortOrder]] =
-    Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
+  override def requiredChildOrdering: Seq[Seq[SortOrder]] = mode match {
+    case PartialHash | FinalHash => Seq(Nil)
+    case Partial | Final => Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
+  }
 
-  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+  override def outputOrdering: Seq[SortOrder] = mode match {
+    case PartialHash | FinalHash => Nil
+    case Partial | Final => child.outputOrdering
+  }
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
 
   override lazy val metrics = Map(
-    "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
+    "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows")) ++
+    (mode match {
+      case PartialHash =>
+        Map(
+          "peakMemory" -> SQLMetrics.createSizeMetric(sparkContext, "peak memory"),
+          "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "spill size"),
+          "numTasksFallBacked" ->
+            SQLMetrics.createMetric(sparkContext, "number of sort fallback tasks"),
+          "numPassthroughRows" ->
+            SQLMetrics.createMetric(sparkContext, "number of pass-through rows"))
+      case FinalHash =>
+        Map(
+          "peakMemory" -> SQLMetrics.createSizeMetric(sparkContext, "peak memory"),
+          "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "spill size"),
+          "numTasksFallBacked" ->
+            SQLMetrics.createMetric(sparkContext, "number of sort fallback tasks"))
+      case _ => Map.empty
+    })
+
+  // Test-only memory cap (not a SQLConf) to trigger compaction or sort fallback cleanly in tests.
+  private val testMaxBytes: Long = {
+    Option(session).flatMap { s =>
+      Option(s.conf.get(WindowGroupLimitExec.HASH_TEST_MAX_BYTES_KEY, null))
+    }.filter(_.nonEmpty).map(JavaUtils.byteStringAsBytes).getOrElse(Long.MaxValue)
+  }
 
   protected override def doExecute(): RDD[InternalRow] = {
-    val evaluatorFactory =
-      new WindowGroupLimitEvaluatorFactory(
-        partitionSpec,
-        orderSpec,
-        rankLikeFunction,
-        limit,
-        child.output,
-        longMetric("numOutputRows"))
+    val evaluatorFactory = mode match {
+      case PartialHash | FinalHash =>
+        val isPartial = mode == PartialHash
+        new HashWindowGroupLimitEvaluatorFactory(
+          partitionSpec,
+          orderSpec,
+          child.output,
+          isPartial,
+          conf.windowGroupLimitHashAdaptivePartialEnabled,
+          conf.adaptivePartialAggregationMinRows,
+          conf.windowGroupLimitHashMinCompaction,
+          conf.windowGroupLimitHashMinCompactionToSpill,
+          conf.windowGroupLimitHashSortedPartialOutput,
+          testMaxBytes,
+          longMetric("numOutputRows"),
+          longMetric("peakMemory"),
+          longMetric("spillSize"),
+          longMetric("numTasksFallBacked"),
+          if (isPartial) longMetric("numPassthroughRows") else null)
+      case Partial | Final =>
+        new WindowGroupLimitEvaluatorFactory(
+          partitionSpec,
+          orderSpec,
+          rankLikeFunction,
+          limit,
+          child.output,
+          longMetric("numOutputRows"))
+    }
 
     if (conf.usePartitionEvaluator) {
       child.execute().mapPartitionsWithEvaluator(evaluatorFactory)
@@ -97,6 +161,10 @@ case class WindowGroupLimitExec(
 
   override protected def withNewChildInternal(newChild: SparkPlan): WindowGroupLimitExec =
     copy(child = newChild)
+}
+
+object WindowGroupLimitExec {
+  private[window] val HASH_TEST_MAX_BYTES_KEY = "spark.sql.windowGroupLimitHash.testMaxBytes"
 }
 
 abstract class BaseLimitIterator extends Iterator[InternalRow] {

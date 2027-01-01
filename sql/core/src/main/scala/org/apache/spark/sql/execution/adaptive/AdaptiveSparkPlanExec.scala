@@ -165,6 +165,10 @@ case class AdaptiveSparkPlanExec(
       // records the conf that answer depends on, so the following `StampUnionDecisions` freezes the
       // decision under the same value the exchanges were planned against.
       new SnapshotUnionPreparationConf(unionConf),
+      // Must run before `ensureRequirements` so hash-based `WindowGroupLimitExec` modes
+      // (`PartialHash`/`FinalHash`) advertise `requiredChildOrdering == Seq(Nil)` and omit local
+      // sorts.
+      ReplaceSortWithHashWindowGroupLimit,
       ensureRequirements,
       // Must run after `EnsureRequirements`, whose exchanges it moves, and before
       // `StampUnionDecisions`, which would freeze a rebuilt union's partitioning before the

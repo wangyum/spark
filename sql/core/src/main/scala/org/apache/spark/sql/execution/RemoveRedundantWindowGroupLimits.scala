@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
-import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec}
+import org.apache.spark.sql.execution.window.{Partial, PartialHash, WindowGroupLimitExec}
 
 /**
  * Remove redundant partial WindowGroupLimitExec node from the spark plan. A partial
@@ -34,7 +34,7 @@ import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitEx
 object RemoveRedundantWindowGroupLimits extends Rule[SparkPlan] {
 
   def apply(plan: SparkPlan): SparkPlan = plan transform {
-    case outer @ WindowGroupLimitExec(_, _, _, _, Final, child) =>
+    case outer @ WindowGroupLimitExec(_, _, _, _, mode, child) if !mode.isPartial =>
       val newChild = removePartialLimit(child, hasUpperSort = false)
       if (newChild.outputPartitioning.satisfies(outer.requiredChildDistribution.head)) {
         outer.withNewChildren(Seq(newChild))
@@ -74,6 +74,11 @@ object RemoveRedundantWindowGroupLimits extends Rule[SparkPlan] {
       } else {
         child
       }
+    case WindowGroupLimitExec(_, _, _, _, PartialHash, child) =>
+      // `PartialHash` has no local sort inserted for it by `EnsureRequirements`, so never strip a
+      // sort below it; keep it as a cardinality reducer when an upper sort exists, and drop it
+      // directly when `FinalHash` sits above with no intervening sort.
+      if (hasUpperSort) plan else child
     case group: GroupPartitionsExec =>
       group.withNewChildren(Seq(removePartialLimit(group.child, hasUpperSort)))
     case sort: SortExec if !sort.global =>

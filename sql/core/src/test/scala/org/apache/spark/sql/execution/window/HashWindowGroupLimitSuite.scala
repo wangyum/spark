@@ -1,0 +1,454 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.execution.window
+
+import org.apache.spark.SparkConf
+import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.execution.{SortExec, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
+
+abstract class HashWindowGroupLimitSuiteBase
+  extends QueryTest
+  with SharedSparkSession
+  with AdaptiveSparkPlanHelper {
+
+  import testImplicits._
+
+  protected val hashConf = SQLConf.WINDOW_GROUP_LIMIT_HASH_ENABLED.key
+  protected val testMaxBytesKey = WindowGroupLimitExec.HASH_TEST_MAX_BYTES_KEY
+
+  protected def collectLimits(plan: SparkPlan): Seq[WindowGroupLimitExec] =
+    collect(plan) { case w: WindowGroupLimitExec => w }
+
+  protected def collectSorts(plan: SparkPlan): Seq[SortExec] =
+    collect(plan) { case s: SortExec => s }
+
+  protected def checkHashMatchesBaseline(
+      query: String,
+      expectZeroSorts: Boolean = true,
+      extraConfs: Seq[(String, String)] = Nil): DataFrame = {
+    val expected = withSQLConf(((hashConf -> "false") +: extraConfs): _*) {
+      sql(query).collect().toSeq
+    }
+    var resultDf: DataFrame = null
+    withSQLConf(((hashConf -> "true") +: extraConfs): _*) {
+      resultDf = sql(query)
+      checkAnswer(resultDf, expected)
+      val plan = resultDf.queryExecution.executedPlan
+      val limits = collectLimits(plan)
+      assert(limits.exists(_.mode == PartialHash), plan.toString)
+      if (expectZeroSorts) {
+        assert(limits.exists(_.mode == FinalHash), plan.toString)
+        assert(collectSorts(plan).isEmpty, plan.toString)
+      }
+    }
+    resultDf
+  }
+
+  protected def createTestView(): Unit = {
+    val rows = (0 until 2000).map { i =>
+      val k = if (i % 17 == 0) null else (i % 23).toString
+      val k2 = i % 3
+      val ts = if (i % 11 == 0) null else Integer.valueOf((i * 7919) % 10007)
+      val d = if (i % 13 == 0) Double.NaN
+        else if (i % 29 == 0) -0.0
+        else if (i % 31 == 0) Double.PositiveInfinity
+        else if (i % 37 == 0) Double.NegativeInfinity
+        else i.toDouble / 3
+      val dec = BigDecimal(i) / 7
+      val wideDec = BigDecimal("1234567890123456789") + BigDecimal(i)
+      (k, k2, ts, d, s"payload-$i" * (1 + i % 5), dec, wideDec, (i, s"s$i"), i)
+    }
+    rows.toDF("k", "k2", "ts", "d", "s", "dec", "wdec", "st", "id")
+      .repartition(4)
+      .createOrReplaceTempView("t")
+  }
+
+  test("top-1 row_number uses PartialHash and FinalHash with zero sorts") {
+    createTestView()
+    Seq("ts DESC", "ts ASC", "ts DESC NULLS LAST", "ts DESC NULLS FIRST",
+      "ts ASC NULLS FIRST", "ts ASC NULLS LAST").foreach { order =>
+      Seq("true", "false").foreach { aqe =>
+        checkHashMatchesBaseline(
+          s"""SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY $order, id) rn
+             |FROM t) WHERE rn = 1""".stripMargin,
+          extraConfs = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe))
+      }
+    }
+  }
+
+  test("multi-column keys, mixed order types, expressions and filter shapes") {
+    createTestView()
+    checkHashMatchesBaseline(
+      """SELECT k, k2, s, dec, wdec, st FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k, k2 ORDER BY ts DESC NULLS LAST, id ASC) rn FROM t)
+        |WHERE rn <= 1""".stripMargin)
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k2 ORDER BY s DESC, id ASC) rn FROM t)
+        |WHERE 2 > rn""".stripMargin)
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k2 ORDER BY dec DESC, wdec ASC, id) rn FROM t)
+        |WHERE rn < 2""".stripMargin)
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k2 ORDER BY length(s) DESC, id + 1 ASC) rn FROM t)
+        |WHERE rn = 1 AND k2 > 0""".stripMargin)
+  }
+
+  test("floating point partition and order keys including NaN, -0.0, +/-Infinity") {
+    createTestView()
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY d ORDER BY id DESC) rn FROM t) WHERE rn = 1""".stripMargin)
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k2 ORDER BY d DESC NULLS LAST, id) rn FROM t) WHERE rn = 1""".stripMargin)
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k2 ORDER BY d ASC NULLS FIRST, id) rn FROM t) WHERE rn = 1""".stripMargin)
+  }
+
+  test("non-nullable variable-length order keys, structs and empty input") {
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT id % 50 AS k, cast(id AS string) AS s,
+        |named_struct('a', id % 7, 'b', cast(id AS string)) AS st,
+        |row_number() OVER (PARTITION BY id % 50 ORDER BY cast(id AS string) DESC) rn
+        |FROM range(2000)) WHERE rn = 1""".stripMargin)
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT id % 50 AS k,
+        |named_struct('a', id % 7, 'b', cast(id AS string)) AS st,
+        |row_number() OVER (
+        |  PARTITION BY id % 50
+        |  ORDER BY named_struct('a', id % 7, 'b', cast(id AS string)) DESC, id) rn
+        |FROM range(2000)) WHERE rn = 1""".stripMargin)
+    // Empty runtime partitions (filter eliminates all rows after planning).
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT id % 10 AS k, id AS v,
+        |row_number() OVER (PARTITION BY id % 10 ORDER BY id DESC) rn
+        |FROM (SELECT /*+ REPARTITION(4) */ id FROM range(100) WHERE id < 0))
+        |WHERE rn = 1""".stripMargin,
+      extraConfs = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+  }
+
+  test("non-UnsafeRow GenericInternalRow child input") {
+    val schema = StructType(Seq(
+      StructField("k", IntegerType, nullable = false),
+      StructField("v", LongType, nullable = false),
+      StructField("s", StringType, nullable = false)))
+    val rdd = spark.sparkContext.parallelize(
+      (0 until 1000).map(i => Row(i % 25, (i * 37L) % 997L, s"val-$i")), 4)
+    spark.createDataFrame(rdd, schema).createOrReplaceTempView("generic_rdd_t")
+    checkHashMatchesBaseline(
+      """SELECT * FROM (SELECT *, row_number() OVER (
+        |PARTITION BY k ORDER BY v DESC, s ASC) rn FROM generic_rdd_t) WHERE rn = 1""".stripMargin,
+      extraConfs = Seq(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+  }
+
+  test("arena compaction reclaims dead rows on monotonic worst-case input without spilling") {
+    // Rows arrive in ascending order of `v` while ordering `v DESC`, and each row's string payload
+    // grows slightly so every incoming row replaces the previous winner and cannot fit in place.
+    // Without arena compaction, dead bytes exhaust the tight cap and trigger sort fallback.
+    val q =
+      """SELECT k, v, length(s) FROM (
+        |  SELECT k, v, s, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn
+        |  FROM (
+        |    SELECT /*+ REPARTITION(2) */ id % 20 AS k, id AS v,
+        |      repeat('x', 32 + cast(id / 20 AS int) * 8) AS s
+        |    FROM range(3000)
+        |  )
+        |) WHERE rn = 1""".stripMargin
+    val expected = withSQLConf(hashConf -> "false") { sql(q).collect().toSeq }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_SORTED_PARTIAL_OUTPUT.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        testMaxBytesKey -> "256k") {
+      val df = sql(q)
+      checkAnswer(df, expected)
+      val plan = df.queryExecution.executedPlan
+      val limits = collectLimits(plan)
+      assert(limits.exists(_.mode == PartialHash) && limits.exists(_.mode == FinalHash),
+        plan.toString)
+      assert(limits.forall(_.metrics("numTasksFallBacked").value == 0L),
+        s"Expected arena compaction to avoid spilling, got metrics: " +
+          limits.map(l => s"${l.mode}: ${l.metrics("numTasksFallBacked").value}").mkString(", "))
+    }
+  }
+
+  test("spill and sort-merge fallback for both PartialHash and FinalHash") {
+    val q =
+      """SELECT * FROM (
+        |  SELECT id % 3000 AS k, (id * 7919) % 100003 AS v, repeat(cast(id AS string), 8) AS s,
+        |    row_number() OVER (PARTITION BY id % 3000 ORDER BY (id * 7919) % 100003 DESC, id) rn
+        |  FROM (SELECT /*+ REPARTITION(2) */ * FROM range(12000))
+        |) WHERE rn = 1""".stripMargin
+    val expected = withSQLConf(hashConf -> "false") { sql(q).collect().toSeq }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        testMaxBytesKey -> "192k") {
+      val df = sql(q)
+      checkAnswer(df, expected)
+      val limits = collectLimits(df.queryExecution.executedPlan)
+      val partial = limits.find(_.mode == PartialHash).get
+      val finalOp = limits.find(_.mode == FinalHash).get
+      assert(partial.metrics("numTasksFallBacked").value > 0L)
+      assert(finalOp.metrics("numTasksFallBacked").value > 0L)
+    }
+
+    // Single row larger than testMaxBytes falls back directly to external sorter.
+    val bigRowQuery =
+      """SELECT k, substr(s, 1, 5) FROM (
+        |  SELECT id % 5 AS k, id AS v, repeat(cast(id % 10 AS string), 100000) AS s,
+        |    row_number() OVER (PARTITION BY id % 5 ORDER BY id DESC) rn
+        |  FROM range(20)
+        |) WHERE rn = 1""".stripMargin
+    val bigExpected = withSQLConf(hashConf -> "false") { sql(bigRowQuery).collect().toSeq }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        testMaxBytesKey -> "64k") {
+      val df = sql(bigRowQuery)
+      checkAnswer(df, bigExpected)
+      val limits = collectLimits(df.queryExecution.executedPlan)
+      assert(limits.forall(_.metrics("numTasksFallBacked").value > 0L))
+    }
+  }
+}
+
+class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
+  import testImplicits._
+
+  test("collated keys and kept WindowExec use PartialHash and sort-based Final") {
+    val rows = (0 until 200).map { i =>
+      val c = if (i % 2 == 0) s"key_${i % 15}" else s"KEY_${i % 15}"
+      (c, i)
+    }
+    rows.toDF("c", "id").repartition(4).createOrReplaceTempView("coll_t")
+    val q =
+      """SELECT c, id FROM (
+        |  SELECT c COLLATE UTF8_LCASE AS c, id,
+        |    row_number() OVER (PARTITION BY c COLLATE UTF8_LCASE ORDER BY id DESC) rn
+        |  FROM coll_t
+        |) WHERE rn = 1""".stripMargin
+    val expected = withSQLConf(hashConf -> "false") { sql(q).collect().toSeq }
+    // Test both in-memory and forced spill for collated keys.
+    Seq("", "96k").foreach { cap =>
+      withSQLConf(
+          hashConf -> "true",
+          SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          testMaxBytesKey -> cap) {
+        val df = sql(q)
+        checkAnswer(df, expected)
+        val plan = df.queryExecution.executedPlan
+        val limits = collectLimits(plan)
+        assert(limits.exists(_.mode == PartialHash), plan.toString)
+        // WindowExec stays above Final for non-binary-stable collated keys, so Final stays
+        // sort-based to share the sort with WindowExec.
+        assert(limits.exists(_.mode == Final), plan.toString)
+        assert(!limits.exists(_.mode == FinalHash), plan.toString)
+      }
+    }
+
+    // Multiple window expressions also keep WindowExec -> PartialHash + sort-based Final.
+    createTestView()
+    val multiWin =
+      """SELECT * FROM (
+        |  SELECT *, row_number() OVER (PARTITION BY k ORDER BY id DESC) rn,
+        |    sum(id) OVER (PARTITION BY k ORDER BY id DESC
+        |      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sm
+        |  FROM t
+        |) WHERE rn = 1""".stripMargin
+    val multiExpected = withSQLConf(hashConf -> "false") { sql(multiWin).collect().toSeq }
+    withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = sql(multiWin)
+      checkAnswer(df, multiExpected)
+      val limits = collectLimits(df.queryExecution.executedPlan)
+      assert(limits.exists(_.mode == PartialHash))
+      assert(limits.exists(_.mode == Final))
+    }
+  }
+
+  test("non-eligible shapes stay sort-based") {
+    createTestView()
+    withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      Seq(
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
+          "WHERE rn <= 2",
+        "SELECT * FROM (SELECT *, rank() OVER (PARTITION BY k ORDER BY id) rn FROM t) " +
+          "WHERE rn = 1",
+        "SELECT * FROM (SELECT *, row_number() OVER (ORDER BY id) rn FROM t) WHERE rn = 1"
+      ).foreach { q =>
+        val limits = collectLimits(sql(q).queryExecution.executedPlan)
+        assert(limits.forall(!_.mode.isHash), q)
+      }
+    }
+  }
+
+  test("already-partitioned input collapses to single FinalHash; already-sorted stays streaming") {
+    // 1. Already hash-partitioned on k, unsorted: RemoveRedundantWindowGroupLimits removes
+    // PartialHash, leaving a single FinalHash with zero sorts and no extra shuffle.
+    val prePart =
+      """SELECT * FROM (
+        |  SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn
+        |  FROM (SELECT /*+ REPARTITION(4, k) */ id % 50 AS k, id AS v FROM range(2000))
+        |) WHERE rn = 1""".stripMargin
+    val prePartExpected = withSQLConf(hashConf -> "false") { sql(prePart).collect().toSeq }
+    withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = sql(prePart)
+      checkAnswer(df, prePartExpected)
+      val plan = df.queryExecution.executedPlan
+      val limits = collectLimits(plan)
+      assert(limits.size == 1 && limits.head.mode == FinalHash, plan.toString)
+      assert(collectSorts(plan).isEmpty, plan.toString)
+    }
+
+    // 2. Locally sorted on (k, v DESC), unpartitioned: Partial stays streaming Partial while
+    // Final switches to FinalHash because EnsureRequirements inserts a shuffle before Final.
+    val localSorted =
+      """SELECT * FROM (
+        |  SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn
+        |  FROM (SELECT id % 50 AS k, id AS v FROM range(2000) SORT BY k ASC, v DESC)
+        |) WHERE rn = 1""".stripMargin
+    val localSortedExpected = withSQLConf(hashConf -> "false") { sql(localSorted).collect().toSeq }
+    withSQLConf(hashConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = sql(localSorted)
+      assert(df.collect().sortBy(_.getLong(0)).toSeq ==
+        localSortedExpected.sortBy(_.getLong(0)))
+      val limits = collectLimits(df.queryExecution.executedPlan)
+      assert(limits.exists(_.mode == Partial), df.queryExecution.executedPlan.toString)
+      assert(limits.exists(_.mode == FinalHash), df.queryExecution.executedPlan.toString)
+    }
+
+    // 3. PushDownLocalSort must not push a downstream sort through FinalHash.
+    val downstreamSort =
+      """SELECT * FROM (
+        |  SELECT id % 50 AS k, id AS v,
+        |    row_number() OVER (PARTITION BY id % 50 ORDER BY id DESC) rn
+        |  FROM range(2000)
+        |) WHERE rn = 1 SORT BY k ASC, v DESC""".stripMargin
+    val downstreamExpected = withSQLConf(hashConf -> "false") {
+      sql(downstreamSort).collect().toSeq
+    }
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = sql(downstreamSort)
+      assert(df.collect().sortBy(_.getLong(0)).toSeq ==
+        downstreamExpected.sortBy(_.getLong(0)))
+      // Verify output within each partition is actually sorted by (k ASC, v DESC).
+      val partOrders = df.rdd.mapPartitions { it =>
+        val pairs = it.map(r => (r.getLong(0), r.getLong(1))).toSeq
+        Iterator(pairs == pairs.sortBy { case (k, v) => (k, -v) })
+      }.collect()
+      assert(partOrders.forall(identity))
+    }
+  }
+
+  test("adaptive partial bypass fires independently of aggregate adaptive conf") {
+    val minRows = SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key
+    val adaptiveConf = SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key
+    val uniqueQuery =
+      """SELECT k, v FROM (
+        |  SELECT id AS k, id * 3 AS v,
+        |    row_number() OVER (PARTITION BY id ORDER BY id * 3 DESC) rn
+        |  FROM (SELECT /*+ REPARTITION(4) */ * FROM range(20000))
+        |) WHERE rn = 1""".stripMargin
+    val lowCardQuery =
+      """SELECT k, v FROM (
+        |  SELECT id % 20 AS k, id * 3 AS v,
+        |    row_number() OVER (PARTITION BY id % 20 ORDER BY id * 3 DESC) rn
+        |  FROM (SELECT /*+ REPARTITION(4) */ * FROM range(20000))
+        |) WHERE rn = 1""".stripMargin
+
+    withSQLConf(
+        hashConf -> "true",
+        minRows -> "1000",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED.key -> "false") {
+      val df = sql(uniqueQuery)
+      assert(df.collect().length == 20000)
+      val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
+      assert(partial.metrics("numPassthroughRows").value > 0L)
+
+      val lowDf = sql(lowCardQuery)
+      assert(lowDf.collect().length == 20)
+      val lowPartial =
+        collectLimits(lowDf.queryExecution.executedPlan).find(_.mode == PartialHash).get
+      assert(lowPartial.metrics("numPassthroughRows").value == 0L)
+
+      withSQLConf(adaptiveConf -> "false") {
+        val noBypassDf = sql(uniqueQuery)
+        assert(noBypassDf.collect().length == 20000)
+        val noBypassPartial =
+          collectLimits(noBypassDf.queryExecution.executedPlan).find(_.mode == PartialHash).get
+        assert(noBypassPartial.metrics("numPassthroughRows").value == 0L)
+      }
+    }
+  }
+
+  test("PartialHash output is sorted by key when enabled and not bypassed") {
+    val q =
+      """SELECT k, v, s FROM (
+        |  SELECT id % 1000 AS k, id AS v, cast(id AS string) AS s,
+        |    row_number() OVER (PARTITION BY id % 1000 ORDER BY id DESC) rn
+        |  FROM (SELECT /*+ REPARTITION(3) */ * FROM range(9000))
+        |) WHERE rn = 1""".stripMargin
+
+    def partialKeys(sortedOut: Boolean, bypass: Boolean): Seq[Seq[Long]] = {
+      withSQLConf(
+          hashConf -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WINDOW_GROUP_LIMIT_HASH_SORTED_PARTIAL_OUTPUT.key -> sortedOut.toString,
+          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> (if (bypass) "100" else "100000"),
+          SQLConf.WINDOW_GROUP_LIMIT_HASH_MIN_COMPACTION.key -> (if (bypass) "1000" else "1.02")) {
+        val df = sql(q)
+        val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
+        partial.execute().mapPartitions(it => Iterator(it.map(_.getLong(0)).toSeq)).collect().toSeq
+      }
+    }
+
+    val sortedParts = partialKeys(sortedOut = true, bypass = false)
+    assert(sortedParts.forall(keys => keys == keys.sorted) && sortedParts.forall(_.nonEmpty))
+    assert(partialKeys(sortedOut = true, bypass = true).exists(keys => keys != keys.sorted))
+    assert(partialKeys(sortedOut = false, bypass = false).exists(keys => keys != keys.sorted))
+  }
+}
+
+class HashWindowGroupLimitOffHeapSuite extends HashWindowGroupLimitSuiteBase {
+  override protected def sparkConf: SparkConf = {
+    super.sparkConf
+      .set("spark.memory.offHeap.enabled", "true")
+      .set("spark.memory.offHeap.size", "128m")
+  }
+}
