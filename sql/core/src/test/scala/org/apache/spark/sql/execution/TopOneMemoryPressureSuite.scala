@@ -49,7 +49,8 @@ class TopOneMemoryPressureSuite extends SparkFunSuite {
   private def query(rows: Long, keys: Int, payload: String): String =
     s"""select k, v, length(s) as len from (
        |  select k, v, s, row_number() over (partition by k order by v desc) as rn from (
-       |    select id % $keys as k, id as v, $payload as s from range($rows))) where rn = 1""".stripMargin
+       |    select id % $keys as k, id as v, $payload as s from range($rows)))
+       |where rn = 1""".stripMargin
 
   private def result(spark: SparkSession, q: String): Set[(Long, Long, Int)] =
     spark.sql(q).collect().map(r => (r.getLong(0), r.getLong(1), r.getInt(2))).toSet

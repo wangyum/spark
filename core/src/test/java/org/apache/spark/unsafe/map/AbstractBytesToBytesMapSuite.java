@@ -1071,7 +1071,8 @@ public abstract class AbstractBytesToBytesMapSuite {
       final long[] k = new long[]{1};
       final long[] empty = new long[0];
       BytesToBytesMap.Location loc = map.lookup(k, Platform.LONG_ARRAY_OFFSET, 8);
-      assertTrue(loc.append(k, Platform.LONG_ARRAY_OFFSET, 8, empty, Platform.LONG_ARRAY_OFFSET, 0));
+      assertTrue(loc.append(
+        k, Platform.LONG_ARRAY_OFFSET, 8, empty, Platform.LONG_ARRAY_OFFSET, 0));
       assertEquals(0, loc.getValueLength());
       final long[] oversized = new long[600];  // 4800 bytes, more than a page
       java.util.Arrays.fill(oversized, 9);

@@ -1181,7 +1181,11 @@ case class HashAggregateExec(
     val updateRowInRegularHashMap: String = if (replacingFunction.isDefined) {
       generateReplaceBufferCode(ctx, unsafeRowBuffer, unsafeRowKeys, inputAttrs,
         adaptiveRowBypassedTerm, resetCounter,
-        if (adaptivePartialAggEnabled) Some((recentIneffectiveAtSpill, restartAdaptiveEpoch(""))) else None)
+        if (adaptivePartialAggEnabled) {
+          Some((recentIneffectiveAtSpill, restartAdaptiveEpoch("")))
+        } else {
+          None
+        })
     } else {
       ctx.INPUT_ROW = unsafeRowBuffer
       val boundUpdateExprs = updateExprs.map { updateExprsForOneFunc =>
