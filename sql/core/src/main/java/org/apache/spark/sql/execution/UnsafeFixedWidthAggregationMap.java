@@ -19,6 +19,8 @@ package org.apache.spark.sql.execution;
 
 import java.io.IOException;
 
+import javax.annotation.Nullable;
+
 import org.apache.spark.SparkEnv;
 import org.apache.spark.TaskContext;
 import org.apache.spark.internal.config.package$;
@@ -349,6 +351,17 @@ public final class UnsafeFixedWidthAggregationMap {
   /** Returns whether two grouping keys are semantically equal. */
   public boolean keysEqual(UnsafeRow left, UnsafeRow right) {
     return keyOperations == null ? left.equals(right) : keyOperations.areEqual(left, right);
+  }
+
+  /**
+   * Sorts the map's records by key in place, in memory, and returns an iterator over them, or null
+   * if the map has no room to sort its records without allocating memory. The map is freed when
+   * the iterator is closed or exhausted and must not be used until then. Nothing is spilled.
+   */
+  @Nullable
+  public KVIterator<UnsafeRow, UnsafeRow> inMemorySortedIterator() {
+    return UnsafeKVExternalSorter.inMemorySortedIterator(
+      groupingKeySchema, aggregationBufferSchema, map);
   }
 
   /**

@@ -280,6 +280,93 @@ public final class UnsafeKVExternalSorter {
     }
   }
 
+  /**
+   * Sorts the records of the map by key in memory, in place, and returns an iterator over them,
+   * or null if the pointer array of the map is too small to sort all the records without
+   * allocating memory (the caller then spills the map into a sorter). Nothing is written to disk.
+   *
+   * The iterator reads the pages of the map, which is freed when the iterator is closed or
+   * exhausted. The map must not be used once the iterator was created.
+   */
+  @Nullable
+  public static KVIterator<UnsafeRow, UnsafeRow> inMemorySortedIterator(
+      StructType keySchema,
+      StructType valueSchema,
+      BytesToBytesMap map) {
+    LongArray pointerArray = map.getArray();
+    // two entries for each record, and half of the array has to be empty for the sort
+    if (pointerArray == null || map.numValues() > pointerArray.size() / 4) {
+      return null;
+    }
+    final TaskMemoryManager taskMemoryManager = TaskContext.get().taskMemoryManager();
+    final UnsafeExternalRowSorter.PrefixComputer prefixComputer =
+      SortPrefixUtils.createPrefixGenerator(keySchema);
+    final PrefixComparator prefixComparator = SortPrefixUtils.getPrefixComparator(keySchema);
+    final BaseOrdering ordering = GenerateOrdering.create(keySchema);
+    final boolean canUseRadixSort = keySchema.length() == 1 &&
+      SortPrefixUtils.canSortFullyWithPrefix(keySchema.apply(0));
+    final UnsafeInMemorySorter inMemSorter = new UnsafeInMemorySorter(
+      null,
+      taskMemoryManager,
+      new KVComparator(ordering, keySchema.length()),
+      prefixComparator,
+      pointerArray,
+      canUseRadixSort);
+
+    BytesToBytesMap.MapIterator iter = map.iterator();
+    final UnsafeRow row = new UnsafeRow(keySchema.size());
+    while (iter.hasNext()) {
+      final BytesToBytesMap.Location loc = iter.next();
+      MemoryBlock page = loc.getMemoryPage();
+      long address = taskMemoryManager.encodePageNumberAndOffset(page,
+        loc.getKeyOffset() - 2L * UnsafeAlignedOffset.getUaoSize());
+      row.pointTo(loc.getKeyBase(), loc.getKeyOffset(), loc.getKeyLength());
+      final UnsafeExternalRowSorter.PrefixComputer.Prefix prefix =
+        prefixComputer.computePrefix(row);
+      inMemSorter.insertRecord(address, prefix.value, prefix.isNull);
+    }
+    final UnsafeSorterIterator underlying = inMemSorter.getSortedIterator();
+
+    return new KVIterator<UnsafeRow, UnsafeRow>() {
+      private UnsafeRow key = new UnsafeRow(keySchema.size());
+      private UnsafeRow value = new UnsafeRow(valueSchema.size());
+
+      @Override
+      public boolean next() throws IOException {
+        if (underlying.hasNext()) {
+          underlying.loadNext();
+          Object baseObj = underlying.getBaseObject();
+          long recordOffset = underlying.getBaseOffset();
+          int recordLen = underlying.getRecordLength();
+          int uaoSize = UnsafeAlignedOffset.getUaoSize();
+          int keyLen = Platform.getInt(baseObj, recordOffset);
+          key.pointTo(baseObj, recordOffset + uaoSize, keyLen);
+          value.pointTo(baseObj, recordOffset + uaoSize + keyLen, recordLen - keyLen - uaoSize);
+          return true;
+        } else {
+          close();
+          return false;
+        }
+      }
+
+      @Override
+      public UnsafeRow getKey() {
+        return key;
+      }
+
+      @Override
+      public UnsafeRow getValue() {
+        return value;
+      }
+
+      @Override
+      public void close() {
+        // also frees the pointer array, which is the one of the map
+        map.free();
+      }
+    };
+  }
+
   public class KVSorterIterator extends KVIterator<UnsafeRow, UnsafeRow> {
     private UnsafeRow key = new UnsafeRow(keySchema.size());
     private UnsafeRow value = new UnsafeRow(valueSchema.size());

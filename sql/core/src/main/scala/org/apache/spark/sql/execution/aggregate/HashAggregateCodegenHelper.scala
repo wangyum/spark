@@ -147,6 +147,13 @@ private[execution] class HashAggregateCodegenHelper(
       return hashMap.iterator()
     }
 
+    if (sorter == null) {
+      // Only sorted for the order of the output: sort the records where they are, nothing is
+      // written to disk unless the map has no room for it.
+      val sortedInMemory = hashMap.inMemorySortedIterator()
+      if (sortedInMemory != null) return sortedInMemory
+    }
+
     // merge the final hashMap into sorter
     val sorter0 = if (sorter == null) {
       hashMap.destructAndCreateExternalSorter()

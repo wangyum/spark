@@ -452,4 +452,44 @@ class UnsafeFixedWidthAggregationMapSuite
     sorter.cleanupResources()
     map.free()
   }
+
+  testWithMemoryLeakDetection("the in-memory sorted iterator sorts by key, frees the map") {
+    val map = newReplacingMap(pageSize = 4096)
+    val keys = scala.util.Random.shuffle((0 until 300).toList)
+    keys.foreach { i =>
+      map.getAggregationBufferForReplace(key(f"key$i%04d"))
+      assert(map.replaceAggregationBuffer(buffer("a" * (i % 7))) != null)
+    }
+    // dead buffers in between
+    keys.take(100).foreach { i =>
+      map.getAggregationBufferFromUnsafeRow(key(f"key$i%04d"))
+      assert(map.replaceAggregationBuffer(buffer("b" * (20 + i % 5))) != null)
+    }
+    val iter = map.inMemorySortedIterator()
+    assert(iter != null)
+    val out = mutable.ArrayBuffer[(String, String)]()
+    while (iter.next()) {
+      out += iter.getKey.getUTF8String(0).toString -> iter.getValue.getUTF8String(0).toString
+    }
+    assert(out.map(_._1) === (0 until 300).map(i => f"key$i%04d"))
+    val replaced = keys.take(100).toSet
+    out.foreach { case (k, v) =>
+      val i = k.stripPrefix("key").toInt
+      assert(v === (if (replaced(i)) "b" * (20 + i % 5) else "a" * (i % 7)))
+    }
+  }
+
+  testWithMemoryLeakDetection("the in-memory sorted iterator of an empty map, closed early") {
+    val empty = newReplacingMap()
+    val it0 = empty.inMemorySortedIterator()
+    assert(it0 != null && !it0.next())
+    val map = newReplacingMap(pageSize = 4096)
+    (0 until 50).foreach { i =>
+      map.getAggregationBufferForReplace(key(s"k$i"))
+      map.replaceAggregationBuffer(buffer("v"))
+    }
+    val iter = map.inMemorySortedIterator()
+    assert(iter.next())
+    iter.close()
+  }
 }
