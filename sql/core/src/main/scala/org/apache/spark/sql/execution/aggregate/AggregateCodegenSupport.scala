@@ -90,8 +90,12 @@ trait AggregateCodegenSupport
   override def supportCodegen: Boolean = {
     val isMutableAggBuffer = replacesAggregationBuffer ||
       aggregateBufferAttributes.forall(a => UnsafeRow.isMutable(a.dataType))
+    // The generated code of a replaced buffer has a slot for each field in one method: beyond
+    // about a hundred of them it is slower than the interpreted aggregation, and than a sort.
+    val narrowEnough = !replacesAggregationBuffer ||
+      aggregateBufferAttributes.length <= AggregateCodegenSupport.MAX_REPLACED_BUFFER_FIELDS
     // ImperativeAggregate are not supported right now
-    isMutableAggBuffer &&
+    isMutableAggBuffer && narrowEnough &&
       !aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[ImperativeAggregate])
   }
 
@@ -386,4 +390,9 @@ trait AggregateCodegenSupport
       }
     }
   }
+}
+
+object AggregateCodegenSupport {
+  /** The most fields of a replaced aggregation buffer that the generated code handles. */
+  val MAX_REPLACED_BUFFER_FIELDS = 100
 }

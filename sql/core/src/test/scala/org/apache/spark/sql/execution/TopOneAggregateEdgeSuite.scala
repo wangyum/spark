@@ -241,4 +241,39 @@ class TopOneAggregateEdgeSuite extends QueryTest with SharedSparkSession
       }
   }
 
+
+  // A3/M1: wide payloads, the replace path of the generated code
+  for (cols <- Seq(90, 150, 300)) {
+    test(s"wide payload of $cols columns") {
+      val columns = (0 until cols).map { i =>
+        if (i % 3 == 0) s"cast(id + $i as string) as c$i" else s"id * $i as c$i"
+      }.mkString(", ")
+      val q = s"select * from (select *, row_number() over (partition by k order by id desc) " +
+        s"rn from (select id % 11 as k, id, $columns from range(400))) where rn = 1"
+      val expected = withSQLConf(topOneConf -> "false") { strings(sql(q)) }
+      Seq(
+        Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1000"),
+        Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1000",
+          SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "100"),
+        Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true"),
+        Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false"),
+        Seq(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")).foreach { confs =>
+        withSQLConf((topOneConf -> "true") +: confs: _*) {
+          withClue(confs.toString) {
+            val df = sql(q)
+            assert(hasTopOne(df))
+            assert(strings(df) == expected)
+            // a wide buffer is not compiled into one big method: it is slower than the sort
+            val aggregates = collect(df.queryExecution.executedPlan) {
+              case h: HashAggregateExec => h
+            }
+            assert(aggregates.nonEmpty)
+            assert(aggregates.forall(_.supportCodegen == (cols <= 100)), cols.toString)
+          }
+        }
+      }
+    }
+  }
 }
