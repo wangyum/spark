@@ -238,4 +238,66 @@ class TopOneAggregateSuite extends QueryTest with SharedSparkSession
       }
     }
   }
+
+  test("a hash aggregation shuffles the best row only, other operators keep the empty flag") {
+    val q = "select k, v, s from (select id % 50 as k, id * 7 % 1000 as v, cast(id as string) s, " +
+      "row_number() over (partition by id % 50 order by id * 7 % 1000 desc, id) rn " +
+      "from range(5000)) where rn = 1"
+    val expected = withSQLConf(topOneConf -> "false") { sql(q).collect().toSeq }
+    withSQLConf(topOneConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = sql(q)
+      checkAnswer(df, expected)
+      val tops = collect(df.queryExecution.executedPlan) {
+        case a: BaseAggregateExec => a.aggregateExpressions.map(_.aggregateFunction)
+      }.flatten.collect { case t: TopOne => t }
+      assert(tops.size == 2 && tops.forall(!_.supportsEmptyBuffer))
+      // the buffer is the values: (k, v, s) without the group key k
+      assert(tops.forall(_.aggBufferAttributes.size == tops.head.values.size))
+    }
+    // a sort aggregate, planned or replacing a hash aggregate, runs the function with the flag
+    val sorted = "select k, v, s from (select k, v, s, row_number() over " +
+      "(partition by k order by v desc, s) rn from (select id % 50 as k, id * 7 % 1000 as v, " +
+      "cast(id as string) s from range(5000) order by k)) where rn = 1"
+    val expectedSorted = withSQLConf(topOneConf -> "false") { sql(sorted).collect().toSeq }
+    Seq(
+      (q, SQLConf.USE_HASH_AGG.key -> "false", expected),
+      (sorted, SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key -> "true", expectedSorted)
+    ).foreach { case (query, (key, value), answer) =>
+      withSQLConf(topOneConf -> "true", key -> value,
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val df = sql(query)
+        checkAnswer(df, answer)
+        val plan = df.queryExecution.executedPlan
+        val sortAggs = collect(plan) { case a: SortAggregateExec => a }
+        assert(sortAggs.nonEmpty || key == SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key)
+        assert(sortAggs.flatMap(_.aggregateExpressions).map(_.aggregateFunction).forall {
+          case t: TopOne => t.supportsEmptyBuffer
+          case _ => true
+        })
+      }
+    }
+  }
+
+  test("the partial output is sorted by key, with a fixed-length key unless rows were bypassed") {
+    val q = "select k, v, s from (select id % 1000 as k, id as v, cast(id as string) s, " +
+      "row_number() over (partition by id % 1000 order by id desc) rn " +
+      "from (select /*+ REPARTITION(3) */ * from range(9000))) where rn = 1"
+    def partialKeys(bypass: Boolean): Seq[Seq[Long]] = {
+      val minRows = SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key
+      withSQLConf(topOneConf -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        minRows -> (if (bypass) "100" else "100000"),
+        SQLConf.TOP_ONE_ADAPTIVE_MIN_COMPACTION.key -> (if (bypass) "1000" else "1.02")) {
+        val df = sql(q)
+        val stage = collect(df.queryExecution.executedPlan) {
+          case w @ WholeStageCodegenExec(a: HashAggregateExec)
+              if a.aggregateExpressions.head.mode == Partial => w
+        }.head
+        stage.execute().mapPartitions(it => Iterator(it.map(_.getLong(0)).toSeq)).collect().toSeq
+      }
+    }
+    val sortedParts = partialKeys(bypass = false)
+    assert(sortedParts.forall(keys => keys == keys.sorted) && sortedParts.forall(_.nonEmpty),
+      sortedParts.map(_.take(12).mkString(",")).mkString(" | "))
+    assert(partialKeys(bypass = true).exists(keys => keys != keys.sorted))
+  }
 }

@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.catalyst.expressions.SortOrder
+import org.apache.spark.sql.catalyst.expressions.aggregate.ReplacingBufferAggregate
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
@@ -55,7 +56,8 @@ object ReplaceHashWithSortAgg extends Rule[SparkPlan] {
    */
   private def replaceHashAgg(plan: SparkPlan): SparkPlan = {
     plan.transformUp {
-      case hashAgg: BaseAggregateExec if isHashBasedAggWithKeys(hashAgg) =>
+      case hashAgg: BaseAggregateExec
+          if isHashBasedAggWithKeys(hashAgg) && !needsHashAggregate(hashAgg) =>
         val sortAgg = hashAgg.toSortAggregate
         if (SortOrder.orderingSatisfies(
             hashAgg.child.outputOrdering, sortAgg.requiredChildOrdering.head)) {
@@ -65,6 +67,14 @@ object ReplaceHashWithSortAgg extends Rule[SparkPlan] {
         }
       case other => other
     }
+  }
+
+  /** Whether a function of `agg` can only run in a hash aggregation, see its empty buffer. */
+  private def needsHashAggregate(agg: BaseAggregateExec): Boolean = {
+    agg.aggregateExpressions.exists(_.aggregateFunction match {
+      case f: ReplacingBufferAggregate => !f.supportsEmptyBuffer
+      case _ => false
+    })
   }
 
   /**

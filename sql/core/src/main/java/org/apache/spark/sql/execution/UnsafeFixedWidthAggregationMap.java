@@ -220,6 +220,14 @@ public final class UnsafeFixedWidthAggregationMap {
   }
 
   /**
+   * Whether the last {@link #getAggregationBufferForReplace} found no group for its key, so that
+   * the buffer it returned is the empty one and the next replacement inserts the group.
+   */
+  public boolean hasPendingKey() {
+    return pendingKey != null;
+  }
+
+  /**
    * Replaces the aggregation buffer that the last call of one of the `getAggregationBuffer*`
    * methods returned by `newBuffer`. This is how aggregation buffers with variable-length fields
    * are updated, as such fields cannot be changed in place: the buffer is overwritten when the

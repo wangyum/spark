@@ -203,12 +203,14 @@ class TungstenAggregationIterator(
   private[this] val replaceJoinedRow = new JoinedRow
 
   // Applies an input row to a buffer that is not in the hash map: the new buffer overwrites it.
+  // The first row of a group replaces the empty buffer.
   private def replaceBufferInPlace(
       replace: (BasePredicate, UnsafeProjection),
       buffer: UnsafeRow,
-      row: InternalRow): Unit = {
+      row: InternalRow,
+      first: Boolean = false): Unit = {
     val joined = replaceJoinedRow(buffer, row)
-    if (replace._1.eval(joined)) {
+    if (first || replace._1.eval(joined)) {
       buffer.copyFrom(replace._2(joined))
     }
   }
@@ -220,11 +222,16 @@ class TungstenAggregationIterator(
       buffer: UnsafeRow, row: InternalRow, inMap: Boolean): UnsafeRow = {
     val replace = inputReplace.get
     if (!inMap) {
-      replaceBufferInPlace(replace, buffer, row)
+      replaceBufferInPlace(replace, buffer, row, first = true)
       buffer
     } else {
       val joined = replaceJoinedRow(buffer, row)
-      if (replace._1.eval(joined)) hashMap.replaceAggregationBuffer(replace._2(joined)) else buffer
+      // the first row of a group replaces the empty buffer
+      if (hashMap.hasPendingKey || replace._1.eval(joined)) {
+        hashMap.replaceAggregationBuffer(replace._2(joined))
+      } else {
+        buffer
+      }
     }
   }
 
@@ -500,7 +507,12 @@ class TungstenAggregationIterator(
     // We create a variable to track if we see the next group.
     var findNextPartition = false
     // firstRowInNextGroup is the first row of this group. We first process it.
-    sortBasedProcessRow(sortBasedAggregationBuffer, firstRowInNextGroup)
+    if (replacingFunction.isDefined) {
+      replaceBufferInPlace(mergeReplace.get, sortBasedAggregationBuffer, firstRowInNextGroup,
+        first = true)
+    } else {
+      sortBasedProcessRow(sortBasedAggregationBuffer, firstRowInNextGroup)
+    }
 
     // The search will stop when we see the next group or there is no
     // input row left in the iter.

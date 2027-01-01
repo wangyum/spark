@@ -130,11 +130,35 @@ object AggUtils {
     }
   }
 
-  def planAggregateWithoutDistinct(
+  /**
+   * A [[TopOne]] that is planned as a hash aggregation does not need the emptiness flag in its
+   * buffer, which is shuffled: the hash aggregation inserts a group with the buffer of its first
+   * row. Both stages are planned by the same conditions, so they agree on the buffer.
+   */
+  private def withoutEmptyBuffer(
       groupingExpressions: Seq[NamedExpression],
       aggregateExpressions: Seq[AggregateExpression],
+      conf: SQLConf): Seq[AggregateExpression] = {
+    if (conf.useHashAggregation && !forceApplyObjectHashAggregate(conf) &&
+        Aggregate.supportsReplacingBufferHashAggregate(aggregateExpressions, groupingExpressions)) {
+      aggregateExpressions.map { ae =>
+        ae.aggregateFunction match {
+          case t: TopOne => ae.copy(aggregateFunction = t.withoutEmptyBuffer)
+          case _ => ae
+        }
+      }
+    } else {
+      aggregateExpressions
+    }
+  }
+
+  def planAggregateWithoutDistinct(
+      groupingExpressions: Seq[NamedExpression],
+      aggregateExpressions0: Seq[AggregateExpression],
       resultExpressions: Seq[NamedExpression],
       child: SparkPlan): Seq[SparkPlan] = {
+    val aggregateExpressions =
+      withoutEmptyBuffer(groupingExpressions, aggregateExpressions0, child.conf)
     // Check if we can use HashAggregate.
 
     // When partial aggregation is bypassed, skip the pre-shuffle partial aggregation and run a

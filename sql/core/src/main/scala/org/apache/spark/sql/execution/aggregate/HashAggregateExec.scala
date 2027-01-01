@@ -327,6 +327,16 @@ case class HashAggregateExec(
    * Creates the helper that the generated code calls at runtime. It holds only what those calls
    * need, so the generated code does not reference this plan node and its child subtree.
    */
+  // The partial output of a replacing aggregate is sorted by grouping key, which compresses better
+  // in the shuffle. With a variable-length key it always pays, otherwise only if the task did not
+  // stream rows through.
+  private def sortsPartialOutput: Boolean = replacingFunction.isDefined &&
+    modes.forall(m => m == Partial || m == PartialMerge) &&
+    conf.getConf(SQLConf.TOP_ONE_SORTED_PARTIAL_OUTPUT)
+
+  private def hasVariableLengthKey: Boolean =
+    groupingKeySchema.exists(f => !UnsafeRow.isFixedLength(f.dataType))
+
   private def createCodegenHelper(): HashAggregateCodegenHelper = {
     new HashAggregateCodegenHelper(
       groupingKeySchema,
@@ -335,10 +345,8 @@ case class HashAggregateExec(
       boundMergeExpressions = bindReferences(
         declFunctions.flatMap(_.mergeExpressions),
         aggregateBufferAttributes ++ declFunctions.flatMap(_.inputAggBufferAttributes)),
-      sortedOutput = replacingFunction.isDefined &&
-        modes.forall(m => m == Partial || m == PartialMerge) &&
-        conf.getConf(SQLConf.TOP_ONE_SORTED_PARTIAL_OUTPUT) &&
-        groupingKeySchema.exists(f => !UnsafeRow.isFixedLength(f.dataType)),
+      sortedOutput = sortsPartialOutput && hasVariableLengthKey,
+      sortedOutputUnlessBypassed = sortsPartialOutput && !hasVariableLengthKey,
       boundMergeReplace = replacingFunction.map { f =>
         val attrs = aggregateBufferAttributes ++ f.inputAggBufferAttributes
         (BindReferences.bindReference(f.mergeReplaceCondition, attrs),
@@ -612,8 +620,14 @@ case class HashAggregateExec(
     val avgHashProbe = metricTerm(ctx, "avgHashProbe")
     val numTasksFallBacked = metricTerm(ctx, "numTasksFallBacked")
 
+    val bypassedArg = if (replacingFunction.isDefined) {
+      if (adaptivePartialAggEnabled) s", $adaptivePassThroughTerm" else ", false"
+    } else {
+      ""
+    }
     val finishRegularHashMap = s"$iterTerm = $aggHelper.finishAggregate(" +
-      s"$hashMapTerm, $sorterTerm, $peakMemory, $spillSize, $avgHashProbe, $numTasksFallBacked);"
+      s"$hashMapTerm, $sorterTerm, $peakMemory, $spillSize, $avgHashProbe, $numTasksFallBacked" +
+      s"$bypassedArg);"
     val finishHashMap = if (isFastHashMapEnabled) {
       s"""
          |$iterTermForFastHashMap = $fastHashMapTerm.rowIterator();
@@ -1368,6 +1382,12 @@ case class HashAggregateExec(
     val newRow = newRowCode.value
     val retry = ctx.freshName("retryReplace")
     val replaced = ctx.freshName("replacedBuffer")
+    // The first row of a group, or a row that is streamed through, replaces the empty buffer.
+    val firstRow = if (adaptivePartialAggEnabled) {
+      s"($adaptiveRowBypassedTerm || $hashMapTerm.hasPendingKey())"
+    } else {
+      s"$hashMapTerm.hasPendingKey()"
+    }
 
     val storeInHashMap =
       s"""
@@ -1403,7 +1423,7 @@ case class HashAggregateExec(
        |do {
        |  $retry = false;
        |  ${conditionCode.code}
-       |  if (${conditionCode.value}) {
+       |  if ($firstRow || ${conditionCode.value}) {
        |    ${newRowCode.code}
        |    $storeNewRow
        |  }
@@ -1449,7 +1469,8 @@ object HashAggregateExec {
       bufferSchema: StructType): Option[ReplacingBufferAggregate] = {
     aggregateExpressions match {
       case Seq(AggregateExpression(f: ReplacingBufferAggregate, _, false, None, _)) =>
-        if (Aggregate.isAggregateBufferMutable(bufferSchema)) None else Some(f)
+        if (f.supportsEmptyBuffer && Aggregate.isAggregateBufferMutable(bufferSchema)) None
+        else Some(f)
       case _ => None
     }
   }

@@ -49,6 +49,9 @@ import org.apache.spark.unsafe.KVIterator
  *                              merged.
  * @param sortedOutput whether the output is sorted by grouping key even if the map did not spill,
  *                     which compresses better in the shuffle that follows.
+ * @param sortedOutputUnlessBypassed like `sortedOutput`, but only for a task that did not stream
+ *                                   its rows through (adaptive partial aggregation), as the map
+ *                                   is then a small share of what the task outputs.
  * @param boundMergeReplace for an aggregate with a variable-length buffer, see
  *                          `ReplacingBufferAggregate`:
  *                          the condition for the input buffer to replace the buffer when merging
@@ -61,6 +64,7 @@ private[execution] class HashAggregateCodegenHelper(
     initialValues: Seq[Expression],
     boundMergeExpressions: Seq[Expression],
     sortedOutput: Boolean = false,
+    sortedOutputUnlessBypassed: Boolean = false,
     boundMergeReplace: Option[(Expression, Seq[Expression])] = None) extends Serializable {
 
   /**
@@ -109,6 +113,22 @@ private[execution] class HashAggregateCodegenHelper(
       spillSize: SQLMetric,
       avgHashProbe: SQLMetric,
       numTasksFallBacked: SQLMetric): KVIterator[UnsafeRow, UnsafeRow] = {
+    finishAggregate(hashMap, sorter, peakMemory, spillSize, avgHashProbe, numTasksFallBacked,
+      false)
+  }
+
+  /**
+   * Like the above, `bypassed` telling whether the task streamed rows through, see
+   * `sortedOutputUnlessBypassed`.
+   */
+  def finishAggregate(
+      hashMap: UnsafeFixedWidthAggregationMap,
+      sorter: UnsafeKVExternalSorter,
+      peakMemory: SQLMetric,
+      spillSize: SQLMetric,
+      avgHashProbe: SQLMetric,
+      numTasksFallBacked: SQLMetric,
+      bypassed: Boolean): KVIterator[UnsafeRow, UnsafeRow] = {
 
     // update peak execution memory
     val mapMemory = hashMap.getPeakMemoryUsedBytes
@@ -121,7 +141,7 @@ private[execution] class HashAggregateCodegenHelper(
     // Update average hashmap probe
     avgHashProbe.set(hashMap.getAvgHashProbesPerKey)
 
-    if (sorter == null && !sortedOutput) {
+    if (sorter == null && !sortedOutput && !(sortedOutputUnlessBypassed && !bypassed)) {
       // not spilled
       return hashMap.iterator()
     }

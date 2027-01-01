@@ -6462,8 +6462,8 @@ object SQLConf {
     buildConf("spark.sql.execution.topOne.sortedPartialOutput.enabled")
       .internal()
       .doc("When true, the partial hash aggregation of the `TopOne` aggregate emits its groups " +
-        "sorted by grouping key if the key has a variable-length column, which compresses " +
-        "better in the shuffle.")
+        "sorted by grouping key, which compresses better in the shuffle. With a fixed-length " +
+        "key it does so only in a task that did not stream rows through.")
       .version("5.0.0")
       .booleanConf
       .createWithDefault(true)

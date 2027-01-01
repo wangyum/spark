@@ -39,7 +39,8 @@ case class TopOne(
     orderOrdinals: Seq[Int],
     ascending: Seq[Boolean],
     nullsFirst: Seq[Boolean],
-    numOutput: Int)
+    numOutput: Int,
+    trackEmpty: Boolean = true)
   extends ReplacingBufferAggregate {
   require(orderOrdinals.nonEmpty && orderOrdinals.length == ascending.length &&
     orderOrdinals.length == nullsFirst.length && numOutput <= values.length)
@@ -64,10 +65,20 @@ case class TopOne(
   }
   private lazy val hasRow = AttributeReference("hasRow", BooleanType, nullable = false)()
 
-  override lazy val aggBufferAttributes: Seq[AttributeReference] = best :+ hasRow
+  // Without `trackEmpty` the buffer is the best row only: a hash aggregation inserts a group with
+  // the buffer of its first row, so that no buffer is ever empty.
+  private lazy val emptyFlag: Seq[AttributeReference] = if (trackEmpty) Seq(hasRow) else Nil
+
+  override def supportsEmptyBuffer: Boolean = trackEmpty
+
+  /** The same function for a hash aggregation that never sees an empty buffer. */
+  def withoutEmptyBuffer: TopOne = copy(trackEmpty = false)
+
+  override lazy val aggBufferAttributes: Seq[AttributeReference] = best ++ emptyFlag
 
   override lazy val initialValues: Seq[Expression] =
-    values.map(v => Literal.create(null, v.dataType)) :+ Literal(false)
+    values.map(v => Literal.create(null, v.dataType)) ++
+      (if (trackEmpty) Seq(Literal(false)) else Nil)
 
   /** Whether the order keys of `a` sort strictly before those of `b`, both rows of values. */
   private def before(a: Seq[Expression], b: Seq[Expression]): Expression = {
@@ -90,24 +101,31 @@ case class TopOne(
     }
   }
 
-  private lazy val takeInput: Expression = Or(Not(hasRow), before(values, best))
+  private lazy val takeInput: Expression =
+    if (trackEmpty) Or(Not(hasRow), before(values, best)) else before(values, best)
 
   override lazy val updateExpressions: Seq[Expression] =
-    best.zip(values).map { case (b, v) => If(takeInput, v, b) } :+ Or(takeInput, hasRow)
+    best.zip(values).map { case (b, v) => If(takeInput, v, b) } ++
+      (if (trackEmpty) Seq(Or(takeInput, hasRow)) else Nil)
 
-  private lazy val takeRight: Expression =
-    And(hasRow.right, Or(Not(hasRow.left), before(best.map(_.right), best.map(_.left))))
+  private lazy val takeRight: Expression = {
+    val rightBefore = before(best.map(_.right), best.map(_.left))
+    if (trackEmpty) And(hasRow.right, Or(Not(hasRow.left), rightBefore)) else rightBefore
+  }
 
   override lazy val mergeExpressions: Seq[Expression] =
-    best.map(b => If(takeRight, b.right, b.left)) :+ Or(hasRow.left, hasRow.right)
+    best.map(b => If(takeRight, b.right, b.left)) ++
+      (if (trackEmpty) Seq(Or(hasRow.left, hasRow.right)) else Nil)
 
   override lazy val updateReplaceCondition: Expression = takeInput
 
-  override lazy val updateReplaceExpressions: Seq[Expression] = values :+ Literal(true)
+  override lazy val updateReplaceExpressions: Seq[Expression] =
+    values ++ (if (trackEmpty) Seq(Literal(true)) else Nil)
 
   override lazy val mergeReplaceCondition: Expression = takeRight
 
-  override lazy val mergeReplaceExpressions: Seq[Expression] = best.map(_.right) :+ Literal(true)
+  override lazy val mergeReplaceExpressions: Seq[Expression] =
+    best.map(_.right) ++ (if (trackEmpty) Seq(Literal(true)) else Nil)
 
   override lazy val evaluateExpression: Expression = CreateNamedStruct(
     best.take(numOutput).zipWithIndex.flatMap { case (b, i) => Seq(Literal(s"c$i"), b) })

@@ -468,6 +468,13 @@ trait ReplacingBufferAggregate extends DeclarativeAggregate {
   def mergeReplaceCondition: Expression
   /** The buffer after the input buffer replaced it, one expression per buffer attribute. */
   def mergeReplaceExpressions: Seq[Expression]
+  /**
+   * Whether the function works on a buffer that is still empty, i.e. on the initial values that
+   * `SortAggregateExec` and `ObjectHashAggregateExec` update. A function that keeps no track of
+   * the emptiness can only be run by a hash aggregation that inserts a group with the buffer
+   * computed from its first row, and saves the bytes of the emptiness flag in the shuffle.
+   */
+  def supportsEmptyBuffer: Boolean = true
 }
 
 /**
