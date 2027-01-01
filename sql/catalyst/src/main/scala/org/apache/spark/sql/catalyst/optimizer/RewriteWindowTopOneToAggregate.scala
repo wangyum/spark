@@ -126,7 +126,8 @@ object RewriteWindowTopOneToAggregate extends Rule[LogicalPlan] with PredicateHe
       "top_one_row")()
     val aggregate = Aggregate(window.partitionSpec, fromKey :+ payloadAlias, child)
     val restored = window.output.map {
-      case a if a.exprId == rn.exprId => Alias(Literal(1), a.name)(a.exprId, a.qualifier, Some(a.metadata))
+      case a if a.exprId == rn.exprId =>
+        Alias(Literal(1), a.name)(a.exprId, a.qualifier, Some(a.metadata))
       case a if fromKey.exists(_.exprId == a.exprId) => a
       case a =>
         val ordinal = payload.indexWhere(_.exprId == a.exprId)
