@@ -17,13 +17,21 @@
 
 package org.apache.spark.sql.execution.window
 
-import org.apache.spark.SparkConf
+import java.util.Properties
+
+import org.apache.spark.{SparkConf, TaskContext, TaskContextImpl}
+import org.apache.spark.executor.TaskMetrics
+import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
+import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Descending, GenericInternalRow, SortOrder, UnsafeProjection}
 import org.apache.spark.sql.execution.{SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 abstract class HashWindowGroupLimitSuiteBase
   extends QueryTest
@@ -183,7 +191,6 @@ abstract class HashWindowGroupLimitSuiteBase
     withSQLConf(
         hashConf -> "true",
         SQLConf.WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED.key -> "false",
-        SQLConf.WINDOW_GROUP_LIMIT_HASH_SORTED_PARTIAL_OUTPUT.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.SHUFFLE_PARTITIONS.key -> "1",
         testMaxBytesKey -> "256k") {
@@ -417,31 +424,70 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
     }
   }
 
-  test("PartialHash output is sorted by key when enabled and not bypassed") {
-    val q =
-      """SELECT k, v, s FROM (
-        |  SELECT id % 1000 AS k, id AS v, cast(id AS string) AS s,
-        |    row_number() OVER (PARTITION BY id % 1000 ORDER BY id DESC) rn
-        |  FROM (SELECT /*+ REPARTITION(3) */ * FROM range(9000))
-        |) WHERE rn = 1""".stripMargin
-
-    def partialKeys(sortedOut: Boolean, bypass: Boolean): Seq[Seq[Long]] = {
-      withSQLConf(
-          hashConf -> "true",
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          SQLConf.WINDOW_GROUP_LIMIT_HASH_SORTED_PARTIAL_OUTPUT.key -> sortedOut.toString,
-          SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key -> (if (bypass) "100" else "100000"),
-          SQLConf.WINDOW_GROUP_LIMIT_HASH_MIN_COMPACTION.key -> (if (bypass) "1000" else "1.02")) {
-        val df = sql(q)
-        val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
-        partial.execute().mapPartitions(it => Iterator(it.map(_.getLong(0)).toSeq)).collect().toSeq
-      }
+  test("exhausted TaskMemoryManager spills cleanly via sorter reserve without OOM or leaks") {
+    val kAttr = AttributeReference("k", LongType, nullable = false)()
+    val vAttr = AttributeReference("v", LongType, nullable = false)()
+    val sAttr = AttributeReference("s", StringType, nullable = false)()
+    val output = Seq(kAttr, vAttr, sAttr)
+    val orderSpec = Seq(SortOrder(vAttr, Descending))
+    val numGroups = 12000
+    val rowsPerGroup = 3
+    val pad = "x" * 256
+    val rowProj = UnsafeProjection.create(output, output)
+    val inputRows = (0 until numGroups * rowsPerGroup).map { i =>
+      val k = (i % numGroups).toLong
+      val v = ((i * 7919L) % 1000003L)
+      val r = new GenericInternalRow(Array[Any](k, v, UTF8String.fromString(s"$pad-$i")))
+      rowProj.apply(r).copy()
+    }
+    val expected = inputRows.groupBy(_.getLong(0)).map { case (k, rs) =>
+      val best = rs.maxBy(_.getLong(1))
+      k -> (k, best.getLong(1), best.getUTF8String(2).toString)
     }
 
-    val sortedParts = partialKeys(sortedOut = true, bypass = false)
-    assert(sortedParts.forall(keys => keys == keys.sorted) && sortedParts.forall(_.nonEmpty))
-    assert(partialKeys(sortedOut = true, bypass = true).exists(keys => keys != keys.sorted))
-    assert(partialKeys(sortedOut = false, bypass = false).exists(keys => keys != keys.sorted))
+    Seq(false, true).foreach { isPartial =>
+      val memConf = new SparkConf(false)
+        .set("spark.memory.offHeap.enabled", "false")
+        .set("spark.buffer.pageSize", "256k")
+      val mm = new TestMemoryManager(memConf)
+      // 2 MB real execution memory budget for ~4.5 MB of distinct rows forces real TMM OOM & spill.
+      mm.limit(2L * 1024L * 1024L)
+      val tmm = new TaskMemoryManager(mm, 0)
+      val prevTc = TaskContext.get()
+      val tc = new TaskContextImpl(
+        stageId = 0, stageAttemptNumber = 0, partitionId = 0,
+        taskAttemptId = 0, attemptNumber = 0, numPartitions = 1,
+        taskMemoryManager = tmm,
+        localProperties = new Properties,
+        metricsSystem = null.asInstanceOf[MetricsSystem],
+        taskMetrics = TaskMetrics.empty,
+        cpuAmount = 1)
+      TaskContext.setTaskContext(tc)
+      try {
+        val numOut = SQLMetrics.createMetric(sparkContext, "out")
+        val peak = SQLMetrics.createSizeMetric(sparkContext, "peak")
+        val spill = SQLMetrics.createSizeMetric(sparkContext, "spill")
+        val fallback = SQLMetrics.createMetric(sparkContext, "fallback")
+        val pass = SQLMetrics.createMetric(sparkContext, "pass")
+        val iter = new HashTop1LimitIterator(
+          inputRows.iterator, output, Seq(kAttr), orderSpec,
+          isPartial = isPartial, adaptivePartialEnabled = false,
+          minRows = 100000L, testMaxBytes = Long.MaxValue, taskContext = tc,
+          numOut, peak, spill, fallback, pass)
+        val got = iter.map { r =>
+          (r.getLong(0), r.getLong(1), r.getUTF8String(2).toString)
+        }.toVector
+        assert(got.size == numGroups)
+        got.foreach { case (k, v, s) =>
+          assert(expected(k) == (k, v, s))
+        }
+        assert(fallback.value == 1L)
+        assert(spill.value > 0L)
+        assert(tmm.cleanUpAllAllocatedMemory() == 0L)
+      } finally {
+        if (prevTc != null) TaskContext.setTaskContext(prevTc) else TaskContext.unset()
+      }
+    }
   }
 }
 

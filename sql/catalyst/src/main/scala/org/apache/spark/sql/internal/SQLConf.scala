@@ -6539,39 +6539,6 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
-  val WINDOW_GROUP_LIMIT_HASH_MIN_COMPACTION =
-    buildConf("spark.sql.execution.windowGroupLimitHash.minCompaction")
-      .internal()
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("The minimum compaction ratio (rows per distinct key) checked every " +
-        s"'${ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key}' rows below which hash-based partial " +
-        "`WindowGroupLimitExec` bypasses hashing.")
-      .version("4.5.0")
-      .doubleConf
-      .checkValue(v => v >= 1.0 && v.isFinite, "The compaction ratio must be at least 1.0.")
-      .createWithDefault(1.02)
-
-  val WINDOW_GROUP_LIMIT_HASH_MIN_COMPACTION_TO_SPILL =
-    buildConf("spark.sql.execution.windowGroupLimitHash.minCompactionToSpill")
-      .internal()
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("The minimum recent compaction ratio required to spill rather than bypass when the " +
-        "hash table of partial `WindowGroupLimitExec` fills up.")
-      .version("4.5.0")
-      .doubleConf
-      .checkValue(v => v >= 1.0 && v.isFinite, "The compaction ratio must be at least 1.0.")
-      .createWithDefault(1.1)
-
-  val WINDOW_GROUP_LIMIT_HASH_SORTED_PARTIAL_OUTPUT =
-    buildConf("spark.sql.execution.windowGroupLimitHash.sortedPartialOutput.enabled")
-      .internal()
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("When true, hash-based partial `WindowGroupLimitExec` emits its surviving rows " +
-        "sorted by partition key when no bypass occurred, improving shuffle compression.")
-      .version("4.5.0")
-      .booleanConf
-      .createWithDefault(true)
-
   val COLLAPSE_WINDOW_WITH_EMPTY_ORDER_SPEC_IN_CHILD =
     buildConf("spark.sql.optimizer.collapseWindowWithEmptyOrderSpecInChild")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
@@ -12593,15 +12560,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def windowGroupLimitHashAdaptivePartialEnabled: Boolean =
     getConf(WINDOW_GROUP_LIMIT_HASH_ADAPTIVE_PARTIAL_ENABLED)
-
-  def windowGroupLimitHashMinCompaction: Double =
-    getConf(WINDOW_GROUP_LIMIT_HASH_MIN_COMPACTION)
-
-  def windowGroupLimitHashMinCompactionToSpill: Double =
-    getConf(WINDOW_GROUP_LIMIT_HASH_MIN_COMPACTION_TO_SPILL)
-
-  def windowGroupLimitHashSortedPartialOutput: Boolean =
-    getConf(WINDOW_GROUP_LIMIT_HASH_SORTED_PARTIAL_OUTPUT)
 
   def windowMonotonicDequeEnabled: Boolean = getConf(WINDOW_MONOTONIC_DEQUE_ENABLED)
 
