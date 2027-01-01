@@ -109,4 +109,34 @@ class TopOneMemoryPressureSuite extends SparkFunSuite {
       }
     }
   }
+
+  // The keys exist with small buffers, then rows with buffers that do not fit replace them.
+  for ((name, fallback) <- Seq("codegen" -> false, "no codegen" -> true)) {
+    test(s"the buffer of an existing key grows beyond the memory ($name)") {
+      withSession(10L << 20) { spark =>
+        if (fallback) noCodegen(spark)
+        val q =
+          """select k, v, s from (
+            |  select k, v, s, row_number() over (partition by k order by v desc) as rn from (
+            |    select id % 2 as k, id as v,
+            |      repeat('x', if(id < 4, 10, cast(8000000 + id as int))) as s
+            |    from range(8))) where rn = 1""".stripMargin
+        val pool = Executors.newSingleThreadExecutor { r =>
+          val t = new Thread(r, "topone-oom-existing")
+          t.setDaemon(true)
+          t
+        }
+        val future = pool.submit(new Callable[Unit] {
+          override def call(): Unit = spark.sql(q).collect()
+        })
+        val error = try {
+          intercept[java.util.concurrent.ExecutionException](future.get(60, TimeUnit.SECONDS))
+        } catch {
+          case _: TimeoutException => fail("the query does not end")
+        }
+        assert(error.getCause.isInstanceOf[SparkException], error.getCause)
+        pool.shutdownNow()
+      }
+    }
+  }
 }
