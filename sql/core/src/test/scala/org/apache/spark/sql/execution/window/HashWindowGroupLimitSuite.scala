@@ -19,12 +19,12 @@ package org.apache.spark.sql.execution.window
 
 import java.util.Properties
 
-import org.apache.spark.{SparkConf, TaskContext, TaskContextImpl}
+import org.apache.spark.{SparkConf, SparkException, TaskContext, TaskContextImpl}
 import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Descending, GenericInternalRow, SortOrder, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, BoundReference, Descending, GenericInternalRow, SortOrder, UnsafeProjection}
 import org.apache.spark.sql.execution.{SortExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.metric.SQLMetrics
@@ -852,6 +852,191 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
       val limits = collectLimits(plan)
       assert(limits.exists(_.mode == FinalHash), plan.toString)
       assert(collectSorts(plan).isEmpty, plan.toString)
+    }
+  }
+
+  test("bypass hardening: minRows=0, post-spill wide-unique bypass, and reversible bypass") {
+    val minRows = SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_MIN_ROWS.key
+
+    // 1. minRows = 0 completely disables bypass even on unique keys with tight spill cap.
+    val uniqueQ =
+      """SELECT k, v FROM (
+        |  SELECT id AS k, id * 3 AS v,
+        |    row_number() OVER (PARTITION BY id ORDER BY id * 3 DESC) rn
+        |  FROM (SELECT /*+ REPARTITION(2) */ * FROM range(6000))
+        |) WHERE rn = 1""".stripMargin
+    withSQLConf(
+        hashConf -> "true",
+        minRows -> "0",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        testMaxBytesKey -> "128k") {
+      val df = sql(uniqueQ)
+      assert(df.collect().length == 6000)
+      val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
+      assert(partial.metrics("numPassthroughRows").value == 0L)
+      assert(partial.metrics("numTasksSpilled").value > 0L)
+    }
+
+    // 2. Wide unique keys spilling BEFORE reaching minRows still trigger bypass via post-spill
+    // estimator instead of spilling all remaining rows to disk.
+    val wideUniqueQ =
+      """SELECT k, substr(s, 1, 5) FROM (
+        |  SELECT id AS k, id AS v, repeat(cast(id % 10 AS string), 2048) AS s,
+        |    row_number() OVER (PARTITION BY id ORDER BY id DESC) rn
+        |  FROM (SELECT /*+ REPARTITION(2) */ * FROM range(4000))
+        |) WHERE rn = 1""".stripMargin
+    withSQLConf(
+        hashConf -> "true",
+        minRows -> "500",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        testMaxBytesKey -> "128k") {
+      val df = sql(wideUniqueQ)
+      assert(df.collect().length == 4000)
+      val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
+      assert(partial.metrics("numTasksSpilled").value > 0L)
+      assert(partial.metrics("numPassthroughRows").value > 0L)
+    }
+
+    // 3. Wide repeating keys under tight memory NEVER trigger spill-time permanent bypass.
+    val wideRepeatQ =
+      """SELECT k, v, substr(s, 1, 5) FROM (
+        |  SELECT id % 200 AS k, (id * 7919) % 100003 AS v,
+        |    repeat(cast(id % 10 AS string), 1024) AS s,
+        |    row_number() OVER (PARTITION BY id % 200 ORDER BY (id * 7919) % 100003 DESC, id) rn
+        |  FROM (SELECT /*+ REPARTITION(2) */ * FROM range(6000))
+        |) WHERE rn = 1""".stripMargin
+    val wideRepeatExpected = withSQLConf(hashConf -> "false") { sql(wideRepeatQ).collect().toSeq }
+    withSQLConf(
+        hashConf -> "true",
+        minRows -> "500",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        testMaxBytesKey -> "128k") {
+      val df = sql(wideRepeatQ)
+      checkAnswer(df, wideRepeatExpected)
+      val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
+      assert(partial.metrics("numTasksSpilled").value > 0L)
+      assert(partial.metrics("numPassthroughRows").value == 0L)
+    }
+
+    // 4. Reversible bypass: first 1500 rows per partition are unique (triggers bypass at
+    // minRows=500), then remaining rows repeat over 20 keys -> estimator revokes bypass and
+    // reduces remaining rows.
+    val reversibleQ =
+      """SELECT k, v FROM (
+        |  SELECT CASE WHEN id < 3000 THEN id ELSE id % 20 END AS k, id AS v,
+        |    row_number() OVER (
+        |      PARTITION BY CASE WHEN id < 3000 THEN id ELSE id % 20 END
+        |      ORDER BY id DESC) rn
+        |  FROM (SELECT id FROM range(0, 20000, 1, 2))
+        |) WHERE rn = 1""".stripMargin
+    val revExpected = withSQLConf(hashConf -> "false") { sql(reversibleQ).collect().toSeq }
+    Seq("true", "false").foreach { codegen =>
+      withSQLConf(
+          hashConf -> "true",
+          minRows -> "500",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+        val df = sql(reversibleQ)
+        checkAnswer(df, revExpected)
+        val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
+        assert(partial.metrics("numPassthroughRows").value > 0L)
+        // Must have revoked bypass instead of passing all remaining rows through.
+        assert(partial.metrics("numOutputRows").value < 10000L,
+          s"Expected reversible bypass to reduce output, got ${partial.metrics("numOutputRows")}")
+      }
+    }
+  }
+
+  test("Hybrid-Hash spill resident hot-key updates, per-key eviction, and independent spill hash") {
+    // 1. Skewed input with monotonically growing payload on hot keys exercises both in-place
+    // resident updates and single-key eviction from the frozen map to spill (K=1 and K=3).
+    Seq(1, 3).foreach { k =>
+      val skewedQ =
+        s"""SELECT k, v, length(s), rn FROM (
+           |  SELECT CASE WHEN id % 5 = 0 THEN id % 10 ELSE 1000 + (id % 2000) END AS k,
+           |    id AS v,
+           |    repeat('x', 32 + cast((id % 500) / 2 AS int)) AS s,
+           |    row_number() OVER (
+           |      PARTITION BY CASE WHEN id % 5 = 0 THEN id % 10 ELSE 1000 + (id % 2000) END
+           |      ORDER BY id DESC) rn
+           |  FROM (SELECT /*+ REPARTITION(1) */ * FROM range(8000))
+           |) WHERE rn <= $k""".stripMargin
+      val expected = withSQLConf(hashConf -> "false") { sql(skewedQ).collect().toSeq }
+      withSQLConf(
+          hashConf -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          testMaxBytesKey -> "128k") {
+        val df = sql(skewedQ)
+        checkAnswer(df, expected)
+      }
+    }
+
+    // 2. GracePartitionSpill partition hash at depth 0 must be independent of BytesToBytesMap's
+    // seed (42) low 5 bits so keys in a single spill partition distribute across all map slots.
+    val kAttr = AttributeReference("k", LongType, nullable = false)()
+    val keyProj = UnsafeProjection.create(Seq(kAttr), Seq(kAttr))
+    val spill = new GracePartitionSpill(32, depth = 0, keyOperations = null)
+    try {
+      val mapLowBitsInPart0 = scala.collection.mutable.BitSet()
+      var i = 0L
+      while (i < 8000L) {
+        val kRow = keyProj.apply(new GenericInternalRow(Array[Any](i)))
+        if (spill.partitionFor(kRow) == 0) {
+          mapLowBitsInPart0 += (kRow.hashCode() & 31)
+        }
+        i += 1L
+      }
+      assert(mapLowBitsInPart0.size == 32,
+        s"Expected all 32 BytesToBytesMap buckets to be hit, got ${mapLowBitsInPart0.size}")
+    } finally {
+      spill.abort()
+    }
+  }
+
+  test("large limit falls back to sort-based; GroupedTopNDriver runtime order guard catches bugs") {
+    // 1. limit > MAX_SUPPORTED_LIMIT (1000) stays sort-based instead of allocating huge arrays.
+    withSQLConf(
+        hashConf -> "true",
+        SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "2000",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val q =
+        """SELECT id, rn FROM (
+          |  SELECT id, row_number() OVER (PARTITION BY id % 5 ORDER BY id DESC) rn
+          |  FROM range(10000)
+          |) WHERE rn <= 1500""".stripMargin
+      val limits = collectLimits(sql(q).queryExecution.executedPlan)
+      assert(limits.nonEmpty && limits.forall(l => !l.mode.isHash && !l.mode.isGrouped))
+    }
+
+    // 2. GroupedTopNDriver throws SparkException immediately when keys regress out of order.
+    val kAttr = AttributeReference("k", LongType, nullable = false)()
+    val vAttr = AttributeReference("v", LongType, nullable = false)()
+    val out = Seq(kAttr, vAttr)
+    val keyProj = UnsafeProjection.create(Seq(kAttr), out)
+    val rowProj = UnsafeProjection.create(out, out)
+    def mkRow(k: Long, v: Long): org.apache.spark.sql.catalyst.expressions.UnsafeRow =
+      rowProj.apply(new GenericInternalRow(Array[Any](k, v))).copy()
+
+    Seq(
+      (Ascending, Seq((1L, 10L), (2L, 20L), (1L, 30L))),
+      (Descending, Seq((5L, 10L), (3L, 20L), (4L, 30L)))
+    ).foreach { case (dir, pairs) =>
+      val keyOrd = Seq(SortOrder(BoundReference(0, LongType, nullable = false), dir))
+      val cfg = GroupedTopNConfig(
+        Seq(kAttr), Seq(SortOrder(vAttr, Descending)), out, limit = 1, keyOrder = keyOrd)
+      val driver = cfg.createDriver()
+      intercept[SparkException] {
+        pairs.foreach { case (k, v) =>
+          val r = mkRow(k, v)
+          val kRow = keyProj.apply(r).copy()
+          val action = driver.probe(kRow, v)
+          if (action == GroupedTopNDriver.GROUPED_NEW_GROUP) {
+            driver.startNewGroup(kRow, r, v)
+          } else if (action != GroupedTopNDriver.GROUPED_REJECT) {
+            driver.updateGroup(r, v, action == GroupedTopNDriver.GROUPED_FULL_CMP)
+          }
+        }
+      }
     }
   }
 }

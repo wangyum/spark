@@ -46,9 +46,12 @@ object ReplaceSortWithHashWindowGroupLimit extends Rule[SparkPlan] {
     rewrite(plan, keepFinalSort = false)
   }
 
+  private[execution] val MAX_SUPPORTED_LIMIT: Int = 1000
+
   private def isEligible(w: WindowGroupLimitExec): Boolean = {
     w.rankLikeFunction.isInstanceOf[RowNumber] &&
       w.limit >= 1 &&
+      w.limit <= MAX_SUPPORTED_LIMIT &&
       w.partitionSpec.nonEmpty &&
       w.partitionSpec.forall(_.deterministic) &&
       w.orderSpec.forall(_.deterministic) &&

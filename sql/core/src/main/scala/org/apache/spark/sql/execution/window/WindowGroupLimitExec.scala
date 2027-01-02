@@ -176,8 +176,24 @@ case class WindowGroupLimitExec(
       testMaxBytes)
   }
 
-  private def createGroupedConfig(): GroupedTopNConfig =
-    GroupedTopNConfig(partitionSpec, orderSpec, child.output, limit)
+  private def createGroupedConfig(): GroupedTopNConfig = {
+    val prefixOrd = WindowGroupLimitExec.groupedPrefixOrdering(partitionSpec, child.outputOrdering)
+      .getOrElse(partitionSpec.map(SortOrder(_, Ascending)))
+    val keyOrder = prefixOrd.flatMap { so =>
+      val idx = partitionSpec.indexWhere(k => so.children.exists(k.semanticEquals))
+      if (idx >= 0) {
+        val expr = partitionSpec(idx)
+        Some(SortOrder(
+          BoundReference(idx, expr.dataType, expr.nullable),
+          so.direction,
+          so.nullOrdering,
+          Seq.empty))
+      } else {
+        None
+      }
+    }
+    GroupedTopNConfig(partitionSpec, orderSpec, child.output, limit, keyOrder)
+  }
 
   private def addEmitAndProduceFuncs(
       ctx: CodegenContext,
@@ -381,24 +397,34 @@ case class WindowGroupLimitExec(
     }
 
     val keyVar = ctx.freshName("topNKey")
+    val keyHashVar = ctx.freshName("topNKeyHash")
     val action = ctx.freshName("topNAction")
-    val probeBlock =
-      s"""
-         |${keyCode.code}
-         |$keyVar = ${keyCode.value};
-         |$prefixAssign
-         |$action = $driverTerm.probe($keyVar, $keyHashExpr, $prefixVar);
-       """.stripMargin
     val dispatchProbe = if (isPartial) {
+      val wasBypassed = ctx.freshName("wasBypassed")
       s"""
-         |if ($driverTerm.isBypassed()) {
+         |boolean $wasBypassed = $driverTerm.isBypassed();
+         |if ($wasBypassed && !$driverTerm.needsBypassSample()) {
          |  $action = ${HashTopNDriver.ACTION_PASSTHROUGH};
          |} else {
-         |  $probeBlock
+         |  ${keyCode.code}
+         |  $keyVar = ${keyCode.value};
+         |  $keyHashVar = $keyHashExpr;
+         |  if ($wasBypassed && $driverTerm.observeBypassed($keyVar, $keyHashVar)) {
+         |    $action = ${HashTopNDriver.ACTION_PASSTHROUGH};
+         |  } else {
+         |    $prefixAssign
+         |    $action = $driverTerm.probe($keyVar, $keyHashVar, $prefixVar);
+         |  }
          |}
        """.stripMargin
     } else {
-      probeBlock
+      s"""
+         |${keyCode.code}
+         |$keyVar = ${keyCode.value};
+         |$keyHashVar = $keyHashExpr;
+         |$prefixAssign
+         |$action = $driverTerm.probe($keyVar, $keyHashVar, $prefixVar);
+       """.stripMargin
     }
 
     val emitDirectPassthrough = if (isPartial) {
@@ -411,18 +437,10 @@ case class WindowGroupLimitExec(
     } else {
       ""
     }
-    val emitSpillBypass = if (isPartial) {
-      val numPassthroughRows = metricTerm(ctx, "numPassthroughRows")
-      s"""
-         |$numPassthroughRows.add(1L);
-         |$emitRowFuncName($driverTerm.reconstructRow($keyVar, ${payloadEv.value}));
-       """.stripMargin
-    } else {
-      ""
-    }
 
     s"""
        |UnsafeRow $keyVar = null;
+       |int $keyHashVar = 0;
        |long $prefixVar = 0L;
        |int $action;
        |$dispatchProbe
@@ -433,10 +451,10 @@ case class WindowGroupLimitExec(
        |  } else {
        |    ${payloadEv.code}
        |    if ($action == ${HashTopNDriver.ACTION_SPILL}) {
-       |      $driverTerm.writeToSpill($keyVar, ${payloadEv.value}, $prefixVar);
-       |    } else if ($driverTerm.acceptRow($keyVar, ${payloadEv.value}, $prefixVar,
-       |        $action == ${HashTopNDriver.ACTION_FULL_CMP})) {
-       |      $emitSpillBypass
+       |      $driverTerm.writeToSpill($keyVar, $keyHashVar, ${payloadEv.value}, $prefixVar);
+       |    } else {
+       |      $driverTerm.acceptRow($keyVar, $keyHashVar, ${payloadEv.value}, $prefixVar,
+       |        $action == ${HashTopNDriver.ACTION_FULL_CMP});
        |    }
        |  }
        |}

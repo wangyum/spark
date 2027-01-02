@@ -22,9 +22,10 @@ import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, Data
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.SparkEnv
-import org.apache.spark.memory.{MemoryConsumer, SparkOutOfMemoryError, TaskMemoryManager}
+import org.apache.spark.memory.{MemoryConsumer, MemoryMode, SparkOutOfMemoryError, TaskMemoryManager}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.util.UnsafeRowKeyOperations
 import org.apache.spark.sql.execution.SortPrefixUtils
 import org.apache.spark.sql.types.{AnsiIntervalType, BooleanType, ByteType, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, TimestampNTZType, TimestampType, TimeType}
 import org.apache.spark.storage.{BlockId, BlockManager}
@@ -82,6 +83,136 @@ private[window] final class OrderPrefixSpec(
     isExactPrefix && (!nullValueCanCollide || prefix != nullValue)
 }
 
+/**
+ * Fixed-memory (~384 KiB) adaptive-rate key-hash sketch used by `PartialHash` only after spilling
+ * or bypassing to measure true compaction ratio (`sampleRows / sampleSurvivingRows`) independently
+ * of row width and across unbounded key spaces.
+ *
+ * Samples all keys whose `mix(hash) & sliceMask == 0`. Whenever the 32,768-slot open-addressed
+ * table reaches 50% load (16,384 distinct sampled keys), it halves the sampling rate (doubling
+ * `sliceMask`) and recomputes exact `sampleRows` and `sampleSurvivingRows` from the surviving
+ * entries' counts, preserving exact compaction ratio estimation even under heavy skew or `K > 1`.
+ */
+private[window] final class PartialCompactionEstimator(
+    limit: Int,
+    keyOperations: UnsafeRowKeyOperations,
+    initialSliceMask: Int) {
+
+  import PartialCompactionEstimator._
+
+  private val keys = new Array[Long](TABLE_SIZE) // 0L marks an empty slot
+  private val counts = new Array[Int](TABLE_SIZE)
+  private var sliceMask: Int = initialSliceMask
+  private var distinctCount: Int = 0
+  private var sampleRows: Long = 0L
+  private var sampleSurviving: Long = 0L
+  private var totalObserved: Long = 0L
+
+  def observedRows: Long = totalObserved
+
+  def hasEnoughSamples: Boolean = sampleSurviving >= MIN_SAMPLE_KEYS
+
+  def compactionRatio: Double = {
+    if (sampleSurviving <= 0L) 1.0 else sampleRows.toDouble / sampleSurviving.toDouble
+  }
+
+  def observe(key: UnsafeRow, precomputedHash: Int): Unit = {
+    totalObserved += 1L
+    val h1 = if (keyOperations == null) precomputedHash else keyOperations.hash(key)
+    val selector = mix32(h1)
+    if ((selector & sliceMask) != 0) {
+      return
+    }
+    val h2 = if (keyOperations == null) {
+      Murmur3_x86_32.hashUnsafeBytes2(
+        key.getBaseObject, key.getBaseOffset, key.getSizeInBytes, SECOND_HASH_SEED)
+    } else {
+      mix32(h1 ^ SECOND_HASH_SEED)
+    }
+    var fp = (selector.toLong << 32) | (h2 & 0xffffffffL)
+    if (fp == 0L) fp = 1L
+
+    var pos = (h2 & TABLE_MASK)
+    while (true) {
+      val cur = keys(pos)
+      if (cur == 0L) {
+        keys(pos) = fp
+        counts(pos) = 1
+        distinctCount += 1
+        sampleRows += 1L
+        sampleSurviving += 1L
+        if (distinctCount >= MAX_LOAD) {
+          halveSampleRate()
+        }
+        return
+      } else if (cur == fp) {
+        val c = counts(pos)
+        if (c < Int.MaxValue) {
+          counts(pos) = c + 1
+        }
+        sampleRows += 1L
+        if (c < limit) {
+          sampleSurviving += 1L
+        }
+        return
+      }
+      pos = (pos + 1) & TABLE_MASK
+    }
+  }
+
+  private def halveSampleRate(): Unit = {
+    val newMask = (sliceMask << 1) | 1
+    if (newMask < 0) {
+      return
+    }
+    sliceMask = newMask
+    val oldKeys = java.util.Arrays.copyOf(keys, TABLE_SIZE)
+    val oldCounts = java.util.Arrays.copyOf(counts, TABLE_SIZE)
+    java.util.Arrays.fill(keys, 0L)
+    java.util.Arrays.fill(counts, 0)
+    distinctCount = 0
+    sampleRows = 0L
+    sampleSurviving = 0L
+    var i = 0
+    while (i < TABLE_SIZE) {
+      val fp = oldKeys(i)
+      if (fp != 0L) {
+        val selector = (fp >>> 32).toInt
+        if ((selector & sliceMask) == 0) {
+          val c = oldCounts(i)
+          var pos = fp.toInt & TABLE_MASK
+          while (keys(pos) != 0L) {
+            pos = (pos + 1) & TABLE_MASK
+          }
+          keys(pos) = fp
+          counts(pos) = c
+          distinctCount += 1
+          sampleRows += c.toLong
+          sampleSurviving += math.min(c, limit).toLong
+        }
+      }
+      i += 1
+    }
+  }
+}
+
+private[window] object PartialCompactionEstimator {
+  private val TABLE_SIZE: Int = 32768
+  private val TABLE_MASK: Int = TABLE_SIZE - 1
+  private val MAX_LOAD: Int = TABLE_SIZE / 2
+  private val SECOND_HASH_SEED: Int = 0x5bd1e995
+  private val MIN_SAMPLE_KEYS: Long = 256L
+
+  private def mix32(h0: Int): Int = {
+    var h = h0
+    h ^= (h >>> 16)
+    h *= 0x85ebca6b
+    h ^= (h >>> 13)
+    h *= 0xc2b2ae35
+    h ^ (h >>> 16)
+  }
+}
+
 private[window] final case class SpillPartition(
     blockId: BlockId,
     file: File,
@@ -90,21 +221,22 @@ private[window] final case class SpillPartition(
 
 /**
  * Grace-Hash (radix-partitioned) spill writer/reader backed by Spark's [[BlockManager]] and
- * [[org.apache.spark.serializer.SerializerManager]]. Routes spilled `(key, payload, prefix)`
- * records into `numPartitions` sequential temp files using level-salted hashing, avoiding
- * external sorting and large memory reserves on spill.
+ * [[org.apache.spark.serializer.SerializerManager]]. Uses a level-salted hash independent of
+ * [[org.apache.spark.unsafe.map.BytesToBytesMap]]'s seed (42) so keys reloaded from any single
+ * spill partition distribute uniformly across all hash map slots.
  */
 private[window] final class GracePartitionSpill(
     numPartitions: Int,
     depth: Int,
-    keyOperations: org.apache.spark.sql.catalyst.util.UnsafeRowKeyOperations) {
+    keyOperations: UnsafeRowKeyOperations) {
 
   import GracePartitionSpill._
 
   private val env = SparkEnv.get
   private val blockManager: BlockManager = env.blockManager
   private val serializerManager = env.serializerManager
-  private val seed: Int = 42 + depth * 0x9e3779b9
+  // Independent of BytesToBytesMap's Murmur3 seed (42) at all depths (including depth 0).
+  private val seed: Int = 0x9e3779b9 * (depth + 1) + 0x5bd1e995
   private val mask: Int = numPartitions - 1
 
   private val blockIds = new Array[BlockId](numPartitions)
@@ -113,7 +245,7 @@ private[window] final class GracePartitionSpill(
   private val counts = new Array[Long](numPartitions)
   private val offHeapCopyBuf = new Array[Byte](4096)
 
-  private def partitionFor(key: UnsafeRow): Int = {
+  private[window] def partitionFor(key: UnsafeRow): Int = {
     val h = if (keyOperations == null) {
       Murmur3_x86_32.hashUnsafeBytes2(
         key.getBaseObject, key.getBaseOffset, key.getSizeInBytes, seed)
@@ -153,19 +285,26 @@ private[window] final class GracePartitionSpill(
   def finish(): (Seq[SpillPartition], Long) = {
     val result = new ArrayBuffer[SpillPartition]()
     var bytesSpilled = 0L
-    var p = 0
-    while (p < numPartitions) {
-      val out = streams(p)
-      if (out != null) {
-        out.writeInt(-1) // EOF sentinel
-        out.close()
-        streams(p) = null
-        bytesSpilled += files(p).length()
-        result += SpillPartition(blockIds(p), files(p), depth + 1, counts(p))
+    try {
+      var p = 0
+      while (p < numPartitions) {
+        val out = streams(p)
+        if (out != null) {
+          out.writeInt(-1) // EOF sentinel
+          out.close()
+          streams(p) = null
+          bytesSpilled += files(p).length()
+          result += SpillPartition(blockIds(p), files(p), depth + 1, counts(p))
+        }
+        p += 1
       }
-      p += 1
+      java.util.Arrays.fill(files.asInstanceOf[Array[Object]], null)
+      (result.toSeq, bytesSpilled)
+    } catch {
+      case t: Throwable =>
+        abort()
+        throw t
     }
-    (result.toSeq, bytesSpilled)
   }
 
   def abort(): Unit = {
@@ -232,13 +371,87 @@ private[window] object GracePartitionSpill {
       part.file.delete()
     }
   }
+
+  /** Streaming iterator over a single spill partition that deletes its temp file on completion. */
+  def partitionIterator(
+      part: SpillPartition,
+      numKeyFields: Int,
+      numPayloadFields: Int): Iterator[(UnsafeRow, UnsafeRow)] = {
+    val sm = SparkEnv.get.serializerManager
+    val bis = new BufferedInputStream(new FileInputStream(part.file), READ_BUFFER_BYTES)
+    val in = new DataInputStream(sm.wrapStream(part.blockId, bis))
+    new Iterator[(UnsafeRow, UnsafeRow)] {
+      private var keyBuf = new Array[Byte](256)
+      private var payloadBuf = new Array[Byte](512)
+      private val keyRow = new UnsafeRow(numKeyFields)
+      private val payloadRow = new UnsafeRow(numPayloadFields)
+      private var closed = false
+      private var ready = false
+      private var eof = false
+
+      private def closeStream(): Unit = {
+        if (!closed) {
+          closed = true
+          try { in.close() } catch { case _: Throwable => }
+          part.file.delete()
+        }
+      }
+
+      private def advance(): Boolean = {
+        try {
+          val kLen = in.readInt()
+          if (kLen < 0) {
+            closeStream()
+            return false
+          }
+          val pLen = in.readInt()
+          in.readLong() // prefix unused for pass-through
+          if (keyBuf.length < kLen) {
+            keyBuf = new Array[Byte](math.max(kLen, keyBuf.length * 2))
+          }
+          if (payloadBuf.length < pLen) {
+            payloadBuf = new Array[Byte](math.max(pLen, payloadBuf.length * 2))
+          }
+          if (kLen > 0) in.readFully(keyBuf, 0, kLen)
+          if (pLen > 0) in.readFully(payloadBuf, 0, pLen)
+          keyRow.pointTo(keyBuf, Platform.BYTE_ARRAY_OFFSET, kLen)
+          payloadRow.pointTo(payloadBuf, Platform.BYTE_ARRAY_OFFSET, pLen)
+          true
+        } catch {
+          case t: Throwable =>
+            closeStream()
+            throw t
+        }
+      }
+
+      override def hasNext: Boolean = {
+        if (!ready && !eof) {
+          ready = advance()
+          if (!ready) {
+            eof = true
+          }
+        }
+        ready
+      }
+
+      override def next(): (UnsafeRow, UnsafeRow) = {
+        if (!hasNext) throw new NoSuchElementException
+        ready = false
+        (keyRow, payloadRow)
+      }
+    }
+  }
 }
 
 /**
  * Paged Tungsten [[MemoryConsumer]] arena storing variable-length payload rows (and all payload
- * rows for `limit > 1`), plus chunked execution-memory accounting for [[TopKHeap]] arrays.
+ * rows for `limit > 1`), plus chunked ON_HEAP execution-memory accounting for [[TopKHeap]] arrays.
  * Supports ON_HEAP and OFF_HEAP modes, in-place updates when `newSize <= allocSize`, and
  * crash-safe in-memory compaction to reclaim dead rows without spilling.
+ *
+ * Like [[org.apache.spark.unsafe.map.BytesToBytesMap]], [[spill]] returns `0L` because resident
+ * pointers in `HashTopNMap` cannot be evicted externally; memory pressure triggers compaction or
+ * Hybrid/Grace spill cooperatively inside [[HashTopNDriver]].
  */
 private[window] final class RowArena(
     tmm: TaskMemoryManager,
@@ -247,6 +460,17 @@ private[window] final class RowArena(
   extends MemoryConsumer(tmm, tmm.getTungstenMemoryMode) {
 
   import RowArena._
+
+  // Account Java heap arrays (`TopKHeap`) strictly against the ON_HEAP execution memory pool,
+  // even when Tungsten payload pages live OFF_HEAP.
+  private val heapConsumer: MemoryConsumer =
+    if (tmm.getTungstenMemoryMode == MemoryMode.ON_HEAP) {
+      this
+    } else {
+      new MemoryConsumer(tmm, MemoryMode.ON_HEAP) {
+        override def spill(size: Long, trigger: MemoryConsumer): Long = 0L
+      }
+    }
 
   private val dataPages = new ArrayBuffer[MemoryBlock]()
   private val maxDataPageSize: Long =
@@ -271,6 +495,9 @@ private[window] final class RowArena(
 
   override def spill(size: Long, trigger: MemoryConsumer): Long = 0L
 
+  def totalArenaUsed: Long =
+    getUsed + (if (heapConsumer eq this) 0L else heapConsumer.getUsed)
+
   def getPeakBytes: Long = peakBytes
 
   def shouldCompact: Boolean = deadBytes > 0L && deadBytes >= liveBytes
@@ -279,9 +506,8 @@ private[window] final class RowArena(
     deadBytes >= proactiveCompactMinDeadBytes && deadBytes >= liveBytes
 
   /**
-   * Accounts `delta` bytes of Java heap arrays (used by [[TopKHeap]]) against
-   * [[TaskMemoryManager]] in 64 KiB chunks to avoid lock contention while preventing unbounded
-   * heap growth in production when `limit > 1`.
+   * Accounts `delta` bytes of Java heap arrays (used by [[TopKHeap]]) against the ON_HEAP
+   * execution pool of [[TaskMemoryManager]] in 64 KiB chunks.
    */
   def reserveHeapBytes(delta: Long): Boolean = {
     if (delta <= 0L) {
@@ -296,22 +522,22 @@ private[window] final class RowArena(
     val request = if (maxBytes == Long.MaxValue) {
       math.max(HEAP_RESERVE_CHUNK_BYTES, shortfall)
     } else {
-      val rem = maxBytes - (getUsed + externalBytesUsed())
+      val rem = maxBytes - (totalArenaUsed + externalBytesUsed())
       if (rem < shortfall) {
         return false
       }
       math.min(rem, math.max(math.min(HEAP_RESERVE_CHUNK_BYTES, maxBytes / 8L), shortfall))
     }
-    val granted = acquireMemory(request)
+    val granted = heapConsumer.acquireMemory(request)
     if (granted < shortfall) {
       if (granted > 0L) {
-        freeMemory(granted)
+        heapConsumer.freeMemory(granted)
       }
       false
     } else {
       trackedHeapReserved += granted
       trackedHeapUsed = neededTotal
-      peakBytes = math.max(peakBytes, getUsed)
+      peakBytes = math.max(peakBytes, totalArenaUsed)
       true
     }
   }
@@ -324,7 +550,7 @@ private[window] final class RowArena(
       val minReq = 8L + recordBytes
       val page = allocBlock(
         math.max(minReq, nextDataPageSize), minReq, dataPages.length,
-        getUsed + externalBytesUsed())
+        totalArenaUsed + externalBytesUsed())
       if (page == null) {
         return 0L
       }
@@ -458,7 +684,7 @@ private[window] final class RowArena(
     dataPages.foreach(freePage)
     dataPages.clear()
     if (trackedHeapReserved > 0L) {
-      freeMemory(trackedHeapReserved)
+      heapConsumer.freeMemory(trackedHeapReserved)
       trackedHeapReserved = 0L
     }
     trackedHeapUsed = 0L
@@ -501,7 +727,7 @@ private[window] final class RowArena(
       desiredSize, math.min(remaining, TaskMemoryManager.MAXIMUM_PAGE_SIZE_BYTES))
     try {
       val page = allocatePage(capped, minRequired)
-      peakBytes = math.max(peakBytes, getUsed)
+      peakBytes = math.max(peakBytes, totalArenaUsed)
       page
     } catch {
       case _: SparkOutOfMemoryError => null

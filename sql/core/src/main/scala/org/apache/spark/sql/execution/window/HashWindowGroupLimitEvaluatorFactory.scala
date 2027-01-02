@@ -151,14 +151,15 @@ private[window] class HashWindowGroupLimitEvaluatorFactory(
 }
 
 /**
- * Grouped Top-K map built on an unmodified [[BytesToBytesMap]] with Key/Payload separation:
+ * Grouped Top-K map built on an unmodified [[BytesToBytesMap]] with Key/Payload separation and
+ * Hybrid-Hash frozen resident support:
  *  - `limit == 1` + fixed-length payload: stores `payloadRow` inline inside `BytesToBytesMap`
- *    (zero [[RowArena]], zero indirection, direct offset prefix read).
+ *    (zero [[RowArena]], direct offset prefix read, always updates in-place even when frozen).
  *  - `limit == 1` + variable-length payload: stores `[payloadAddr: Long, orderPrefix: Long]` (16B)
- *    pointing into a compactable [[RowArena]].
+ *    pointing into a compactable [[RowArena]]; `payloadAddr == 0L` marks a slot evicted to spill.
  *  - `limit > 1`: stores `[heapId: Int, count: Int, worstPrefix: Long]` (16B) backed by lazy-grown
- *    [[TopKHeap]]s (accounted in `TaskMemoryManager` via [[RowArena]]) and a compactable
- *    [[RowArena]].
+ *    [[TopKHeap]]s (accounted in the ON_HEAP execution pool via [[RowArena]]) and [[RowArena]];
+ *    `heapId == -1` marks a slot evicted to spill.
  */
 private[window] final class HashTopNMap(
     tmm: TaskMemoryManager,
@@ -175,8 +176,6 @@ private[window] final class HashTopNMap(
   private val numPayloadFields: Int = layout.payloadAttrs.length
   private val orderPrefix = new OrderPrefixSpec(layout.remappedOrderSpec, layout.orderCompareAttrs)
 
-  // Direct byte offsets for reading the leading order prefix from an inline fixed-width payload
-  // without `UnsafeRow.pointTo` or closure dispatch on every probe.
   private val (inlineKind: Int, inlineNullWordOff: Long, inlineNullMask: Long, inlineValOff: Long) =
     if (!inlineFixedTop1 || !orderPrefix.hasPrefix || layout.orderReferencesKey) {
       (INLINE_NONE, 0L, 0L, 0L)
@@ -247,7 +246,7 @@ private[window] final class HashTopNMap(
     map.getPeakMemoryUsedBytes + (if (arena == null) 0L else arena.getPeakBytes)
 
   private def totalMemoryUsed: Long =
-    map.getTotalMemoryConsumption + (if (arena == null) 0L else arena.getUsed)
+    map.getTotalMemoryConsumption + (if (arena == null) 0L else arena.totalArenaUsed)
 
   private def ensureWithinTestCap(): Boolean = {
     if (maxBytes == Long.MaxValue || totalMemoryUsed <= maxBytes) {
@@ -319,7 +318,10 @@ private[window] final class HashTopNMap(
           val loc = iter.next()
           val vb = loc.getValueBase
           val vo = loc.getValueOffset
-          cont = visit(Platform.getLong(vb, vo), newAddr => Platform.putLong(vb, vo, newAddr))
+          val addr = Platform.getLong(vb, vo)
+          if (addr != 0L) {
+            cont = visit(addr, newAddr => Platform.putLong(vb, vo, newAddr))
+          }
         }
       } else {
         var hIdx = 0
@@ -354,17 +356,11 @@ private[window] final class HashTopNMap(
     newAddr
   }
 
-  /** Probes using only `key` and `newPrefix` before payload columns are materialized. */
-  def probeKey(key: UnsafeRow, hash: Int, newPrefix: Long): Int = {
-    val loc = if (keyOperations == null) {
-      map.lookup(key.getBaseObject, key.getBaseOffset, key.getSizeInBytes, hash)
-    } else {
-      map.lookup(key.getBaseObject, key.getBaseOffset, key.getSizeInBytes)
-    }
-    lastLoc = loc
-    if (!loc.isDefined) {
-      PROBE_ACCEPT
-    } else if (limit > 1 && Platform.getInt(loc.getValueBase, loc.getValueOffset + 4L) < limit) {
+  private def compareDefinedLoc(
+      loc: BytesToBytesMap#Location,
+      key: UnsafeRow,
+      newPrefix: Long): Int = {
+    if (limit > 1 && Platform.getInt(loc.getValueBase, loc.getValueOffset + 4L) < limit) {
       PROBE_ACCEPT
     } else if (!orderPrefix.hasPrefix) {
       PROBE_NEED_FULL_CMP
@@ -379,6 +375,40 @@ private[window] final class HashTopNMap(
       else if (cmp < 0) PROBE_ACCEPT
       else if (orderPrefix.isExactTie(newPrefix)) PROBE_REJECT
       else PROBE_NEED_FULL_CMP
+    }
+  }
+
+  /** Probes using only `key` and `newPrefix` before payload columns are materialized. */
+  def probeKey(key: UnsafeRow, hash: Int, newPrefix: Long): Int = {
+    val loc = if (keyOperations == null) {
+      map.lookup(key.getBaseObject, key.getBaseOffset, key.getSizeInBytes, hash)
+    } else {
+      map.lookup(key.getBaseObject, key.getBaseOffset, key.getSizeInBytes)
+    }
+    lastLoc = loc
+    if (!loc.isDefined) PROBE_ACCEPT else compareDefinedLoc(loc, key, newPrefix)
+  }
+
+  /**
+   * Probes a frozen resident map during Hybrid-Hash spill. Resident hot keys are reduced in RAM
+   * (returning `PROBE_REJECT` / `PROBE_ACCEPT` / `PROBE_NEED_FULL_CMP`); misses and previously
+   * evicted keys return `PROBE_MISS_TO_SPILL`.
+   */
+  def probeFrozen(key: UnsafeRow, hash: Int, newPrefix: Long): Int = {
+    val loc = if (keyOperations == null) {
+      map.lookup(key.getBaseObject, key.getBaseOffset, key.getSizeInBytes, hash)
+    } else {
+      map.lookup(key.getBaseObject, key.getBaseOffset, key.getSizeInBytes)
+    }
+    lastLoc = loc
+    if (!loc.isDefined) {
+      PROBE_MISS_TO_SPILL
+    } else if (!inlineFixedTop1 &&
+        ((limit == 1 && Platform.getLong(loc.getValueBase, loc.getValueOffset) == 0L) ||
+          (limit > 1 && Platform.getInt(loc.getValueBase, loc.getValueOffset) < 0))) {
+      PROBE_MISS_TO_SPILL
+    } else {
+      compareDefinedLoc(loc, key, newPrefix)
     }
   }
 
@@ -398,24 +428,79 @@ private[window] final class HashTopNMap(
           key.getBaseObject, key.getBaseOffset, key.getSizeInBytes,
           payload.getBaseObject, payload.getBaseOffset, payload.getSizeInBytes)
       } else {
-        val vb = loc.getValueBase
-        val vo = loc.getValueOffset
-        val vl = loc.getValueLength
-        if (needFullCmp) {
-          cmpRowB.pointTo(vb, vo, vl)
-          if (comparePayloads(key, payload, cmpRowB) >= 0) {
-            return true
-          }
-        }
-        if (vl > 0) {
-          Platform.copyMemory(payload.getBaseObject, payload.getBaseOffset, vb, vo, vl)
-        }
+        updateInlineLoc(loc, key, payload, needFullCmp)
         true
       }
     } else if (limit == 1) {
       applyVarLenTop1(loc, key, payload, newPrefix, needFullCmp)
     } else {
       applyTopK(loc, key, payload, newPrefix, needFullCmp)
+    }
+  }
+
+  /**
+   * Updates a resident key in a frozen map during Hybrid-Hash spill. If an arena growth fails,
+   * evicts ONLY this key (writing both its prior survivor(s) and `payload` to `spill`) so the
+   * resident map and spill partitions always hold strictly disjoint key sets.
+   */
+  def updateFrozenOrEvict(
+      key: UnsafeRow,
+      payload: UnsafeRow,
+      newPrefix: Long,
+      needFullCmp: Boolean,
+      spill: GracePartitionSpill): Unit = {
+    val loc = lastLoc
+    if (inlineFixedTop1) {
+      updateInlineLoc(loc, key, payload, needFullCmp)
+    } else if (limit == 1) {
+      if (!applyVarLenTop1(loc, key, payload, newPrefix, needFullCmp)) {
+        val vb = loc.getValueBase
+        val vo = loc.getValueOffset
+        val curAddr = Platform.getLong(vb, vo)
+        val oldPrefix = Platform.getLong(vb, vo + 8L)
+        arena.pointToRow(curAddr, cmpRowB)
+        spill.write(key, cmpRowB, oldPrefix)
+        spill.write(key, payload, newPrefix)
+        Platform.putLong(vb, vo, 0L)
+        arena.markDead(curAddr)
+      }
+    } else {
+      if (!applyTopK(loc, key, payload, newPrefix, needFullCmp)) {
+        val vb = loc.getValueBase
+        val vo = loc.getValueOffset
+        val heapId = Platform.getInt(vb, vo)
+        val heap = heaps(heapId)
+        var j = 0
+        while (j < heap.size) {
+          arena.pointToRow(heap.addrs(j), cmpRowB)
+          spill.write(key, cmpRowB, heap.prefixes(j))
+          arena.markDead(heap.addrs(j))
+          j += 1
+        }
+        spill.write(key, payload, newPrefix)
+        survivingRows -= heap.size.toLong
+        heap.size = 0
+        Platform.putInt(vb, vo, -1)
+      }
+    }
+  }
+
+  private def updateInlineLoc(
+      loc: BytesToBytesMap#Location,
+      key: UnsafeRow,
+      payload: UnsafeRow,
+      needFullCmp: Boolean): Unit = {
+    val vb = loc.getValueBase
+    val vo = loc.getValueOffset
+    val vl = loc.getValueLength
+    if (needFullCmp) {
+      cmpRowB.pointTo(vb, vo, vl)
+      if (comparePayloads(key, payload, cmpRowB) >= 0) {
+        return
+      }
+    }
+    if (vl > 0) {
+      Platform.copyMemory(payload.getBaseObject, payload.getBaseOffset, vb, vo, vl)
     }
   }
 
@@ -534,8 +619,8 @@ private[window] final class HashTopNMap(
   }
 
   /**
-   * Visits every surviving `(keyRow, payloadRow, prefix)` destructively, freeing the pointer
-   * array immediately and releasing map pages as consumed.
+   * Visits every non-evicted surviving `(keyRow, payloadRow, prefix)` destructively, freeing the
+   * pointer array immediately and releasing map pages as consumed.
    */
   def destructiveEntryIterator(): Iterator[(UnsafeRow, UnsafeRow, Long)] = {
     val iter = map.destructiveIterator()
@@ -543,23 +628,38 @@ private[window] final class HashTopNMap(
     val emitPayload = new UnsafeRow(numPayloadFields)
     if (limit == 1) {
       new Iterator[(UnsafeRow, UnsafeRow, Long)] {
-        override def hasNext: Boolean = iter.hasNext
-        override def next(): (UnsafeRow, UnsafeRow, Long) = {
-          val loc = iter.next()
-          emitKey.pointTo(loc.getKeyBase, loc.getKeyOffset, loc.getKeyLength)
-          val prefix = if (inlineFixedTop1) {
-            emitPayload.pointTo(loc.getValueBase, loc.getValueOffset, loc.getValueLength)
-            if (orderPrefix.hasPrefix) {
-              readInlineBestPrefix(emitKey, loc.getValueBase, loc.getValueOffset,
-                loc.getValueLength)
+        private var ready = false
+        private var curPrefix = 0L
+        private def advance(): Boolean = {
+          while (!ready && iter.hasNext) {
+            val loc = iter.next()
+            if (inlineFixedTop1) {
+              emitKey.pointTo(loc.getKeyBase, loc.getKeyOffset, loc.getKeyLength)
+              emitPayload.pointTo(loc.getValueBase, loc.getValueOffset, loc.getValueLength)
+              curPrefix = if (orderPrefix.hasPrefix) {
+                readInlineBestPrefix(emitKey, loc.getValueBase, loc.getValueOffset,
+                  loc.getValueLength)
+              } else {
+                0L
+              }
+              ready = true
             } else {
-              0L
+              val addr = Platform.getLong(loc.getValueBase, loc.getValueOffset)
+              if (addr != 0L) {
+                emitKey.pointTo(loc.getKeyBase, loc.getKeyOffset, loc.getKeyLength)
+                arena.pointToRow(addr, emitPayload)
+                curPrefix = Platform.getLong(loc.getValueBase, loc.getValueOffset + 8L)
+                ready = true
+              }
             }
-          } else {
-            arena.pointToRow(Platform.getLong(loc.getValueBase, loc.getValueOffset), emitPayload)
-            Platform.getLong(loc.getValueBase, loc.getValueOffset + 8L)
           }
-          (emitKey, emitPayload, prefix)
+          ready
+        }
+        override def hasNext: Boolean = advance()
+        override def next(): (UnsafeRow, UnsafeRow, Long) = {
+          if (!hasNext) throw new NoSuchElementException
+          ready = false
+          (emitKey, emitPayload, curPrefix)
         }
       }
     } else {
@@ -573,9 +673,12 @@ private[window] final class HashTopNMap(
               return false
             }
             val loc = iter.next()
-            emitKey.pointTo(loc.getKeyBase, loc.getKeyOffset, loc.getKeyLength)
-            curHeap = heaps(Platform.getInt(loc.getValueBase, loc.getValueOffset))
-            idx = 0
+            val hid = Platform.getInt(loc.getValueBase, loc.getValueOffset)
+            if (hid >= 0) {
+              emitKey.pointTo(loc.getKeyBase, loc.getKeyOffset, loc.getKeyLength)
+              curHeap = heaps(hid)
+              idx = 0
+            }
           }
           true
         }
@@ -607,6 +710,7 @@ private[window] object HashTopNMap {
   final val PROBE_REJECT: Int = 0
   final val PROBE_NEED_FULL_CMP: Int = 1
   final val PROBE_ACCEPT: Int = 2
+  final val PROBE_MISS_TO_SPILL: Int = 3
 
   private final val INLINE_NONE: Int = 0
   private final val INLINE_LONG: Int = 1
@@ -620,9 +724,10 @@ private[window] object HashTopNMap {
 
 /**
  * Per-task driver for hash-based [[PartialHash]] and [[FinalHash]] `WindowGroupLimitExec`
- * (`RowNumber`, `limit >= 1`). Uses Grace-Hash radix partitioning for O(N) spill without sorting,
- * falling back to single-partition external sort only on zero-progress skew or at
- * `MAX_SPILL_DEPTH`.
+ * (`RowNumber`, `limit >= 1`). Uses Hybrid-Hash spill (keeping the initial resident map pinned
+ * in RAM to absorb hot skewed keys without disk I/O while routing misses to 32 radix-partitioned
+ * temp files) and reversible, sketch-backed adaptive partial bypass (completely disabled when
+ * `minRows == 0`).
  */
 private[window] final class HashTopNDriver(
     config: HashTopNConfig,
@@ -638,6 +743,7 @@ private[window] final class HashTopNDriver(
   private val limit = config.limit
   private val isPartial = config.isPartial
   private val minRows = config.minRows
+  private val bypassEnabled = isPartial && minRows > 0L
   private val tmm = taskContext.taskMemoryManager()
   private val keyOperations: UnsafeRowKeyOperations =
     if (layout.binaryStableKey) null else new UnsafeRowKeyOperations(layout.keySchema)
@@ -651,11 +757,13 @@ private[window] final class HashTopNDriver(
   private val pendingPartitions = new ArrayBuffer[SpillPartition]()
   private var drainIter: Iterator[UnsafeRow] = _
   private var fallbackSorter: UnsafeExternalRowSorter = _
+  // Lazily created ONLY for PartialHash once it either spills or enters bypass mode.
+  private var estimator: PartialCompactionEstimator = _
 
   private var processedRows = 0L
   private var nextCheckRow = minRows
-  private var checkSurvivingRows = 0L
-  private var windowSurvivingRows = 0L
+  private var checkInterval = minRows
+  private var reEnableCount = 0
   private var bypassed = false
   private var spilled = false
   private var buildFinished = false
@@ -667,11 +775,21 @@ private[window] final class HashTopNDriver(
 
   def isBypassed: Boolean = bypassed
 
+  def needsBypassSample: Boolean = bypassEnabled && reEnableCount < MAX_REENABLES
+
   def reconstructRow(key: UnsafeRow, payload: UnsafeRow): UnsafeRow =
     if (layout.allPayloadIsOutput) payload else reconstructProj.apply(reconstructJoin(key, payload))
 
   private def createMap(): HashTopNMap =
     new HashTopNMap(tmm, layout, limit, keyOperations, ordering, config.testMaxBytes)
+
+  private def ensureEstimator(): PartialCompactionEstimator = {
+    if (estimator == null) {
+      val initMask = if (minRows >= 16384L) 31 else 0
+      estimator = new PartialCompactionEstimator(limit, keyOperations, initMask)
+    }
+    estimator
+  }
 
   private def freeCurrentMap(): Unit = {
     if (currentMap != null) {
@@ -690,37 +808,80 @@ private[window] final class HashTopNDriver(
     }
   }
 
-  private def checkPeriodicBypass(): Unit = {
+  private def onRowProcessedInMemory(): Unit = {
     processedRows += 1L
-    if (isPartial && minRows > 0L && processedRows == nextCheckRow) {
+    if (bypassEnabled && processedRows >= nextCheckRow) {
       val surviving = currentMap.numSurvivingRows
       if (processedRows < surviving.toDouble * MIN_COMPACTION) {
-        freezeForBypass()
+        enterBypassFromBuild()
       } else {
-        nextCheckRow += minRows
-        windowSurvivingRows = checkSurvivingRows
-        checkSurvivingRows = surviving
+        nextCheckRow = processedRows + checkInterval
       }
     }
   }
 
-  private def shouldBypassAtSpill(): Boolean = {
-    if (!isPartial || processedRows < math.max(minRows, 1L)) {
-      false
-    } else {
-      val recentRows = processedRows - math.max(0L, nextCheckRow - 2L * minRows)
-      val recentSurviving = currentMap.numSurvivingRows - windowSurvivingRows
-      recentRows < recentSurviving.toDouble * MIN_COMPACTION_TO_SPILL
+  private def onRowProcessedInSpill(key: UnsafeRow, hash: Int): Unit = {
+    processedRows += 1L
+    if (bypassEnabled) {
+      val est = ensureEstimator()
+      est.observe(key, hash)
+      if (est.observedRows >= minRows && processedRows >= nextCheckRow) {
+        if (est.hasEnoughSamples && est.compactionRatio < MIN_COMPACTION) {
+          enterBypassFromBuild()
+        } else {
+          nextCheckRow = processedRows + checkInterval
+        }
+      }
     }
   }
 
-  private def freezeForBypass(): Unit = {
+  /**
+   * Samples keys while in bypassed pass-through mode so a temporary bypass (e.g. due to a large
+   * key space showing low compaction in the first `minRows` rows) can be revoked once real
+   * repetition emerges.
+   */
+  def observeBypassed(key: UnsafeRow, hash: Int): Boolean = {
+    processedRows += 1L
+    val est = ensureEstimator()
+    est.observe(key, hash)
+    if (drainIter == null && est.observedRows >= minRows && processedRows >= nextCheckRow) {
+      if (est.hasEnoughSamples && est.compactionRatio >= REENABLE_COMPACTION) {
+        // Real repetition detected: revoke bypass and resume hash reduction.
+        bypassed = false
+        reEnableCount += 1
+        checkInterval = math.min(checkInterval * 2L, Long.MaxValue / 4L)
+        nextCheckRow = processedRows + checkInterval
+      } else {
+        nextCheckRow = processedRows + checkInterval
+      }
+    }
+    bypassed
+  }
+
+  private def enterBypassFromBuild(): Unit = {
     bypassed = true
-    if (currentMap != null && currentMap.numKeys > 0) {
-      drainIter = mapToOutputIter(currentMap)
+    ensureEstimator()
+    nextCheckRow = processedRows + checkInterval
+    val mapIter = if (currentMap != null && currentMap.numKeys > 0) {
+      mapToOutputIter(currentMap)
     } else {
       freeCurrentMap()
-      drainIter = null
+      null
+    }
+    val spillIter = if (activeSpill != null) {
+      val (parts, bytes) = activeSpill.finish()
+      accSpillSize += bytes
+      taskContext.taskMetrics().incDiskBytesSpilled(bytes)
+      activeSpill = null
+      if (parts.nonEmpty) rawPassThroughIter(parts) else null
+    } else {
+      null
+    }
+    drainIter = (mapIter, spillIter) match {
+      case (null, null) => null
+      case (m, null) => m
+      case (null, s) => s
+      case (m, s) => m ++ s
     }
   }
 
@@ -735,19 +896,47 @@ private[window] final class HashTopNDriver(
     }
   }
 
+  private def rawPassThroughIter(parts: Seq[SpillPartition]): Iterator[UnsafeRow] = {
+    val nKey = layout.partitionSpec.length
+    val nPay = layout.payloadAttrs.length
+    parts.iterator.flatMap { part =>
+      GracePartitionSpill.partitionIterator(part, nKey, nPay).map { case (k, p) =>
+        reconstructRow(k, p)
+      }
+    }
+  }
+
+  private def openHybridSpill(): Unit = {
+    spilled = true
+    if (currentMap != null && currentMap.numKeys == 0) {
+      freeCurrentMap()
+    }
+    activeSpill = new GracePartitionSpill(NUM_SPILL_PARTITIONS, depth = 0, keyOperations)
+    if (bypassEnabled) {
+      ensureEstimator()
+      nextCheckRow = processedRows + checkInterval
+    }
+  }
+
   private def spillCurrentMapToPartitions(depth: Int): GracePartitionSpill = {
     spilled = true
     val spill = new GracePartitionSpill(NUM_SPILL_PARTITIONS, depth, keyOperations)
-    if (currentMap != null) {
-      peakMemoryBytes = math.max(peakMemoryBytes, currentMap.peakMemoryUsed)
-      val iter = currentMap.destructiveEntryIterator()
-      while (iter.hasNext) {
-        val (k, p, prefix) = iter.next()
-        spill.write(k, p, prefix)
+    try {
+      if (currentMap != null) {
+        peakMemoryBytes = math.max(peakMemoryBytes, currentMap.peakMemoryUsed)
+        val iter = currentMap.destructiveEntryIterator()
+        while (iter.hasNext) {
+          val (k, p, prefix) = iter.next()
+          spill.write(k, p, prefix)
+        }
+        freeCurrentMap()
       }
-      freeCurrentMap()
+      spill
+    } catch {
+      case t: Throwable =>
+        spill.abort()
+        throw t
     }
-    spill
   }
 
   /** Fast probe called by WholeStageCodegen before evaluating/materializing payload columns. */
@@ -756,20 +945,33 @@ private[window] final class HashTopNDriver(
       return ACTION_PASSTHROUGH
     }
     if (activeSpill != null) {
-      return ACTION_SPILL
+      if (currentMap == null) {
+        return ACTION_SPILL
+      }
+      return currentMap.probeFrozen(key, hash, prefix) match {
+        case PROBE_REJECT =>
+          onRowProcessedInSpill(key, hash)
+          ACTION_DONE
+        case PROBE_ACCEPT =>
+          ACTION_ACCEPT
+        case PROBE_NEED_FULL_CMP =>
+          ACTION_FULL_CMP
+        case _ =>
+          ACTION_SPILL
+      }
     }
     if (currentMap == null) {
       try {
         currentMap = createMap()
       } catch {
         case _: SparkOutOfMemoryError =>
-          activeSpill = spillCurrentMapToPartitions(depth = 0)
+          openHybridSpill()
           return ACTION_SPILL
       }
     }
     currentMap.probeKey(key, hash, prefix) match {
       case PROBE_REJECT =>
-        checkPeriodicBypass()
+        onRowProcessedInMemory()
         ACTION_DONE
       case PROBE_ACCEPT =>
         ACTION_ACCEPT
@@ -780,28 +982,31 @@ private[window] final class HashTopNDriver(
 
   /**
    * Applies a materialized `(key, payload)` after [[probe]] returned [[ACTION_ACCEPT]] or
-   * [[ACTION_FULL_CMP]]. Returns `true` iff spill-check bypass fired on this row.
+   * [[ACTION_FULL_CMP]].
    */
   def acceptRow(
       key: UnsafeRow,
+      hash: Int,
       payload: UnsafeRow,
       prefix: Long,
-      needFullCmp: Boolean): Boolean = {
-    if (currentMap.applyProbed(key, payload, prefix, needFullCmp)) {
-      checkPeriodicBypass()
-      false
-    } else if (shouldBypassAtSpill()) {
-      freezeForBypass()
-      true
+      needFullCmp: Boolean): Unit = {
+    if (activeSpill != null) {
+      currentMap.updateFrozenOrEvict(key, payload, prefix, needFullCmp, activeSpill)
+      onRowProcessedInSpill(key, hash)
+    } else if (currentMap.applyProbed(key, payload, prefix, needFullCmp)) {
+      onRowProcessedInMemory()
     } else {
-      activeSpill = spillCurrentMapToPartitions(depth = 0)
+      // Hybrid-Hash: keep the filled resident map in RAM to absorb hot skewed keys, and route
+      // this overflowing key (and future misses) to Grace-Hash spill partitions.
+      openHybridSpill()
       activeSpill.write(key, payload, prefix)
-      false
+      onRowProcessedInSpill(key, hash)
     }
   }
 
-  def writeToSpill(key: UnsafeRow, payload: UnsafeRow, prefix: Long): Unit = {
+  def writeToSpill(key: UnsafeRow, hash: Int, payload: UnsafeRow, prefix: Long): Unit = {
     activeSpill.write(key, payload, prefix)
+    onRowProcessedInSpill(key, hash)
   }
 
   /** Finalizes the initial build pass once all child input rows have been consumed. */
@@ -813,7 +1018,13 @@ private[window] final class HashTopNDriver(
       taskContext.taskMetrics().incDiskBytesSpilled(bytes)
       activeSpill = null
       pendingPartitions ++= parts.reverse
-      loadNextPartition()
+      if (currentMap != null && currentMap.numKeys > 0) {
+        // Hybrid-Hash: emit resident map directly without writing it to disk; `hasDrainNext()`
+        // frees `currentMap` completely before loading the first spilled partition.
+        drainIter = mapToOutputIter(currentMap)
+      } else {
+        loadNextPartition()
+      }
     } else if (drainIter == null && !bypassed) {
       if (currentMap != null && currentMap.numKeys > 0) {
         drainIter = mapToOutputIter(currentMap)
@@ -827,8 +1038,8 @@ private[window] final class HashTopNDriver(
 
   /**
    * Recursively loads the next Grace-Hash spill partition into a fresh [[HashTopNMap]],
-   * re-partitioning if it still exceeds memory, or switching directly to external sort on
-   * zero-progress skew or at [[MAX_SPILL_DEPTH]].
+   * re-partitioning if it still exceeds memory, or switching directly to external sort when a
+   * partition makes no split/reduction progress or reaches [[MAX_SPILL_DEPTH]].
    */
   private def loadNextPartition(): Unit = {
     cleanupFallbackSorter()
@@ -841,40 +1052,49 @@ private[window] final class HashTopNDriver(
       } else {
         var subSpill: GracePartitionSpill = null
         try {
-          currentMap = createMap()
-        } catch {
-          case _: SparkOutOfMemoryError =>
-            subSpill = spillCurrentMapToPartitions(part.depth)
-        }
-        GracePartitionSpill.readPartition(
-            part, layout.partitionSpec.length, layout.payloadAttrs.length) { (k, p, prefix) =>
-          if (subSpill != null) {
-            subSpill.write(k, p, prefix)
-          } else {
-            val hash = if (keyOperations == null) k.hashCode() else 0
-            val verdict = currentMap.probeKey(k, hash, prefix)
-            if (verdict != PROBE_REJECT &&
-                !currentMap.applyProbed(k, p, prefix, verdict == PROBE_NEED_FULL_CMP)) {
+          try {
+            currentMap = createMap()
+          } catch {
+            case _: SparkOutOfMemoryError =>
               subSpill = spillCurrentMapToPartitions(part.depth)
+          }
+          GracePartitionSpill.readPartition(
+              part, layout.partitionSpec.length, layout.payloadAttrs.length) { (k, p, prefix) =>
+            if (subSpill != null) {
               subSpill.write(k, p, prefix)
+            } else {
+              val hash = if (keyOperations == null) k.hashCode() else 0
+              val verdict = currentMap.probeKey(k, hash, prefix)
+              if (verdict != PROBE_REJECT &&
+                  !currentMap.applyProbed(k, p, prefix, verdict == PROBE_NEED_FULL_CMP)) {
+                subSpill = spillCurrentMapToPartitions(part.depth)
+                subSpill.write(k, p, prefix)
+              }
             }
           }
-        }
-        if (subSpill != null) {
-          val (subParts, bytes) = subSpill.finish()
-          accSpillSize += bytes
-          taskContext.taskMetrics().incDiskBytesSpilled(bytes)
-          if (subParts.size == 1 && subParts.head.numRecords == part.numRecords) {
-            // No partitioning progress (e.g. single-key skew or single oversized row); go
-            // straight to external sort instead of rewriting disk MAX_SPILL_DEPTH times.
-            pendingPartitions += subParts.head.copy(depth = MAX_SPILL_DEPTH)
+          if (subSpill != null) {
+            val (subParts, bytes) = subSpill.finish()
+            subSpill = null
+            accSpillSize += bytes
+            taskContext.taskMetrics().incDiskBytesSpilled(bytes)
+            if (subParts.size == 1 && subParts.head.numRecords >= part.numRecords / 2L) {
+              // All records landed in a single bucket with little or no reduction (e.g.
+              // single-key skew or oversized row); jump directly to external sort.
+              pendingPartitions += subParts.head.copy(depth = MAX_SPILL_DEPTH)
+            } else {
+              pendingPartitions ++= subParts.reverse
+            }
+          } else if (currentMap != null && currentMap.numKeys > 0) {
+            drainIter = mapToOutputIter(currentMap)
           } else {
-            pendingPartitions ++= subParts.reverse
+            freeCurrentMap()
           }
-        } else if (currentMap != null && currentMap.numKeys > 0) {
-          drainIter = mapToOutputIter(currentMap)
-        } else {
-          freeCurrentMap()
+        } catch {
+          case t: Throwable =>
+            if (subSpill != null) {
+              subSpill.abort()
+            }
+            throw t
         }
       }
     }
@@ -996,7 +1216,8 @@ private[window] object HashTopNDriver {
   final val ACTION_SPILL: Int = 4
 
   private[window] val MIN_COMPACTION: Double = 1.02
-  private[window] val MIN_COMPACTION_TO_SPILL: Double = 1.1
+  private[window] val REENABLE_COMPACTION: Double = 1.25
+  private val MAX_REENABLES: Int = 2
   private val NUM_SPILL_PARTITIONS: Int = 32
   private val MAX_SPILL_DEPTH: Int = 4
 }
@@ -1038,49 +1259,64 @@ private[window] final class HashTopNLimitIterator(
       inputUnsafeProj.apply(other)
   }
 
-  private def build(): Unit = {
-    built = true
-    while (!driver.isBypassed && input.hasNext) {
-      val row = toUnsafeRow(input.next())
-      val key = keyProj.apply(row)
-      val hash = if (layout.binaryStableKey) key.hashCode() else 0
-      val prefix = orderPrefix.compute(row)
-      driver.probe(key, hash, prefix) match {
-        case ACTION_DONE =>
-        case ACTION_ACCEPT =>
-          val payload = payloadProj.apply(row)
-          if (driver.acceptRow(key, payload, prefix, needFullCmp = false)) {
-            pendingPassThrough = row.copy()
-          }
-        case ACTION_FULL_CMP =>
-          val payload = payloadProj.apply(row)
-          if (driver.acceptRow(key, payload, prefix, needFullCmp = true)) {
-            pendingPassThrough = row.copy()
-          }
-        case ACTION_SPILL =>
-          driver.writeToSpill(key, payloadProj.apply(row), prefix)
-        case ACTION_PASSTHROUGH =>
-          pendingPassThrough = row.copy()
-      }
+  private def processBuildRow(row: UnsafeRow): Unit = {
+    val key = keyProj.apply(row)
+    val hash = if (layout.binaryStableKey) key.hashCode() else 0
+    val prefix = orderPrefix.compute(row)
+    driver.probe(key, hash, prefix) match {
+      case ACTION_DONE =>
+      case ACTION_ACCEPT =>
+        driver.acceptRow(key, hash, payloadProj.apply(row), prefix, needFullCmp = false)
+      case ACTION_FULL_CMP =>
+        driver.acceptRow(key, hash, payloadProj.apply(row), prefix, needFullCmp = true)
+      case ACTION_SPILL =>
+        driver.writeToSpill(key, hash, payloadProj.apply(row), prefix)
+      case ACTION_PASSTHROUGH =>
+        pendingPassThrough = row.copy()
     }
-    if (!driver.isBypassed) {
+  }
+
+  private def build(firstRow: UnsafeRow): Unit = {
+    built = true
+    if (firstRow != null) {
+      processBuildRow(firstRow)
+    }
+    while (!driver.isBypassed && input.hasNext) {
+      processBuildRow(toUnsafeRow(input.next()))
+    }
+    if (!driver.isBypassed && !input.hasNext) {
       driver.finishBuild()
     }
   }
 
   override def hasNext: Boolean = {
     if (!built) {
-      build()
+      build(null)
     }
-    if (driver.hasDrainNext() || pendingPassThrough != null) {
-      true
-    } else if (driver.isBypassed && input.hasNext) {
-      true
-    } else {
-      driver.finishBuild()
-      driver.close()
-      false
+    while (true) {
+      if (driver.hasDrainNext() || pendingPassThrough != null) {
+        return true
+      }
+      if (!driver.isBypassed || !input.hasNext) {
+        driver.finishBuild()
+        driver.close()
+        return false
+      }
+      val row = toUnsafeRow(input.next())
+      if (driver.needsBypassSample) {
+        val key = keyProj.apply(row)
+        val hash = if (layout.binaryStableKey) key.hashCode() else 0
+        driver.observeBypassed(key, hash)
+      }
+      if (driver.isBypassed) {
+        pendingPassThrough = row
+        return true
+      } else {
+        // Bypass was revoked by the estimator: resume hashing starting with `row`.
+        build(row)
+      }
     }
+    false
   }
 
   override def next(): InternalRow = {
@@ -1090,18 +1326,13 @@ private[window] final class HashTopNLimitIterator(
     numOutputRows += 1L
     if (driver.hasDrainNext()) {
       driver.nextDrainRow()
-    } else if (pendingPassThrough != null) {
+    } else {
       val r = pendingPassThrough
       pendingPassThrough = null
       if (numPassthroughRows != null) {
         numPassthroughRows += 1L
       }
       r
-    } else {
-      if (numPassthroughRows != null) {
-        numPassthroughRows += 1L
-      }
-      toUnsafeRow(input.next())
     }
   }
 }

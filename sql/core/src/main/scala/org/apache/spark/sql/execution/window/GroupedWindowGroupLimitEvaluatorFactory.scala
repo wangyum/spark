@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.window
 
-import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory}
+import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, SparkException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateOrdering
@@ -28,12 +28,16 @@ import org.apache.spark.sql.types.{StructField, StructType}
 /**
  * Serializable configuration for O(K)-memory streaming grouped top-K execution
  * ([[PartialGrouped]] / [[FinalGrouped]]) when child output is already grouped by `partitionSpec`.
+ * `keyOrder` encodes the promised monotonic ordering of `partitionSpec` keys (bound to key
+ * ordinals) so [[GroupedTopNDriver]] verifies at every group boundary that keys never move
+ * backwards.
  */
 private[window] final case class GroupedTopNConfig(
     partitionSpec: Seq[Expression],
     orderSpec: Seq[SortOrder],
     output: Seq[Attribute],
-    limit: Int) {
+    limit: Int,
+    keyOrder: Seq[SortOrder]) {
 
   def createDriver(): GroupedTopNDriver = new GroupedTopNDriver(this)
 }
@@ -41,7 +45,8 @@ private[window] final case class GroupedTopNConfig(
 /**
  * O(K)-memory streaming driver for [[PartialGrouped]] and [[FinalGrouped]] `WindowGroupLimitExec`.
  * Maintains only the current partition group's winning row(s) with zero-allocation double
- * buffering, emitting immediately at each group boundary without sorting or hashing.
+ * buffering (and lazily-grown heap arrays for `limit > 1`), emitting immediately at each group
+ * boundary without sorting or hashing while guarding against out-of-order key regressions.
  */
 private[window] final class GroupedTopNDriver(config: GroupedTopNConfig) {
 
@@ -53,6 +58,8 @@ private[window] final class GroupedTopNDriver(config: GroupedTopNConfig) {
   })
   private val keyOperations: UnsafeRowKeyOperations =
     if (UnsafeRowUtils.isBinaryStable(keySchema)) null else new UnsafeRowKeyOperations(keySchema)
+  private val keyOrdering: Ordering[InternalRow] =
+    if (config.keyOrder.nonEmpty) GenerateOrdering.generate(config.keyOrder) else null
   private val orderPrefix = new OrderPrefixSpec(config.orderSpec, config.output)
   private lazy val ordering = GenerateOrdering.generate(config.orderSpec, config.output)
 
@@ -63,11 +70,26 @@ private[window] final class GroupedTopNDriver(config: GroupedTopNConfig) {
   private var emitBuf: UnsafeRow = _
   private var bestPrefix: Long = 0L
 
-  // Reusable max-heap buffers for limit > 1.
-  private var heapRows: Array[UnsafeRow] = if (limit > 1) new Array[UnsafeRow](limit) else null
-  private var emitRows: Array[UnsafeRow] = if (limit > 1) new Array[UnsafeRow](limit) else null
-  private val heapPrefixes: Array[Long] = if (limit > 1) new Array[Long](limit) else null
+  // Lazily-grown reusable max-heap buffers for limit > 1 (avoids O(limit) upfront allocation).
+  private val initHeapCap = if (limit > 1) math.min(limit, INITIAL_HEAP_CAP) else 0
+  private var heapRows: Array[UnsafeRow] =
+    if (limit > 1) new Array[UnsafeRow](initHeapCap) else null
+  private var emitRows: Array[UnsafeRow] =
+    if (limit > 1) new Array[UnsafeRow](initHeapCap) else null
+  private var heapPrefixes: Array[Long] =
+    if (limit > 1) new Array[Long](initHeapCap) else null
   private var heapSize: Int = 0
+
+  private def ensureHeapCapacity(needed: Int): Unit = {
+    if (heapRows.length < needed) {
+      val newCap = math.min(limit, math.max(needed, heapRows.length * 2))
+      heapRows = java.util.Arrays.copyOf(heapRows, newCap)
+    }
+    if (heapPrefixes.length < needed) {
+      val newCap = math.min(limit, math.max(needed, heapPrefixes.length * 2))
+      heapPrefixes = java.util.Arrays.copyOf(heapPrefixes, newCap)
+    }
+  }
 
   private def keysEqual(a: UnsafeRow, b: UnsafeRow): Boolean =
     if (keyOperations == null) a == b else keyOperations.areEqual(a, b)
@@ -105,8 +127,9 @@ private[window] final class GroupedTopNDriver(config: GroupedTopNConfig) {
   }
 
   /**
-   * Starts a new group with `(key, row, prefix)`. Returns the number of rows from the previous
-   * group ready to emit via [[pendingEmitRow]].
+   * Starts a new group with `(key, row, prefix)`. Verifies key monotonicity against `curKey` so
+   * an unexpected out-of-order input fails fast instead of silently emitting duplicate groups.
+   * Returns the number of rows from the previous group ready to emit via [[pendingEmitRow]].
    */
   def startNewGroup(key: UnsafeRow, row: UnsafeRow, prefix: Long): Int = {
     if (!hasGroup) {
@@ -122,24 +145,30 @@ private[window] final class GroupedTopNDriver(config: GroupedTopNConfig) {
         heapSize = 1
       }
       0
-    } else if (limit == 1) {
-      val prev = bestRow
-      bestRow = emitBuf
-      emitBuf = prev
-      curKey.copyFrom(key)
-      bestRow.copyFrom(row)
-      bestPrefix = prefix
-      1
     } else {
-      val prevRows = heapRows
-      heapRows = emitRows
-      emitRows = prevRows
-      val prevSize = heapSize
-      curKey.copyFrom(key)
-      heapRows(0) = copyInto(heapRows(0), row)
-      heapPrefixes(0) = prefix
-      heapSize = 1
-      prevSize
+      if (keyOrdering != null && keyOrdering.compare(curKey, key) > 0) {
+        throw SparkException.internalError(
+          "Input to grouped WindowGroupLimitExec is not ordered by its required partition keys.")
+      }
+      if (limit == 1) {
+        val prev = bestRow
+        bestRow = emitBuf
+        emitBuf = prev
+        curKey.copyFrom(key)
+        bestRow.copyFrom(row)
+        bestPrefix = prefix
+        1
+      } else {
+        val prevRows = heapRows
+        heapRows = emitRows
+        emitRows = prevRows
+        val prevSize = heapSize
+        curKey.copyFrom(key)
+        heapRows(0) = copyInto(heapRows(0), row)
+        heapPrefixes(0) = prefix
+        heapSize = 1
+        prevSize
+      }
     }
   }
 
@@ -150,6 +179,7 @@ private[window] final class GroupedTopNDriver(config: GroupedTopNConfig) {
         bestPrefix = prefix
       }
     } else if (heapSize < limit) {
+      ensureHeapCapacity(heapSize + 1)
       val slot = copyInto(heapRows(heapSize), row)
       var i = heapSize
       heapSize += 1
@@ -222,6 +252,8 @@ private[window] object GroupedTopNDriver {
   final val GROUPED_NEW_GROUP: Int = 1
   final val GROUPED_UPDATE: Int = 2
   final val GROUPED_FULL_CMP: Int = 3
+
+  private val INITIAL_HEAP_CAP: Int = 16
 }
 
 /**
