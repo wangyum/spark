@@ -161,14 +161,14 @@ case class AdaptiveSparkPlanExec(
       // final aggregate of a per-partition bloom filter. This rule sizes both.
       SizePerPartitionStorageFilters(ensureRequirements, unionConf),
       RemoveRedundantProjects,
+      // Must run before `ensureRequirements` (and before `SnapshotUnionPreparationConf`, which
+      // stays directly adjacent to `ensureRequirements`) so hash-based `WindowGroupLimitExec`
+      // modes (`PartialHash`/`FinalHash`) advertise `requiredChildOrdering == Seq(Nil)`.
+      ReplaceSortWithHashWindowGroupLimit,
       // Must run before `ensureRequirements`, which asks a `UnionExec` what it reports: it
       // records the conf that answer depends on, so the following `StampUnionDecisions` freezes the
       // decision under the same value the exchanges were planned against.
       new SnapshotUnionPreparationConf(unionConf),
-      // Must run before `ensureRequirements` so hash-based `WindowGroupLimitExec` modes
-      // (`PartialHash`/`FinalHash`) advertise `requiredChildOrdering == Seq(Nil)` and omit local
-      // sorts.
-      ReplaceSortWithHashWindowGroupLimit,
       ensureRequirements,
       // Must run after `EnsureRequirements`, whose exchanges it moves, and before
       // `StampUnionDecisions`, which would freeze a rebuilt union's partitioning before the

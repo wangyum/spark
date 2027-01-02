@@ -959,14 +959,14 @@ object QueryExecution {
       PlanDynamicPruningFilters(sparkSession),
       PlanSubqueries(sparkSession),
       RemoveRedundantProjects,
+      // Must run before `EnsureRequirements` (and before `SnapshotUnionPreparationConf`, which
+      // stays directly adjacent to `EnsureRequirements`) so hash-based `WindowGroupLimitExec`
+      // modes (`PartialHash`/`FinalHash`) advertise `requiredChildOrdering == Seq(Nil)`.
+      ReplaceSortWithHashWindowGroupLimit,
       // Must run before `EnsureRequirements`, which asks a `UnionExec` what it reports: it
       // records the conf that answer depends on, so the following `StampUnionDecisions` freezes the
       // decision under the same value the exchanges were planned against.
       new SnapshotUnionPreparationConf(unionConf),
-      // Must run before `EnsureRequirements` so hash-based `WindowGroupLimitExec` modes
-      // (`PartialHash`/`FinalHash`) advertise `requiredChildOrdering == Seq(Nil)` and omit local
-      // sorts.
-      ReplaceSortWithHashWindowGroupLimit,
       ensureRequirements,
       // Must run after `EnsureRequirements`: it fixes each `UnionExec`'s partitioning decision, and
       // the answer to fix is the one the exchanges around it were planned against.

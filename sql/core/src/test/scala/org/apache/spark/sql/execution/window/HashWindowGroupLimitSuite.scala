@@ -588,6 +588,8 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         }
         assert(spilledTasks.value == 1L)
         assert(spill.value > 0L)
+        assert(tc.taskMetrics.memoryBytesSpilled > 0L)
+        assert(tc.taskMetrics.diskBytesSpilled > 0L)
         assert(tmm.cleanUpAllAllocatedMemory() == 0L)
       } finally {
         if (prevTc != null) TaskContext.setTaskContext(prevTc) else TaskContext.unset()
@@ -918,16 +920,23 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
       assert(partial.metrics("numPassthroughRows").value == 0L)
     }
 
-    // 4. Reversible bypass: first 1500 rows per partition are unique (triggers bypass at
-    // minRows=500), then remaining rows repeat over 20 keys -> estimator revokes bypass and
-    // reduces remaining rows.
+    // 4. Reversible bypass: unique prefix -> bypass -> 5 hot keys (verifies low-card hot-key
+    // revocation via sampleRows) -> unique tail (verifies per-epoch mapStartRow re-bypass).
     val reversibleQ =
       """SELECT k, v FROM (
-        |  SELECT CASE WHEN id < 3000 THEN id ELSE id % 20 END AS k, id AS v,
+        |  SELECT CASE
+        |    WHEN id < 3000 THEN id
+        |    WHEN id < 15000 THEN id % 5
+        |    ELSE id + 100000
+        |  END AS k, id AS v,
         |    row_number() OVER (
-        |      PARTITION BY CASE WHEN id < 3000 THEN id ELSE id % 20 END
+        |      PARTITION BY CASE
+        |        WHEN id < 3000 THEN id
+        |        WHEN id < 15000 THEN id % 5
+        |        ELSE id + 100000
+        |      END
         |      ORDER BY id DESC) rn
-        |  FROM (SELECT id FROM range(0, 20000, 1, 2))
+        |  FROM (SELECT id FROM range(0, 24000, 1, 2))
         |) WHERE rn = 1""".stripMargin
     val revExpected = withSQLConf(hashConf -> "false") { sql(reversibleQ).collect().toSeq }
     Seq("true", "false").foreach { codegen =>
@@ -940,8 +949,8 @@ class HashWindowGroupLimitSuite extends HashWindowGroupLimitSuiteBase {
         checkAnswer(df, revExpected)
         val partial = collectLimits(df.queryExecution.executedPlan).find(_.mode == PartialHash).get
         assert(partial.metrics("numPassthroughRows").value > 0L)
-        // Must have revoked bypass instead of passing all remaining rows through.
-        assert(partial.metrics("numOutputRows").value < 10000L,
+        // Must have revoked bypass during the 12,000 hot-key rows (reducing them to ~10 rows).
+        assert(partial.metrics("numOutputRows").value < 16000L,
           s"Expected reversible bypass to reduce output, got ${partial.metrics("numOutputRows")}")
       }
     }

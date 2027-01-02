@@ -95,14 +95,13 @@ private[window] final class OrderPrefixSpec(
  */
 private[window] final class PartialCompactionEstimator(
     limit: Int,
-    keyOperations: UnsafeRowKeyOperations,
-    initialSliceMask: Int) {
+    keyOperations: UnsafeRowKeyOperations) {
 
   import PartialCompactionEstimator._
 
   private val keys = new Array[Long](TABLE_SIZE) // 0L marks an empty slot
   private val counts = new Array[Int](TABLE_SIZE)
-  private var sliceMask: Int = initialSliceMask
+  private var sliceMask: Int = 0
   private var distinctCount: Int = 0
   private var sampleRows: Long = 0L
   private var sampleSurviving: Long = 0L
@@ -110,7 +109,7 @@ private[window] final class PartialCompactionEstimator(
 
   def observedRows: Long = totalObserved
 
-  def hasEnoughSamples: Boolean = sampleSurviving >= MIN_SAMPLE_KEYS
+  def hasEnoughSamples: Boolean = sampleRows >= MIN_SAMPLE_ROWS
 
   def compactionRatio: Double = {
     if (sampleSurviving <= 0L) 1.0 else sampleRows.toDouble / sampleSurviving.toDouble
@@ -136,6 +135,13 @@ private[window] final class PartialCompactionEstimator(
     while (true) {
       val cur = keys(pos)
       if (cur == 0L) {
+        if (distinctCount >= MAX_LOAD) {
+          // Table saturated (e.g. sliceMask reached max or extreme hash collision);
+          // count without inserting so probing is always guaranteed to terminate.
+          sampleRows += 1L
+          sampleSurviving += 1L
+          return
+        }
         keys(pos) = fp
         counts(pos) = 1
         distinctCount += 1
@@ -201,10 +207,10 @@ private[window] object PartialCompactionEstimator {
   private val TABLE_MASK: Int = TABLE_SIZE - 1
   private val MAX_LOAD: Int = TABLE_SIZE / 2
   private val SECOND_HASH_SEED: Int = 0x5bd1e995
-  private val MIN_SAMPLE_KEYS: Long = 256L
+  private val MIN_SAMPLE_ROWS: Long = 256L
 
   private def mix32(h0: Int): Int = {
-    var h = h0
+    var h = h0 ^ 0x9e3779b9
     h ^= (h >>> 16)
     h *= 0x85ebca6b
     h ^= (h >>> 13)
@@ -244,6 +250,7 @@ private[window] final class GracePartitionSpill(
   private val streams = new Array[DataOutputStream](numPartitions)
   private val counts = new Array[Long](numPartitions)
   private val offHeapCopyBuf = new Array[Byte](4096)
+  private var uncompressedBytes: Long = 0L
 
   private[window] def partitionFor(key: UnsafeRow): Int = {
     val h = if (keyOperations == null) {
@@ -279,12 +286,16 @@ private[window] final class GracePartitionSpill(
     if (kLen > 0) key.writeToStream(out, offHeapCopyBuf)
     if (pLen > 0) payload.writeToStream(out, offHeapCopyBuf)
     counts(p) += 1L
+    uncompressedBytes += 16L + kLen + pLen
   }
 
-  /** Closes open partition streams and returns non-empty partitions plus total bytes spilled. */
-  def finish(): (Seq[SpillPartition], Long) = {
+  /**
+   * Closes open partition streams and returns non-empty partitions, uncompressed bytes written
+   * (`memoryBytesSpilled`), and on-disk compressed bytes (`diskBytesSpilled`).
+   */
+  def finish(): (Seq[SpillPartition], Long, Long) = {
     val result = new ArrayBuffer[SpillPartition]()
-    var bytesSpilled = 0L
+    var diskBytes = 0L
     try {
       var p = 0
       while (p < numPartitions) {
@@ -293,13 +304,13 @@ private[window] final class GracePartitionSpill(
           out.writeInt(-1) // EOF sentinel
           out.close()
           streams(p) = null
-          bytesSpilled += files(p).length()
+          diskBytes += files(p).length()
           result += SpillPartition(blockIds(p), files(p), depth + 1, counts(p))
         }
         p += 1
       }
       java.util.Arrays.fill(files.asInstanceOf[Array[Object]], null)
-      (result.toSeq, bytesSpilled)
+      (result.toSeq, uncompressedBytes, diskBytes)
     } catch {
       case t: Throwable =>
         abort()
@@ -372,15 +383,18 @@ private[window] object GracePartitionSpill {
     }
   }
 
-  /** Streaming iterator over a single spill partition that deletes its temp file on completion. */
+  /**
+   * Closeable streaming iterator over a single spill partition that deletes its temp file on
+   * completion or early [[close]].
+   */
   def partitionIterator(
       part: SpillPartition,
       numKeyFields: Int,
-      numPayloadFields: Int): Iterator[(UnsafeRow, UnsafeRow)] = {
+      numPayloadFields: Int): Iterator[(UnsafeRow, UnsafeRow)] with AutoCloseable = {
     val sm = SparkEnv.get.serializerManager
     val bis = new BufferedInputStream(new FileInputStream(part.file), READ_BUFFER_BYTES)
     val in = new DataInputStream(sm.wrapStream(part.blockId, bis))
-    new Iterator[(UnsafeRow, UnsafeRow)] {
+    new Iterator[(UnsafeRow, UnsafeRow)] with AutoCloseable {
       private var keyBuf = new Array[Byte](256)
       private var payloadBuf = new Array[Byte](512)
       private val keyRow = new UnsafeRow(numKeyFields)
@@ -389,7 +403,7 @@ private[window] object GracePartitionSpill {
       private var ready = false
       private var eof = false
 
-      private def closeStream(): Unit = {
+      override def close(): Unit = {
         if (!closed) {
           closed = true
           try { in.close() } catch { case _: Throwable => }
@@ -401,7 +415,7 @@ private[window] object GracePartitionSpill {
         try {
           val kLen = in.readInt()
           if (kLen < 0) {
-            closeStream()
+            close()
             return false
           }
           val pLen = in.readInt()
@@ -419,7 +433,7 @@ private[window] object GracePartitionSpill {
           true
         } catch {
           case t: Throwable =>
-            closeStream()
+            close()
             throw t
         }
       }

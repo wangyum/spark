@@ -756,11 +756,14 @@ private[window] final class HashTopNDriver(
   private var activeSpill: GracePartitionSpill = _
   private val pendingPartitions = new ArrayBuffer[SpillPartition]()
   private var drainIter: Iterator[UnsafeRow] = _
+  private var activeDrainCloser: AutoCloseable = _
+  private var bypassDrainPartitions = false
   private var fallbackSorter: UnsafeExternalRowSorter = _
   // Lazily created ONLY for PartialHash once it either spills or enters bypass mode.
   private var estimator: PartialCompactionEstimator = _
 
   private var processedRows = 0L
+  private var mapStartRow = 0L
   private var nextCheckRow = minRows
   private var checkInterval = minRows
   private var reEnableCount = 0
@@ -785,10 +788,22 @@ private[window] final class HashTopNDriver(
 
   private def ensureEstimator(): PartialCompactionEstimator = {
     if (estimator == null) {
-      val initMask = if (minRows >= 16384L) 31 else 0
-      estimator = new PartialCompactionEstimator(limit, keyOperations, initMask)
+      estimator = new PartialCompactionEstimator(limit, keyOperations)
     }
     estimator
+  }
+
+  private def recordSpill(memBytes: Long, diskBytes: Long): Unit = {
+    accSpillSize += memBytes
+    taskContext.taskMetrics().incMemoryBytesSpilled(memBytes)
+    taskContext.taskMetrics().incDiskBytesSpilled(diskBytes)
+  }
+
+  private def closeActiveDrain(): Unit = {
+    if (activeDrainCloser != null) {
+      try { activeDrainCloser.close() } catch { case _: Throwable => }
+      activeDrainCloser = null
+    }
   }
 
   private def freeCurrentMap(): Unit = {
@@ -811,8 +826,9 @@ private[window] final class HashTopNDriver(
   private def onRowProcessedInMemory(): Unit = {
     processedRows += 1L
     if (bypassEnabled && processedRows >= nextCheckRow) {
+      val epochRows = processedRows - mapStartRow
       val surviving = currentMap.numSurvivingRows
-      if (processedRows < surviving.toDouble * MIN_COMPACTION) {
+      if (epochRows < surviving.toDouble * MIN_COMPACTION) {
         enterBypassFromBuild()
       } else {
         nextCheckRow = processedRows + checkInterval
@@ -844,11 +860,14 @@ private[window] final class HashTopNDriver(
     processedRows += 1L
     val est = ensureEstimator()
     est.observe(key, hash)
-    if (drainIter == null && est.observedRows >= minRows && processedRows >= nextCheckRow) {
+    if (drainIter == null && pendingPartitions.isEmpty &&
+        est.observedRows >= minRows && processedRows >= nextCheckRow) {
       if (est.hasEnoughSamples && est.compactionRatio >= REENABLE_COMPACTION) {
-        // Real repetition detected: revoke bypass and resume hash reduction.
+        // Real repetition detected: revoke bypass, reset epoch & estimator, resume hashing.
         bypassed = false
         reEnableCount += 1
+        estimator = null
+        mapStartRow = processedRows
         checkInterval = math.min(checkInterval * 2L, Long.MaxValue / 4L)
         nextCheckRow = processedRows + checkInterval
       } else {
@@ -858,30 +877,40 @@ private[window] final class HashTopNDriver(
     bypassed
   }
 
+  private def openNextBypassPartition(): Unit = {
+    closeActiveDrain()
+    drainIter = null
+    if (pendingPartitions.nonEmpty) {
+      val part = pendingPartitions.remove(pendingPartitions.length - 1)
+      val raw = GracePartitionSpill.partitionIterator(
+        part, layout.partitionSpec.length, layout.payloadAttrs.length)
+      activeDrainCloser = raw
+      drainIter = raw.map { case (k, p) => reconstructRow(k, p) }
+    } else {
+      bypassDrainPartitions = false
+    }
+  }
+
   private def enterBypassFromBuild(): Unit = {
     bypassed = true
     ensureEstimator()
     nextCheckRow = processedRows + checkInterval
-    val mapIter = if (currentMap != null && currentMap.numKeys > 0) {
-      mapToOutputIter(currentMap)
+    if (activeSpill != null) {
+      val (parts, memBytes, diskBytes) = activeSpill.finish()
+      recordSpill(memBytes, diskBytes)
+      activeSpill = null
+      pendingPartitions ++= parts.reverse
+      bypassDrainPartitions = parts.nonEmpty
+    }
+    if (currentMap != null && currentMap.numKeys > 0) {
+      drainIter = mapToOutputIter(currentMap)
     } else {
       freeCurrentMap()
-      null
-    }
-    val spillIter = if (activeSpill != null) {
-      val (parts, bytes) = activeSpill.finish()
-      accSpillSize += bytes
-      taskContext.taskMetrics().incDiskBytesSpilled(bytes)
-      activeSpill = null
-      if (parts.nonEmpty) rawPassThroughIter(parts) else null
-    } else {
-      null
-    }
-    drainIter = (mapIter, spillIter) match {
-      case (null, null) => null
-      case (m, null) => m
-      case (null, s) => s
-      case (m, s) => m ++ s
+      if (bypassDrainPartitions) {
+        openNextBypassPartition()
+      } else {
+        drainIter = null
+      }
     }
   }
 
@@ -891,16 +920,6 @@ private[window] final class HashTopNDriver(
       override def hasNext: Boolean = iter.hasNext
       override def next(): UnsafeRow = {
         val (k, p, _) = iter.next()
-        reconstructRow(k, p)
-      }
-    }
-  }
-
-  private def rawPassThroughIter(parts: Seq[SpillPartition]): Iterator[UnsafeRow] = {
-    val nKey = layout.partitionSpec.length
-    val nPay = layout.payloadAttrs.length
-    parts.iterator.flatMap { part =>
-      GracePartitionSpill.partitionIterator(part, nKey, nPay).map { case (k, p) =>
         reconstructRow(k, p)
       }
     }
@@ -1013,9 +1032,8 @@ private[window] final class HashTopNDriver(
   def finishBuild(): Unit = {
     buildFinished = true
     if (activeSpill != null) {
-      val (parts, bytes) = activeSpill.finish()
-      accSpillSize += bytes
-      taskContext.taskMetrics().incDiskBytesSpilled(bytes)
+      val (parts, memBytes, diskBytes) = activeSpill.finish()
+      recordSpill(memBytes, diskBytes)
       activeSpill = null
       pendingPartitions ++= parts.reverse
       if (currentMap != null && currentMap.numKeys > 0) {
@@ -1025,6 +1043,8 @@ private[window] final class HashTopNDriver(
       } else {
         loadNextPartition()
       }
+    } else if (drainIter == null && bypassDrainPartitions && pendingPartitions.nonEmpty) {
+      openNextBypassPartition()
     } else if (drainIter == null && !bypassed) {
       if (currentMap != null && currentMap.numKeys > 0) {
         drainIter = mapToOutputIter(currentMap)
@@ -1073,10 +1093,9 @@ private[window] final class HashTopNDriver(
             }
           }
           if (subSpill != null) {
-            val (subParts, bytes) = subSpill.finish()
+            val (subParts, memBytes, diskBytes) = subSpill.finish()
             subSpill = null
-            accSpillSize += bytes
-            taskContext.taskMetrics().incDiskBytesSpilled(bytes)
+            recordSpill(memBytes, diskBytes)
             if (subParts.size == 1 && subParts.head.numRecords >= part.numRecords / 2L) {
               // All records landed in a single bucket with little or no reduction (e.g.
               // single-key skew or oversized row); jump directly to external sort.
@@ -1165,10 +1184,21 @@ private[window] final class HashTopNDriver(
       if (drainIter.hasNext) {
         return true
       }
+      closeActiveDrain()
       drainIter = null
       freeCurrentMap()
       cleanupFallbackSorter()
-      if (buildFinished && pendingPartitions.nonEmpty) {
+      if (bypassDrainPartitions) {
+        if (pendingPartitions.nonEmpty) {
+          openNextBypassPartition()
+        } else {
+          bypassDrainPartitions = false
+          if (buildFinished) {
+            close()
+          }
+          return false
+        }
+      } else if (buildFinished && pendingPartitions.nonEmpty) {
         loadNextPartition()
       } else {
         if (buildFinished) {
@@ -1185,7 +1215,9 @@ private[window] final class HashTopNDriver(
   def close(): Unit = {
     if (!closed) {
       closed = true
+      closeActiveDrain()
       drainIter = null
+      bypassDrainPartitions = false
       freeCurrentMap()
       cleanupFallbackSorter()
       if (activeSpill != null) {
